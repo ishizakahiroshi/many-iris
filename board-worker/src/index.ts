@@ -25,6 +25,7 @@ import { interactiveConfig, interactivePrincipal } from "./interactive";
 import { isInteractiveTarget, MUSE_SIBLINGS } from "./route";
 import { SCOPE, authorize } from "./oauth";
 import { parseStatusOnly } from "./status-only";
+import { pollIntervals } from "./poll";
 import { validActor, validItemId } from "./rules";
 import { configuredHandoff } from "./configured-handoff";
 import { DEFAULT_LIMITS, Store, guarded, type Limits } from "./store";
@@ -50,6 +51,8 @@ export interface Env {
    * projects may only be taken by the registered actor as its named destination,
    * and its runs report the fixed status words (status-only.ts, #50). */
   BOARD_STATUS_ONLY?: string;
+  /** Optional actor → interval in seconds for explicitly labeled estimates. */
+  BOARD_POLL_INTERVALS?: string;
   /** Cloudflare Access settings for the people who read the page (see access.ts). */
   ACCESS_TEAM_DOMAIN?: string;
   ACCESS_AUD?: string;
@@ -90,7 +93,7 @@ export class BoardStore extends DurableObject<Env> {
     super(ctx, env);
     const policies = env.BOARD_STATUS_ONLY === undefined ? [] : parseStatusOnly(env.BOARD_STATUS_ONLY);
     if (!policies) throw new Error("Invalid BOARD_STATUS_ONLY configuration");
-    this.store = new Store(ctx.storage, limitsFrom(env), publicOrigin(env.BOARD_PUBLIC_ORIGIN), policies);
+    this.store = new Store(ctx.storage, limitsFrom(env), publicOrigin(env.BOARD_PUBLIC_ORIGIN), policies, pollIntervals(env.BOARD_POLL_INTERVALS));
     ctx.blockConcurrencyWhile(async () => this.store.init());
   }
   async run(tool: string, actor: string, args: Record<string, unknown>, policy: ToolPolicy = "trusted"): Promise<Record<string, unknown>> {
