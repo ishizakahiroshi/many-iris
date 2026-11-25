@@ -12,7 +12,8 @@
  * the cloud (the board starts its sessions), `vps-*` run on the always-on
  * server, `local-*` on the owner's PC. `owner` and `hold` are not writers.
  */
-export const MUSE_SIBLINGS = ["muse-dev", "muse-invest", "muse-deal", "muse-ne"] as const;
+export const MUSE_DEV = "muse-dev";
+export const MUSE_SIBLINGS = [MUSE_DEV, "muse-invest", "muse-deal", "muse-ne"] as const;
 export const INTERACTIVE_TARGETS = ["local-codex-chat", "local-claude-chat", "local-devin-chat"] as const;
 export const isInteractiveTarget = (value: unknown): boolean => INTERACTIVE_TARGETS.some(name => name === value);
 
