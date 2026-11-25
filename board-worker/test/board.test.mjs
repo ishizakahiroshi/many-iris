@@ -3,13 +3,14 @@
 // folder is removed at the end.
 //
 //   node test/board.test.mjs
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, execFileSync, execFile } from "node:child_process";
 import { createHash, createSign, generateKeyPairSync, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const tempBase = process.env.BOARD_TEST_TEMP ?? tmpdir();
@@ -130,11 +131,34 @@ const statusOnly = { schema_version: 1, status_only: [{ project: "quiet", actor:
 const interactiveTokens = Object.fromEntries(["local-codex-chat", "local-claude-chat", "local-devin-chat"].map(actor => [actor, "iris-dialog-" + key()]));
 const interactiveRegistry = { schema_version: 1, project: "dialog-test", writers: Object.entries(interactiveTokens).map(([actor, token]) =>
   ({ actor, token_sha256: sha(token), enabled: true, policy: "restricted" })) };
-function writeTestEnv(handoff = null) {
+function writeTestEnv(handoff = null, leaseMs = 2000) {
   writeFileSync(join(temp, "test.env"),
     `BOARD_MUSE_SIBLINGS='${JSON.stringify(siblingWriters)}'\n` +
     `BOARD_MUSE_MAIN='${JSON.stringify(personalWriters)}'\n` +
-    `BOARD_INTERACTIVE_CLAIM='${JSON.stringify(interactiveRegistry)}'\nBOARD_CONFIGURED_HANDOFF='${JSON.stringify(handoff)}'\nBOARD_WRITERS='${JSON.stringify(writers)}'\nBOARD_STATUS_ONLY='${JSON.stringify(statusOnly)}'\nBOARD_POLL_INTERVALS='{"muse":600}'\nACCESS_TEAM_DOMAIN=${team}\nACCESS_AUD=${AUD}\nBOARD_OWNERS=other@example.com, ${OWNER.toUpperCase()}\nBOARD_LIMIT_ITEMS=${handoff ? 48 : 29}\nBOARD_LEASE_MS=2000\nBOARD_PUBLIC_ORIGIN=${base}\n`);
+    `BOARD_INTERACTIVE_CLAIM='${JSON.stringify(interactiveRegistry)}'\nBOARD_CONFIGURED_HANDOFF='${JSON.stringify(handoff)}'\nBOARD_WRITERS='${JSON.stringify(writers)}'\nBOARD_STATUS_ONLY='${JSON.stringify(statusOnly)}'\nBOARD_POLL_INTERVALS='{"muse":600}'\nACCESS_TEAM_DOMAIN=${team}\nACCESS_AUD=${AUD}\nBOARD_OWNERS=other@example.com, ${OWNER.toUpperCase()}\nBOARD_LIMIT_ITEMS=${handoff ? 48 : 29}\nBOARD_LEASE_MS=${leaseMs}\nBOARD_PUBLIC_ORIGIN=${base}\n`);
+}
+// Native client acceptance is opt-in. Both MCP registrations point at this local Worker.
+async function testNativeCodex() {
+  const codexDir = join(temp, "codex");
+  mkdirSync(codexDir, { recursive: true });
+  writeTestEnv(null, 120_000);
+  await start();
+  const project = interactiveRegistry.project, item = "native-claim-test";
+  const seeded = await call(K.alpha, "board_upsert_item", {
+    project, item_id: item, expected_revision: 0, kind: "task", state: "planned", title: "Test client reconnection",
+  });
+  if (!seeded.ok) throw new Error("Could not create native acceptance card");
+  writeFileSync(join(codexDir, "config.toml"), [
+    '[mcp_servers.iris-self]', `url = "${base}/board/mcp"`, 'bearer_token_env_var = "IRIS_FIXTURE_CLAIM"',
+    '[mcp_servers.iris-observer]', `url = "${base}/board/mcp"`, 'bearer_token_env_var = "IRIS_FIXTURE_OBSERVER"',
+  ].join("\n"));
+  const { stdout } = await promisify(execFile)(process.env.PYTHON || "python", [
+    join(root, "test", "codex_claim.py"), "--project", project, "--item", item,
+    "--reader-server", "iris-observer", "--result", "The replacement client resumed the same request.",
+  ], { cwd: temp, env: { ...process.env, CODEX_HOME: codexDir,
+    IRIS_FIXTURE_CLAIM: interactiveTokens["local-codex-chat"], IRIS_FIXTURE_OBSERVER: K.alpha } });
+  console.log(stdout.trim());
+  passed += 1;
 }
 async function main() {
   mkdirSync(temp, { recursive: true });
@@ -1316,7 +1340,8 @@ async function testInteractiveClaims(ownerPost, outsideItemId) {
 
 let crashed = null;
 try {
-  await main();
+  if (process.argv[2] === "--codex-claim") await testNativeCodex();
+  else await main();
 } catch (e) {
   crashed = e;
 } finally {

@@ -101,6 +101,18 @@ Cloudflare のアカウントと、Cloudflare で管理しているドメイン�
 
 `board-worker/` で `pnpm test` を実行します。先に `test/route.test.mjs` が、振り分けと cron の判断（持ち主の順番の読み方・拾っているかの見分け・Devin を起こす条件）を、看板・Devin の代役で Node の上だけで確かめます。続けて `test/board.test.mjs` が、`wrangler dev`（手元の workerd）の上で、鍵の拒否・Access の署名の確認・OAuth の一周（発見・client の登録・許可の画面・PKCE・token・使い回した code の取り消し）・項目と出来事の規則・持ち主が画面から書く操作（ほかのサイトからの要求の拒否を含む）・上限・再起動後も残ることを確かめます。一時フォルダは OS の一時フォルダ（`BOARD_TEST_TEMP` で変えられます）に作り、終わると消します。
 
+#### Codex を再起動して引受を再開する試験
+
+`board-worker/` で `node test/board.test.mjs --codex-claim` を実行します。Python 3 と Codex CLI が必要です。一時的なローカル看板、試験カード、Codex 設定を用意し、実際の Codex プロセスを2回起動します。最初の受領応答を捨て、看板の受領を別の接続で確認してから最初のプロセスを終了します。次のプロセスには試験側が元の試行 ID を渡します。同じ依頼番号・世代で再開でき、別試行が競合になり、元カードに開始・進捗・指定した成果・完了が各1件残れば成功です。
+
+登録済みの試験用看板で実行する場合は、新しい未割当カードを1枚用意して以下の値を指定します。このコマンドはカードを実際に完了させます。`--reader-server` には同じ看板の一覧を読める既存の MCP 接続名を指定します。読み取り操作名が異なる環境では `--reader-tool` で指定できます。
+
+```sh
+python test/codex_claim.py --project demo-trial --item fresh-test-card --result "Glossary entry checked." --server iris-self --reader-server iris-observer
+```
+
+検収プログラムが操作と成果文を指定します。普段の会話が自然文から操作を選ぶ場面は、その会話で別途確認します。
+
 ## 参照実装（iris）
 
 計画と許可、判断待ち、実行の状態、成果の根拠を一つの流れで確かめる、手元専用の参照実装です。2026-11-22 に凍結しました（#46）。今の状態の正本は看板（`board-worker/`）で、ここには新しい機能を足しません。起動の仕方・MCP・看板・状態の診断と復旧は [`iris/README.md`](iris/README.md) にまとめています。試験は `iris/` で `cargo test --locked` を実行します。
