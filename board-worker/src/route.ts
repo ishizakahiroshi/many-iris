@@ -12,11 +12,12 @@
  * the cloud (the board starts its sessions), `vps-*` run on the always-on
  * server, `local-*` on the owner's PC. `owner` and `hold` are not writers.
  */
+export const MUSE_SIBLINGS = ["muse-dev", "muse-invest", "muse-deal", "muse-ne"] as const;
 export const INTERACTIVE_TARGETS = ["local-codex-chat", "local-claude-chat", "local-devin-chat"] as const;
 export const isInteractiveTarget = (value: unknown): boolean => INTERACTIVE_TARGETS.some(name => name === value);
 
 export const HANDOFF_TARGETS = [
-  "devin", "vps-claude", "local-claude", "vps-devin", "local-devin", "muse", "grokbot", "dots", "owner", "hold",
+  "devin", "vps-claude", "local-claude", "vps-devin", "local-devin", "muse", ...MUSE_SIBLINGS, "grokbot", "dots", "owner", "hold",
   ...INTERACTIVE_TARGETS,
 ] as const;
 export type HandoffTarget = (typeof HANDOFF_TARGETS)[number];

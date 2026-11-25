@@ -19,6 +19,10 @@ const base = `http://127.0.0.1:${port}`;
 
 const key = () => randomBytes(32).toString("hex");
 const sha = (s) => createHash("sha256").update(s).digest("hex");
+const siblingKeys = new Map(["muse-dev", "muse-invest", "muse-deal", "muse-ne"].map(actor => [actor, key()]));
+const siblingWriters = { schema_version: 1, writers: [...siblingKeys].map(([actor, token]) => ({
+  actor, token_sha256: sha(token), enabled: true, policy: "restricted",
+})) };
 const K = { alpha: key(), beta: key(), stranger: key(), muse: key(), vps: key(), devin: key(), local: key(), restricted: key(), restrictedRevoked: key() };
 const writers = { schema_version: 1, writers: [
   { actor: "alpha", token_sha256: sha(K.alpha), enabled: true },
@@ -126,6 +130,7 @@ const interactiveRegistry = { schema_version: 1, project: "dialog-test", writers
   ({ actor, token_sha256: sha(token), enabled: true, policy: "restricted" })) };
 function writeTestEnv(handoff = null) {
   writeFileSync(join(temp, "test.env"),
+    `BOARD_MUSE_SIBLINGS='${JSON.stringify(siblingWriters)}'\n` +
     `BOARD_INTERACTIVE_CLAIM='${JSON.stringify(interactiveRegistry)}'\nBOARD_CONFIGURED_HANDOFF='${JSON.stringify(handoff)}'\nBOARD_WRITERS='${JSON.stringify(writers)}'\nBOARD_STATUS_ONLY='${JSON.stringify(statusOnly)}'\nACCESS_TEAM_DOMAIN=${team}\nACCESS_AUD=${AUD}\nBOARD_OWNERS=other@example.com, ${OWNER.toUpperCase()}\nBOARD_LIMIT_ITEMS=${handoff ? 48 : 29}\nBOARD_LEASE_MS=2000\nBOARD_PUBLIC_ORIGIN=${base}\n`);
 }
 async function main() {
@@ -1060,6 +1065,16 @@ check("the chat page is served", chatPage.status === 200 && (await chatPage.text
   check("the owner can quarantine and release the expired run", (await ownerCode({ op: "mark_unknown", item_id: "stop1", request_id: expiringRequest })) === "200 OK" &&
     (await ownerCode({ op: "release", item_id: "stop1", request_id: expiringRequest })) === "200 OK");
 
+  for (const [actor, token] of siblingKeys) {
+    check(`the owner can assign to ${actor}`, (await ownerCode({ op: "hand", item_id: "stop1", to: actor })) === "200 OK");
+    for (const [reader, readerKey] of siblingKeys) {
+      const work = await call(readerKey, "board_my_work", {});
+      check(`${reader} reads only its own assignment to ${actor}`, Array.isArray(work.items) &&
+        work.items.length === (reader === actor ? 1 : 0) && (reader !== actor || work.items[0].item_id === "stop1"));
+    }
+    check(`${actor} cannot list the full board`, (await call(token, "board_list", {})).rpcError !== undefined);
+    check(`take back from ${actor}`, (await ownerCode({ op: "take_back", item_id: "stop1" })) === "200 OK");
+  }
   check("the owner can assign directly to dots", (await ownerCode({ op: "hand", item_id: "stop1", to: "dots" })) === "200 OK");
   const dotsWork = await call(dotsToken, "board_my_work", {});
   check("dots sees only its own assignment", dotsWork.items?.length === 1 && dotsWork.items[0].item_id === "stop1" &&

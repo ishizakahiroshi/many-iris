@@ -22,7 +22,7 @@ import { DISPATCH_ACTOR, runDispatcher, spawnDevinSession, type DispatchDeps } f
 import { authenticate } from "./keys";
 import { handle, type ToolPolicy } from "./mcp";
 import { interactiveConfig, interactivePrincipal } from "./interactive";
-import { isInteractiveTarget } from "./route";
+import { isInteractiveTarget, MUSE_SIBLINGS } from "./route";
 import { SCOPE, authorize } from "./oauth";
 import { parseStatusOnly } from "./status-only";
 import { validActor, validItemId } from "./rules";
@@ -44,6 +44,8 @@ export interface Env {
   BOARD_PUBLIC_ORIGIN?: string;
   /** JSON: {"schema_version":1,"writers":[{"actor","token_sha256","enabled"}]} */
   BOARD_WRITERS?: string;
+  /** Separate key list so adding a sibling never replaces the board's existing credentials. */
+  BOARD_MUSE_SIBLINGS?: string;
   /** JSON: {"schema_version":1,"status_only":[{"project","actor"}]} — work in these
    * projects may only be taken by the registered actor as its named destination,
    * and its runs report the fixed status words (status-only.ts, #50). */
@@ -656,7 +658,12 @@ function providerFor(origin: string): OAuthProvider<Env> {
         if (!actor) throw new ExternalTokenError("invalid_token", { description: "Invalid interactive registration", statusCode: 401 });
         return { props: { actor, policy: "interactive", writerKey: true }, audience: resource };
       }
-      const who = await authenticate(env.BOARD_WRITERS, token);
+      let who = await authenticate(env.BOARD_WRITERS, token);
+      if (!who.ok && who.reason === "unknown" && env.BOARD_MUSE_SIBLINGS) {
+        const sibling = await authenticate(env.BOARD_MUSE_SIBLINGS, token);
+        if (sibling.ok && sibling.policy === "restricted" && MUSE_SIBLINGS.some((actor) => actor === sibling.actor)) who = sibling;
+        if (!sibling.ok && sibling.reason === "disabled") who = sibling;
+      }
       if (who.ok) return { props: { actor: who.actor, policy: who.policy, writerKey: true }, audience: resource };
       if (who.reason === "disabled") {
         throw new ExternalTokenError("invalid_token", { description: "This key is switched off", statusCode: 403 });
