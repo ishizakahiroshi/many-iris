@@ -39,7 +39,7 @@
 // - One run per pass, and a daily cap, bound what an unattended
 //   picker can do before a person looks.
 
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BoardRefusal, BoardUnreachable } from "./board-client.mjs";
 import { takeoverRef } from "./takeover.mjs";
@@ -98,11 +98,33 @@ export function eligible(item, config) {
   if (handoff.to !== config.writer) return null;
   if (config.ownerOnly) {
     const trusted = new Set([OWNER_ACTOR, ...(config.trustedRequesters ?? [])]);
-    if (!trusted.has(handoff.requested_by) || !trusted.has(handoff.to_set_by)) return null;
+    if (!trusted.has(handoff.requested_by) || !trusted.has(handoff.to_set_by)) {
+      if (!matchesConfiguredRequest(item, config)) return null;
+    }
   }
   const title = typeof handoff.title === "string" ? handoff.title.trim() : "";
   if (title.length === 0) return null;
   return { itemId: item.item_id, project: item.project ?? null, requestId: handoff.request_id, title };
+}
+
+// The operator may permit one request returned by an authenticated handoff.
+// The receipt stays private to the service and must name this exact board item and run.
+function matchesConfiguredRequest(item, config) {
+  const path = process.env.PICKER_SINGLE_REQUEST_FILE;
+  if (!path || item.state !== "planned" || item.handoff.generation !== 1) return false;
+  try {
+    const permit = JSON.parse(readFileSync(path, "utf8"));
+    return typeof permit.actor === "string" && permit.actor.length > 0 && permit.actor !== config.writer &&
+      Number.isSafeInteger(permit.expires_at) && permit.expires_at > Date.now() &&
+      typeof permit.board === "string" && permit.board === config.boardUrl &&
+      permit.writer === config.writer && permit.project === item.project &&
+      Number.isSafeInteger(permit.created_at) &&
+      permit.item_id === item.item_id && permit.created_at === item.created_at &&
+      permit.request_id === item.handoff.request_id &&
+      permit.actor === item.handoff.requested_by && permit.actor === item.handoff.to_set_by;
+  } catch {
+    return false;
+  }
 }
 
 /**

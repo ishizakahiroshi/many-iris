@@ -1464,7 +1464,8 @@ export class Store {
    * handoff.request_id; whoever takes the work sends that id to
    * board_accept_handoff.
    */
-  requestHandoff(actor: string, input: unknown, newId: (day: string | null, prefix?: string) => string): Record<string, unknown> {
+  requestHandoff(actor: string, input: unknown, newId: (day: string | null, prefix?: string) => string,
+    configured?: { project: string; created_at: number; expires_at: number }): Record<string, unknown> {
     const obj = asObject(input);
     onlyKeys(obj, ["item_id", "day", "to"]);
     const itemId = requiredStr(obj, "item_id");
@@ -1473,6 +1474,9 @@ export class Store {
     return this.tx(() => {
       const item = this.loadItem(itemId);
       if (item === null) throw new BoardError("NOT_FOUND", "No such item");
+      if (configured && (item.project !== configured.project || item.created_at !== configured.created_at ||
+          configured.expires_at <= Date.now() || this.loadGeneration(itemId) !== null || this.loadHandoff(itemId) !== null))
+        throw new BoardError("FORBIDDEN", "Configured handoff is unavailable or already used");
       this.handOver(actor, item, day, to, newId);
       return { ok: true, changed: true, item, handoff: this.loadHandoff(itemId) };
     });

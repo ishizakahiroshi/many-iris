@@ -121,9 +121,9 @@ const code = (res) => res?.error?.code ?? res?.rpcError?.code ?? "OK";
 // the writer keys — never something a request can switch on.
 const statusOnly = { schema_version: 1, status_only: [{ project: "quiet", actor: "muse" }] };
 
-function writeTestEnv() {
+function writeTestEnv(handoff = null) {
   writeFileSync(join(temp, "test.env"),
-    `BOARD_WRITERS='${JSON.stringify(writers)}'\nBOARD_STATUS_ONLY='${JSON.stringify(statusOnly)}'\nACCESS_TEAM_DOMAIN=${team}\nACCESS_AUD=${AUD}\nBOARD_OWNERS=other@example.com, ${OWNER.toUpperCase()}\nBOARD_LIMIT_ITEMS=27\nBOARD_LEASE_MS=2000\nBOARD_PUBLIC_ORIGIN=${base}\n`);
+    `BOARD_CONFIGURED_HANDOFF='${JSON.stringify(handoff)}'\nBOARD_WRITERS='${JSON.stringify(writers)}'\nBOARD_STATUS_ONLY='${JSON.stringify(statusOnly)}'\nACCESS_TEAM_DOMAIN=${team}\nACCESS_AUD=${AUD}\nBOARD_OWNERS=other@example.com, ${OWNER.toUpperCase()}\nBOARD_LIMIT_ITEMS=28\nBOARD_LEASE_MS=2000\nBOARD_PUBLIC_ORIGIN=${base}\n`);
 }
 async function main() {
   mkdirSync(temp, { recursive: true });
@@ -1118,14 +1118,14 @@ check("the chat page is served", chatPage.status === 200 && (await chatPage.text
   const quietDone = await call(K.muse, "board_complete_handoff", { ...fence, outcome: "done", text: "状態：完了" });
   check("a status-word completion closes the work", quietDone.ok === true && quietDone.item?.state === "done", JSON.stringify(quietDone));
 
-  // --- the item limit (27 in this run)
+  // --- the item limit (28 in this run)
   let lastCode = "OK";
-  for (let n = 0; n < 27 && lastCode === "OK"; n++) {
+  for (let n = 0; n < 28 && lastCode === "OK"; n++) {
     lastCode = code(await call(K.alpha, "board_upsert_item", { item_id: `fill${n}`, project: "demo", kind: "task", title: `f${n}`, state: "planned" }));
   }
   check("item limit", lastCode === "BOARD_ITEM_LIMIT");
   list = await call(K.alpha, "board_list", {});
-  check("item count stays at the limit", list.counts.items === 27, String(list.counts.items));
+  check("item count stays at the limit", list.counts.items === 28, String(list.counts.items));
   // The counts are kept by triggers (issue #38), not counted per call: they must
   // still match the rows. Events are never deleted and seq is the rowid, so
   // the newest seq is the number of events.
@@ -1160,7 +1160,9 @@ check("the chat page is served", chatPage.status === 200 && (await chatPage.text
   check("trusted writer sees its previously accepted unaddressed task", hasLegacyAssignment(await call(K.muse, "board_my_work", {})));
   stop();
   writers.writers.find(w => w.actor === "muse").policy = "restricted";
-  writeTestEnv();
+  const target = list.items.find(i => i.item_id.startsWith("fill"));
+  writeTestEnv({ actor: "oauth-test-app", project: target.project, item_id: target.item_id,
+    created_at: target.created_at, to: "local-claude", expires_at: Date.now() + 300_000 });
   await new Promise((r) => setTimeout(r, 1500));
   await start();
   check("an unchanged revision survives a worker restart", (await snapshot(page.revision)).unchanged);
@@ -1186,6 +1188,15 @@ check("the chat page is served", chatPage.status === 200 && (await chatPage.text
   check("older activity is complete across the 500-event page boundary", firstBatch.events.length === 500 && rest.events.length >= 1 &&
     [...firstBatch.events, ...rest.events].every((e, i) => e.seq === i + 1) && rest.events.at(-1).seq === busy.next_since_seq);
   check("a writer's free-form note does not claim a historical acceptance", rest.events.at(-1).kind === "note");
+  const single = "board_request_configured_handoff";
+  const sender = (await newGrant()).access_token;
+  check("ordinary writer cannot call configured handoff", code(await call(K.alpha, single, {})) === -32602);
+  check("restricted OAuth cannot call configured handoff", code(await call(dotsToken, single, {})) === -32602);
+  check("caller cannot replace the configured destination", code(await call(sender, single, { to: "muse" })) === -32602);
+  const sent = await call(sender, single, {});
+  check("configured OAuth hands over its single card", sent.ok && sent.item.item_id === target.item_id &&
+    sent.handoff.to === "local-claude" && sent.handoff.requested_by === "oauth-test-app");
+  check("configured handoff rejects a repeat", code(await call(sender, single, {})) === "FORBIDDEN");
 }
 
 let crashed = null;

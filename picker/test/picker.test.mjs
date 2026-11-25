@@ -29,6 +29,31 @@ const baseConfig = {
   maxRunsPerDay: 6,
 };
 
+{
+  const dir = mkdtempSync(join(tmpdir(), "iris-single-"));
+  const path = join(dir, "permit.json");
+  const old = process.env.PICKER_SINGLE_REQUEST_FILE;
+  const config = { ...baseConfig, boardUrl: "https://example.test/board/mcp" };
+  const task = item({ created_at: 123 }, { generation: 1, requested_by: "sender", to_set_by: "sender" });
+  const grant = { actor: "sender", writer: config.writer, board: config.boardUrl, project: task.project,
+    created_at: 123, item_id: task.item_id, request_id: task.handoff.request_id, expires_at: Date.now() + 60_000 };
+  try {
+    process.env.PICKER_SINGLE_REQUEST_FILE = path;
+    check("missing permit refuses the sender", eligible(task, config) === null);
+    writeFileSync(path, JSON.stringify(grant));
+    check("one configured request is eligible", eligible(task, config)?.requestId === grant.request_id);
+    for (const [key, value] of Object.entries({ board: "other", actor: "other", writer: "other", project: "other",
+      created_at: 456, item_id: "other", request_id: "other", expires_at: 0 })) {
+      writeFileSync(path, JSON.stringify({ ...grant, [key]: value }));
+      check(`different permit ${key} is refused`, eligible(task, config) === null);
+    }
+  } finally {
+    if (old === undefined) delete process.env.PICKER_SINGLE_REQUEST_FILE;
+    else process.env.PICKER_SINGLE_REQUEST_FILE = old;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 function item(overrides = {}, handoffOverrides = {}) {
   return {
     item_id: "task1",

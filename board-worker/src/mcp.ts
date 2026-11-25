@@ -22,6 +22,9 @@ function tool(name: string, description: string, properties: Json, required: str
 const text = (description: string) => ({ type: "string", description });
 const clearable = (description: string) => ({ type: ["string", "null"], description });
 
+const configuredTool = tool("board_request_configured_handoff",
+  "Send the single card and destination preselected by the board owner. Takes no arguments and can hand over this card only once.", {}, []);
+
 export const TOOLS: Json[] = [
   tool(
     "board_upsert_item",
@@ -262,7 +265,7 @@ function argumentsMatchSchema(definition: Json, args: Json): boolean {
 
 /** Handles one JSON-RPC message. Returns `null` for a notification (the HTTP
  * layer answers 202 with no body), otherwise the HTTP status and body. */
-export async function handle(request: unknown, run: ToolRunner, policy: ToolPolicy = "trusted"): Promise<{ status: number; body: Json } | null> {
+export async function handle(request: unknown, run: ToolRunner, policy: ToolPolicy = "trusted", configured = false): Promise<{ status: number; body: Json } | null> {
   if (request === null || typeof request !== "object" || Array.isArray(request))
     return { status: 400, body: errorResponse(null, -32600, "Invalid JSON-RPC request") };
   const r = request as Json;
@@ -300,10 +303,10 @@ export async function handle(request: unknown, run: ToolRunner, policy: ToolPoli
       return ok({});
     case "tools/list":
       if ("cursor" in p) return { status: 200, body: errorResponse(r.id, -32602, "Pagination cursor is not supported") };
-      return ok({ tools: policy === "restricted" ? TOOLS.filter((t) => RESTRICTED_TOOLS.has(t.name as string)) : TOOLS });
+      return ok({ tools: policy === "restricted" ? TOOLS.filter((t) => RESTRICTED_TOOLS.has(t.name as string)) : configured ? [...TOOLS, configuredTool] : TOOLS });
     case "tools/call": {
       const name = p.name;
-      const definition = TOOLS.find((t) => t.name === name);
+      const definition = configured && name === configuredTool.name ? configuredTool : TOOLS.find((t) => t.name === name);
       if (typeof name !== "string" || definition === undefined)
         return { status: 200, body: errorResponse(r.id, -32602, "Unknown or invalid tool") };
       if (policy === "restricted" && !RESTRICTED_TOOLS.has(name))
