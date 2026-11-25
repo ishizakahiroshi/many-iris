@@ -91,6 +91,12 @@ Cloudflare のアカウントと、Cloudflare で管理しているドメイン�
 
 あとから書く人を足すときは、手順 4 を同じ一覧に対して繰り返し、一覧を wrangler secret put BOARD_WRITERS で上げ直します。一覧のファイルを変えただけでは、看板に効きません。
 
+### Windows の AI 会話から引き受ける
+
+手元の Codex、Claude Code、Devin CLI にはそれぞれ専用の担当名を登録できます。管理者は Windows の PowerShell 7 で `board-worker/scripts/register-interactive.ps1 -Endpoint https://<看板のホスト>/board/mcp -Project <案件名>` を実行します。出力された登録一覧を Worker のシークレット `BOARD_INTERACTIVE_CLAIM` に設定してください。この一覧には担当名と鍵のハッシュが入ります。PC に保存する鍵は Windows のユーザー単位で暗号化されます。
+
+各クライアントの stdio MCP に `pwsh -NoProfile -File <LocalAppData>/ManyIris/interactive/interactive-mcp.ps1 -Actor <担当名>` を登録します。担当名は順に `local-codex-chat`、`local-claude-chat`、`local-devin-chat` です。登録した会話で `board_my_work` を呼ぶと、対象案件の引受候補と試行 ID が返ります。選んだカードを `board_claim_item` で受領し、同じ試行 ID で進捗と成果を返します。送信を再試行するときも同じ ID を使います。試行 ID はカードの本文や履歴に書かず、会話内で保管してください。
+
 ### 試験
 
 `board-worker/` で `pnpm test` を実行します。先に `test/route.test.mjs` が、振り分けと cron の判断（持ち主の順番の読み方・拾っているかの見分け・Devin を起こす条件）を、看板・Devin の代役で Node の上だけで確かめます。続けて `test/board.test.mjs` が、`wrangler dev`（手元の workerd）の上で、鍵の拒否・Access の署名の確認・OAuth の一周（発見・client の登録・許可の画面・PKCE・token・使い回した code の取り消し）・項目と出来事の規則・持ち主が画面から書く操作（ほかのサイトからの要求の拒否を含む）・上限・再起動後も残ることを確かめます。一時フォルダは OS の一時フォルダ（`BOARD_TEST_TEMP` で変えられます）に作り、終わると消します。

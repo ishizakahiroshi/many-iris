@@ -20,7 +20,9 @@ import { accessUser, type AccessResult } from "./access";
 import { ATTACHMENT_MAX_BYTES, IMAGE_MAX_BYTES, attachmentKey, cleanName, isImageType, parseText, sliceChars, sniffImage, toBase64 } from "./attachments";
 import { DISPATCH_ACTOR, runDispatcher, spawnDevinSession, type DispatchDeps } from "./dispatch.ts";
 import { authenticate } from "./keys";
-import { handle } from "./mcp";
+import { handle, type ToolPolicy } from "./mcp";
+import { interactiveConfig, interactivePrincipal } from "./interactive";
+import { isInteractiveTarget } from "./route";
 import { SCOPE, authorize } from "./oauth";
 import { parseStatusOnly } from "./status-only";
 import { validActor, validItemId } from "./rules";
@@ -29,6 +31,7 @@ import { DEFAULT_LIMITS, Store, guarded, type Limits } from "./store";
 import { HANDOFF_LEASE_MS } from "./resume";
 
 export interface Env {
+  BOARD_INTERACTIVE_CLAIM?: string;
   BOARD_CONFIGURED_HANDOFF?: string;
   BOARD: DurableObjectNamespace<BoardStore>;
   /** OAuth clients, grants and tokens (the library's storage). */
@@ -88,7 +91,23 @@ export class BoardStore extends DurableObject<Env> {
     this.store = new Store(ctx.storage, limitsFrom(env), publicOrigin(env.BOARD_PUBLIC_ORIGIN), policies);
     ctx.blockConcurrencyWhile(async () => this.store.init());
   }
-  async run(tool: string, actor: string, args: Record<string, unknown>, policy: "trusted" | "restricted" = "trusted"): Promise<Record<string, unknown>> {
+  async run(tool: string, actor: string, args: Record<string, unknown>, policy: ToolPolicy = "trusted"): Promise<Record<string, unknown>> {
+    if (policy === "interactive" || isInteractiveTarget(actor)) {
+      const config = interactiveConfig(this.env.BOARD_INTERACTIVE_CLAIM);
+      if (policy !== "interactive" || !config?.enabled.includes(actor))
+        return { ok: false, error: { code: "FORBIDDEN", detail: "No interactive registration" } };
+      if (tool === "board_my_work") return guarded(() => ({
+        ...this.store.interactiveWork(actor, config.project), new_attempt_id: crypto.randomUUID(),
+      }));
+      const { attempt_id, ...input } = args;
+      if (typeof attempt_id !== "string" || !/^(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/i.test(attempt_id))
+        return { ok: false, error: { code: "INVALID", detail: "Expected a private random attempt id" } };
+      const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(attempt_id));
+      const hash = Array.from(new Uint8Array(digest), v => v.toString(16).padStart(2, "0")).join("");
+      const result = guarded(() => this.store.interactiveRun(tool, actor, config.project, input, hash, newBacklogId));
+      if (result.ok && result.changed !== false) this.pokeWatchers();
+      return result;
+    }
     // Every call with a writer's key says that writer is running (the owner's
     // order passes over takers that stopped coming). A failure here must not
     // cost the call itself.
@@ -406,8 +425,9 @@ const mcpHandler = {
     const props = (ctx as ExecutionContext & { props?: { actor?: unknown; policy?: unknown; writerKey?: boolean } }).props;
     const actor = props?.actor;
     if (typeof actor !== "string" || !validActor(actor)) return failure(401, "AUTH", "A valid key is required");
-    const policy = props?.policy === "restricted" ? "restricted" : "trusted";
-    if (policy === "restricted" && request.method === "GET" && (request.headers.get("upgrade") ?? "").toLowerCase() === "websocket")
+    const policy = props?.policy === "interactive" ? "interactive" : props?.policy === "restricted" ? "restricted" : "trusted";
+    if (isInteractiveTarget(actor) !== (policy === "interactive")) return failure(403, "AUTH", "Mismatched interactive registration");
+    if (policy !== "trusted" && request.method === "GET" && (request.headers.get("upgrade") ?? "").toLowerCase() === "websocket")
       return failure(404, "NOT_FOUND", "Not found");
 
     // A picker watching for work: GET + Upgrade on the same protected path
@@ -631,6 +651,11 @@ function providerFor(origin: string): OAuthProvider<Env> {
     // Writer keys (many-ai-cli, Muse) keep working: they are this board's own keys,
     // checked against the hashes in BOARD_WRITERS, never forwarded anywhere.
     resolveExternalToken: async ({ token, env }) => {
+      if (token.startsWith("iris-dialog-")) {
+        const actor = await interactivePrincipal(env.BOARD_INTERACTIVE_CLAIM, token);
+        if (!actor) throw new ExternalTokenError("invalid_token", { description: "Invalid interactive registration", statusCode: 401 });
+        return { props: { actor, policy: "interactive", writerKey: true }, audience: resource };
+      }
       const who = await authenticate(env.BOARD_WRITERS, token);
       if (who.ok) return { props: { actor: who.actor, policy: who.policy, writerKey: true }, audience: resource };
       if (who.reason === "disabled") {
