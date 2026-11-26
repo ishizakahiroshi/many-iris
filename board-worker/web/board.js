@@ -202,7 +202,7 @@ import { ActivityHistory, actuals, boardDay, dateLabel, mergeBoard } from './boa
   const targets = [
     ['', 'おまかせ'], ['vps-claude', 'VPS の claude -p'], ['local-claude', '手元 PC の claude -p'],
     ['devin', 'Devin（クラウド）'], ['vps-devin', 'Devin（VPS）'], ['local-devin', 'Devin（手元 PC）'],
-    ['muse', 'Muse'], ['muse-dev', 'MuseDev'], ['muse-invest', 'MuseInvest'],
+    ['muse', 'MuseBot'], ['muse-main', 'MuseMain'], ['muse-dev', 'MuseDev'], ['muse-invest', 'MuseInvest'],
     ['muse-deal', 'MuseDeal'], ['muse-ne', 'MuseNe'],
     ['grokbot', 'GrokBot'], ['dots', 'dots'], ['owner', '自分'], ['hold', '保留'],
   ];

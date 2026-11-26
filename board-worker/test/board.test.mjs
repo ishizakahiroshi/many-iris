@@ -20,6 +20,8 @@ const base = `http://127.0.0.1:${port}`;
 const key = () => randomBytes(32).toString("hex");
 const sha = (s) => createHash("sha256").update(s).digest("hex");
 const siblingKeys = new Map(["muse-dev", "muse-invest", "muse-deal", "muse-ne"].map(actor => [actor, key()]));
+const mainKey = key();
+const personalWriters = { schema_version: 1, writers: [{ actor: "muse-main", token_sha256: sha(mainKey), enabled: true, policy: "restricted" }] };
 const siblingWriters = { schema_version: 1, writers: [...siblingKeys].map(([actor, token]) => ({
   actor, token_sha256: sha(token), enabled: true, policy: "restricted",
 })) };
@@ -131,6 +133,7 @@ const interactiveRegistry = { schema_version: 1, project: "dialog-test", writers
 function writeTestEnv(handoff = null) {
   writeFileSync(join(temp, "test.env"),
     `BOARD_MUSE_SIBLINGS='${JSON.stringify(siblingWriters)}'\n` +
+    `BOARD_MUSE_MAIN='${JSON.stringify(personalWriters)}'\n` +
     `BOARD_INTERACTIVE_CLAIM='${JSON.stringify(interactiveRegistry)}'\nBOARD_CONFIGURED_HANDOFF='${JSON.stringify(handoff)}'\nBOARD_WRITERS='${JSON.stringify(writers)}'\nBOARD_STATUS_ONLY='${JSON.stringify(statusOnly)}'\nBOARD_POLL_INTERVALS='{"muse":600}'\nACCESS_TEAM_DOMAIN=${team}\nACCESS_AUD=${AUD}\nBOARD_OWNERS=other@example.com, ${OWNER.toUpperCase()}\nBOARD_LIMIT_ITEMS=${handoff ? 48 : 29}\nBOARD_LEASE_MS=2000\nBOARD_PUBLIC_ORIGIN=${base}\n`);
 }
 async function main() {
@@ -1097,9 +1100,10 @@ check("the chat page is served", chatPage.status === 200 && (await chatPage.text
   check("the owner can quarantine and release the expired run", (await ownerCode({ op: "mark_unknown", item_id: "stop1", request_id: expiringRequest })) === "200 OK" &&
     (await ownerCode({ op: "release", item_id: "stop1", request_id: expiringRequest })) === "200 OK");
 
-  for (const [actor, token] of siblingKeys) {
+  const museConnectors = [...siblingKeys, ["muse-main", mainKey]];
+  for (const [actor, token] of museConnectors) {
     check(`the owner can assign to ${actor}`, (await ownerCode({ op: "hand", item_id: "stop1", to: actor })) === "200 OK");
-    for (const [reader, readerKey] of siblingKeys) {
+    for (const [reader, readerKey] of museConnectors) {
       const work = await call(readerKey, "board_my_work", {});
       check(`${reader} reads only its own assignment to ${actor}`, Array.isArray(work.items) &&
         work.items.length === (reader === actor ? 1 : 0) && (reader !== actor || work.items[0].item_id === "stop1"));
@@ -1107,6 +1111,14 @@ check("the chat page is served", chatPage.status === 200 && (await chatPage.text
     check(`${actor} cannot list the full board`, (await call(token, "board_list", {})).rpcError !== undefined);
     check(`take back from ${actor}`, (await ownerCode({ op: "take_back", item_id: "stop1" })) === "200 OK");
   }
+  await ownerPost({ op: "hand", item_id: "stop1", to: "muse-main" });
+  const personalItem = (await call(mainKey, "board_my_work", {})).items[0];
+  const personalRequest = { item_id: personalItem.item_id, request_id: personalItem.handoff.request_id };
+  const personalRun = await call(mainKey, "board_accept_handoff", personalRequest);
+  const personalFence = { ...personalRequest, generation: personalRun.handoff.generation };
+  const personalResult = await call(mainKey, "board_complete_handoff", { ...personalFence, outcome: "done", text: "Synthetic result" });
+  check("the personal connector returns a result under its own identity", personalResult.handoff?.accepted_by === "muse-main" && personalResult.item?.state === "done");
+  await call(K.alpha, "board_upsert_item", { item_id: "stop1", state: "planned" });
   check("the owner can assign directly to dots", (await ownerCode({ op: "hand", item_id: "stop1", to: "dots" })) === "200 OK");
   const dotsWork = await call(dotsToken, "board_my_work", {});
   check("dots sees only its own assignment", dotsWork.items?.length === 1 && dotsWork.items[0].item_id === "stop1" &&

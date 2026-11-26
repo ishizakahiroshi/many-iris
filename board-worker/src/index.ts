@@ -22,7 +22,7 @@ import { DISPATCH_ACTOR, runDispatcher, spawnDevinSession, type DispatchDeps } f
 import { authenticate } from "./keys";
 import { handle, type ToolPolicy } from "./mcp";
 import { interactiveConfig, interactivePrincipal } from "./interactive";
-import { isInteractiveTarget, MUSE_SIBLINGS } from "./route";
+import { isInteractiveTarget, MUSE_MAIN, MUSE_SIBLINGS } from "./route";
 import { SCOPE, authorize } from "./oauth";
 import { parseStatusOnly } from "./status-only";
 import { pollIntervals } from "./poll";
@@ -47,6 +47,8 @@ export interface Env {
   BOARD_WRITERS?: string;
   /** Separate key list so adding a sibling never replaces the board's existing credentials. */
   BOARD_MUSE_SIBLINGS?: string;
+  /** Independent registration for the personal connector. */
+  BOARD_MUSE_MAIN?: string;
   /** JSON: {"schema_version":1,"status_only":[{"project","actor"}]} — work in these
    * projects may only be taken by the registered actor as its named destination,
    * and its runs report the fixed status words (status-only.ts, #50). */
@@ -668,6 +670,11 @@ function providerFor(origin: string): OAuthProvider<Env> {
         const sibling = await authenticate(env.BOARD_MUSE_SIBLINGS, token);
         if (sibling.ok && sibling.policy === "restricted" && MUSE_SIBLINGS.some((actor) => actor === sibling.actor)) who = sibling;
         if (!sibling.ok && sibling.reason === "disabled") who = sibling;
+      }
+      if (!who.ok && who.reason === "unknown" && env.BOARD_MUSE_MAIN) {
+        const personal = await authenticate(env.BOARD_MUSE_MAIN, token);
+        if (personal.ok && personal.actor === MUSE_MAIN && personal.policy === "restricted") who = personal;
+        if (!personal.ok && personal.reason === "disabled") who = personal;
       }
       if (who.ok) return { props: { actor: who.actor, policy: who.policy, writerKey: true }, audience: resource };
       if (who.reason === "disabled") {
