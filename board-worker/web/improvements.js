@@ -64,7 +64,8 @@ async function refresh(){
   pilotUntil=data.pilotUntil??0;
   const enabled=pilotUntil>Date.now();
   el('pilot').textContent=enabled ? '夜間の二者レビューを停止' : '二者レビューを2日間有効にする';
-  el('pilot-state').textContent=enabled ? '二者レビュー有効期限：'+new Date(pilotUntil).toLocaleString('ja-JP') : '夜間の二者レビューは停止中';
+  el('pilot').disabled=typeof data.pilotUntil!=='number';
+  el('pilot-state').textContent=el('pilot').disabled ? '二者レビューの設定を反映中です。画面は自動で更新されます。' : enabled ? '二者レビュー有効期限：'+new Date(pilotUntil).toLocaleString('ja-JP') : '夜間の二者レビューは停止中';
   const next=el('filter').value+JSON.stringify([items,pairs]);
   const shown=el('filter').value==='all' ? items : items.filter(i=>!['完了','凍結'].includes(i.choice));
   if(next!==signature && !el('items').querySelector('details[open]')){
