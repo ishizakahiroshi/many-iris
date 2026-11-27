@@ -21,6 +21,7 @@ export class Improvements {
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_decisions(seq INTEGER PRIMARY KEY,id TEXT NOT NULL,rev INTEGER NOT NULL,choice TEXT NOT NULL,reason TEXT NOT NULL,at INTEGER NOT NULL)");
     this.storage.sql.exec("CREATE INDEX IF NOT EXISTS improvement_decisions_id ON improvement_decisions(id,seq)");
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_auto(id TEXT PRIMARY KEY)");
+    this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_deployments(seq INTEGER PRIMARY KEY,git TEXT NOT NULL,version TEXT NOT NULL,at INTEGER NOT NULL)");
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_nights(day TEXT PRIMARY KEY,detail TEXT NOT NULL,at INTEGER NOT NULL)");
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_sources(id TEXT PRIMARY KEY,stamp TEXT NOT NULL)");
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_pilot(slot INTEGER PRIMARY KEY,expires INTEGER NOT NULL,granted_by TEXT NOT NULL)");
@@ -51,7 +52,8 @@ export class Improvements {
           const substantive=/根拠|推奨|未確認|要対応|正常|観測待ち|凍結/.test(report);
           return {...row,state:(view.item as {state:string}).state,report:report.slice(0,1700),substantive};
         });
-        return {ok:true, pilotUntil:grant?.expires ?? 0, pairs, nights:sql.exec("SELECT day,detail FROM improvement_nights ORDER BY day DESC LIMIT 7").toArray(), items:sql.exec("SELECT * FROM improvement_inputs ORDER BY changed DESC,id").toArray(), status:status ? JSON.parse(status.payload) : null};
+        const releases=sql.exec("SELECT git,version,at FROM improvement_deployments ORDER BY seq DESC LIMIT 7").toArray();
+        return {ok:true, releases, pilotUntil:grant?.expires ?? 0, pairs, nights:sql.exec("SELECT day,detail FROM improvement_nights ORDER BY day DESC LIMIT 7").toArray(), items:sql.exec("SELECT * FROM improvement_inputs ORDER BY changed DESC,id").toArray(), status:status ? JSON.parse(status.payload) : null};
       }
       if (agent && args.op === "pending") {
         const models = natural(args.models ?? 0);
@@ -67,6 +69,11 @@ export class Improvements {
       if (agent && args.op === "status") {
         const phase = line(args.phase, 20);
         if (!["巡回済み","失敗","停止中","確認中"].includes(phase)) throw invalid("Invalid phase");
+        if (args.release && typeof args.release==="object" && "git" in args.release && "version" in args.release) {
+          const git=line(args.release.git,40), version=line(args.release.version,36);
+          const last=sql.exec<{version:string}>("SELECT version FROM improvement_deployments ORDER BY seq DESC LIMIT 1").toArray()[0];
+          if (last?.version!==version) sql.exec("INSERT INTO improvement_deployments(git,version,at) VALUES(?,?,?)",git,version,now);
+        }
         sql.exec("INSERT OR REPLACE INTO improvement_status VALUES(1,?)",JSON.stringify({at:now,phase,detail:line(args.detail,500,true)}));
         return {ok:true};
       }
@@ -105,7 +112,8 @@ export class Improvements {
         if (old && !unchanged) sql.exec("UPDATE improvement_inputs SET title=?,body=?,source=?,rev=rev+1,models=0,imported=?,changed=? WHERE id=?",title,body,source,Number(discover),now,id);
         else if (!old) sql.exec("INSERT INTO improvement_inputs(id,title,body,source,rev,changed,imported) VALUES(?,?,?,?,1,?,?)",id,title,body,source,now,Number(discover));
         const entry = agent ? "VPS · GitHub" : String(args.browserFamily ?? "その他")+" · "+(args.voice===true ? "音声入力" : "テキスト入力");
-        sql.exec("UPDATE improvement_inputs SET entry=? WHERE id=?",entry,id);
+        const deployed=typeof args.deployedGit==="string" && /^[0-9a-f]{40}$/.test(args.deployedGit) && !agent ? " · 本番 "+args.deployedGit.slice(0,8) : "";
+        sql.exec("UPDATE improvement_inputs SET entry=? WHERE id=?",entry+deployed,id);
         const rev = (old?.rev ?? 0) + (unchanged ? 0 : 1);
         if (discover && (args.state==="closed" || args.state==="open")) {
           const automatic=sql.exec("SELECT id FROM improvement_auto WHERE id=?",id).toArray().length>0;

@@ -34,5 +34,5 @@ if (apply) {
     throw Error("Deployment inputs changed during the check.");
   }
   const secrets = secretsFile ? ["--secrets-file", secretsFile] : [];
-  execFileSync(process.execPath, [wrangler, "deploy", "--keep-vars", ...secrets, "--message", `Deploy board (${candidate})`], { cwd, stdio: "inherit" });
+  execFileSync(process.execPath, [wrangler, "deploy", "--keep-vars", ...secrets, "--tag", candidate, "--message", `Deploy board (${candidate})`], { cwd, stdio: "inherit" });
 }

@@ -57,6 +57,7 @@ async function refresh(){
   if(ticket!==generation)return;
   items=data.items;
   el('health').textContent=data.status ? 'VPS · '+(Date.now()-data.status.at>10*60000?'巡回の更新が途絶えています（直近：'+data.status.phase+'）':data.status.phase)+' ／ '+new Date(data.status.at).toLocaleString('ja-JP')+' ／ '+data.status.detail : 'VPS の初回巡回を待っています';
+  el('releases').replaceChildren(...(data.releases??[]).map(r=>make('li',new Date(r.at).toLocaleString('ja-JP')+' ／ Git '+r.git+' ／ Worker '+r.version)));
   el('nights').replaceChildren(...(data.nights??[]).map(n=>make('li',n.detail)));
   const frozen=items.filter(i=>i.choice==='凍結').length;
   el('summary').textContent='全 '+items.length+' 件 ／ やる '+items.filter(i=>i.choice==='やる').length+' 件 ／ 凍結 '+frozen+' 件 ／ 完了 '+items.filter(i=>i.choice==='完了').length+' 件';

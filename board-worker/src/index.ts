@@ -36,6 +36,7 @@ import { HANDOFF_LEASE_MS } from "./resume";
 
 export interface Env {
   IRIS_REVIEW_KEY_HASH?: string;
+  CF_VERSION_METADATA?: {id:string;tag:string;timestamp:string};
   BOARD_INTERACTIVE_CLAIM?: string;
   BOARD_CONFIGURED_HANDOFF?: string;
   BOARD: DurableObjectNamespace<BoardStore>;
@@ -456,6 +457,12 @@ function refusal(result: Record<string, unknown>): Response {
   return failure(ownerWriteStatus(error.code), String(error.code ?? "STORAGE"), String(error.detail ?? "Board unavailable"));
 }
 
+function deployedRevision(env: Env) {
+  const version=env.CF_VERSION_METADATA;
+  if (!version || !/^[0-9a-f]{40}$/.test(version.tag) || !/^[0-9a-f-]{36}$/.test(version.id)) return null;
+  return {git:version.tag,version:version.id};
+}
+
 function boardStub(env: Env) {
   return env.BOARD.get(env.BOARD.idFromName("board"));
 }
@@ -533,7 +540,7 @@ const siteHandler = {
       if (input && typeof input === "object" && "op" in input && input.op === "submit") {
         const ua = request.headers.get("user-agent") ?? "";
         const family = /Edg(?:e|iOS|A)?\//.test(ua) ? "Edge" : /(?:Chrome|CriOS)\//.test(ua) ? "Chrome" : /(?:Firefox|FxiOS)\//.test(ua) ? "Firefox" : /Safari\//.test(ua) ? "Safari" : "その他";
-        Object.assign(input, { browserFamily: family });
+        Object.assign(input, { browserFamily: family, deployedGit: deployedRevision(env)?.git ?? "" });
       }
       const result = await boardStub(env).review(false,input);
       return result.ok ? json(200,result) : refusal(result);
@@ -780,7 +787,11 @@ export default {
       if (hash !== env.IRIS_REVIEW_KEY_HASH) return failure(401,"AUTH","Reviewer credential required");
       const body = await readBody(request);
       if (body instanceof Response) return body;
-      const result = await boardStub(env).review(true,body.value);
+      const input=body.value;
+      if (input && typeof input==="object" && "op" in input && input.op==="status") {
+        Object.assign(input,{release:deployedRevision(env)});
+      }
+      const result = await boardStub(env).review(true,input);
       return result.ok ? json(200,result) : refusal(result);
     }
     return providerFor(origin).fetch(request, env, ctx);
