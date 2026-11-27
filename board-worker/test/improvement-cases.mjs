@@ -10,6 +10,9 @@ export async function checkImprovements({base, asOwner, reviewKey, check}) {
   check("new GitHub evidence revises same record", (await run(mcp,service,{...auto,body:"merged"})).rev===2);
   check("owner can annotate imported item", (await run(api,owner,{...auto,op:"submit",rev:2,body:"owner notes"})).rev===3);
   check("another import preserves owner notes", (await run(mcp,service,{...auto,body:"closed"})).rev===3);
+  const amended={...auto,updatedAt:"2026-11-27T04:00:00Z",body:"new upstream evidence"};
+  check("changed upstream evidence requeues an owner note only once", (await run(mcp,service,amended)).rev===4 && (await run(mcp,service,amended)).rev===4);
+  check("upstream change retains typed body", (await (await fetch(base+api,{headers:owner})).json()).items.find(i=>i.id===auto.id).body==="owner notes");
   const flow={...auto,id:"memo-"+crypto.randomUUID(),source:"https://github.com/example/test/issues/2",state:"closed"};
   await run(mcp,service,flow);
   const list=async()=> (await (await fetch(base+api,{headers:owner})).json()).items.find(i=>i.id===flow.id);
@@ -20,6 +23,17 @@ export async function checkImprovements({base, asOwner, reviewKey, check}) {
   await run(api,owner,{op:"decide",id:flow.id,rev:reopened.rev,previousChoice:reopened.choice,previousReason:reopened.reason,choice:"完了",reason:"owner accepted"});
   await run(mcp,service,{...flow,body:"closed again"});
   check("source update preserves owner's decision", (await list()).choice==="完了");
+  const sha="a".repeat(40);
+  const gitInput={op:"submit",id:"git-"+sha,rev:0,title:"Git snapshot",body:"Overlap",source:"https://github.com/ishizakahiroshi/many-iris/commit/"+sha};
+  await run(mcp,service,gitInput);
+  const requestPair={op:"pair",id:gitInput.id,rev:1,signal:"overlap"};
+  check("no standing request before owner starts pilot", (await run(mcp,service,requestPair)).queued===false);
+  check("service cannot authorize a pilot", !(await post(mcp,service,{op:"pilot",enabled:true})).ok);
+  check("owner activates bounded pilot", (await run(api,owner,{op:"pilot",enabled:true})).expires>Date.now());
+  check("day's pair dispatched once", (await run(mcp,service,requestPair)).queued===true && (await run(mcp,service,requestPair)).queued===false);
+  const pairs=(await (await fetch(base+api,{headers:owner})).json()).pairs;
+  check("both independent reports tied to source", pairs.length===2 && pairs.every(p=>p.input===gitInput.id) && pairs.some(p=>p.actor==="vps-devin") && pairs.some(p=>p.actor==="vps-claude"));
+  check("owner disables further reviews", (await run(api,owner,{op:"pilot",enabled:false})).expires===0);
   const ref = {id:source.id, rev:1};
   check("review page requires owner", (await fetch(base+"/improvements")).status===401);
   check("review page loads with owner", (await (await fetch(base+"/improvements",{headers:owner})).text()).includes("VPS に相談する"));

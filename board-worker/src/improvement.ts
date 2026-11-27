@@ -14,7 +14,7 @@ function natural(value: unknown): number {
   return Number(value);
 }
 export class Improvements {
-  constructor(private storage: DurableObjectStorage, private board: Store) {}
+  constructor(private storage: DurableObjectStorage, private board: Store, private newId: (day: string | null, prefix?: string) => string) {}
   init() {
     this.storage.sql.exec(`CREATE TABLE IF NOT EXISTS improvement_inputs(id TEXT PRIMARY KEY,title TEXT NOT NULL,body TEXT NOT NULL,source TEXT NOT NULL,rev INTEGER NOT NULL,result_rev INTEGER NOT NULL DEFAULT 0,result TEXT NOT NULL DEFAULT '',choice TEXT NOT NULL DEFAULT '未判断',reason TEXT NOT NULL DEFAULT '',changed INTEGER NOT NULL,models INTEGER NOT NULL DEFAULT 0,imported INTEGER NOT NULL DEFAULT 0,entry TEXT NOT NULL DEFAULT '')`);
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_status(slot INTEGER PRIMARY KEY,payload TEXT NOT NULL)");
@@ -22,6 +22,9 @@ export class Improvements {
     this.storage.sql.exec("CREATE INDEX IF NOT EXISTS improvement_decisions_id ON improvement_decisions(id,seq)");
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_auto(id TEXT PRIMARY KEY)");
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_nights(day TEXT PRIMARY KEY,detail TEXT NOT NULL,at INTEGER NOT NULL)");
+    this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_sources(id TEXT PRIMARY KEY,stamp TEXT NOT NULL)");
+    this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_pilot(slot INTEGER PRIMARY KEY,expires INTEGER NOT NULL,granted_by TEXT NOT NULL)");
+    this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_pairs(day TEXT NOT NULL,actor TEXT NOT NULL,input TEXT NOT NULL,card TEXT NOT NULL,PRIMARY KEY(day,actor),UNIQUE(input,actor))");
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_cards(id TEXT PRIMARY KEY)");
   }
   run(agent: boolean, payload: unknown): Record<string, unknown> {
@@ -30,9 +33,25 @@ export class Improvements {
     const sql = this.storage.sql;
     return this.storage.transactionSync(() => {
       const now = Date.now();
+      if (!agent && args.op === "pilot") {
+        if (typeof args.enabled!=="boolean") throw invalid("Expected pilot selection");
+        const grant=sql.exec<{expires:number}>("SELECT expires FROM improvement_pilot WHERE slot=1").toArray()[0];
+        const expires=args.enabled ? (grant && grant.expires>now ? grant.expires : now+2*86400000) : 0;
+        sql.exec("INSERT OR REPLACE INTO improvement_pilot VALUES(1,?,?)",expires,"page:owner");
+        return {ok:true,expires};
+      }
       if (!agent && args.op === "list") {
         const status = sql.exec<{payload:string}>("SELECT payload FROM improvement_status WHERE slot=1").toArray()[0];
-        return {ok:true, nights:sql.exec("SELECT day,detail FROM improvement_nights ORDER BY day DESC LIMIT 7").toArray(), items:sql.exec("SELECT * FROM improvement_inputs ORDER BY changed DESC,id").toArray(), status:status ? JSON.parse(status.payload) : null};
+        const grant=sql.exec<{expires:number}>("SELECT expires FROM improvement_pilot WHERE slot=1").toArray()[0];
+        const pairs=sql.exec<{actor:string,input:string,card:string}>("SELECT actor,input,card FROM improvement_pairs ORDER BY day DESC LIMIT 14").toArray().map(row=>{
+          const view=this.board.chatView(row.card);
+          const replies=(view.messages as {actor:string,role:string,text:string}[]).filter(m=>m.actor===row.actor && m.role!=="owner" && m.text);
+          const reports=(view.notes as {actor:string,text:string}[]).filter(n=>n.actor===row.actor && /^\[(完了|要確認|失敗)\]/.test(n.text));
+          const report=replies.at(-1)?.text || reports.at(-1)?.text || "";
+          const substantive=/根拠|推奨|未確認|要対応|正常|観測待ち|凍結/.test(report);
+          return {...row,state:(view.item as {state:string}).state,report:report.slice(0,1700),substantive};
+        });
+        return {ok:true, pilotUntil:grant?.expires ?? 0, pairs, nights:sql.exec("SELECT day,detail FROM improvement_nights ORDER BY day DESC LIMIT 7").toArray(), items:sql.exec("SELECT * FROM improvement_inputs ORDER BY changed DESC,id").toArray(), status:status ? JSON.parse(status.payload) : null};
       }
       if (agent && args.op === "pending") {
         const models = natural(args.models ?? 0);
@@ -67,6 +86,17 @@ export class Improvements {
         if (discover) {
           if (!/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(issues|pull)\/\d+$/.test(source)) throw invalid("Invalid GitHub item");
           if (old && old.source!==source) throw invalid("Conflicting source");
+          const stamp = args.updatedAt;
+          if (stamp!==undefined && (typeof stamp!=="string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(stamp))) throw invalid("Invalid source timestamp");
+          if (typeof stamp==="string") {
+            const previous=sql.exec<{stamp:string}>("SELECT stamp FROM improvement_sources WHERE id=?",id).toArray()[0]?.stamp;
+            if (previous && stamp<previous) return {ok:true,id,rev:old?.rev};
+            sql.exec("INSERT OR REPLACE INTO improvement_sources VALUES(?,?)",id,stamp);
+            if (old && !old.imported && previous!==stamp) {
+              sql.exec("UPDATE improvement_inputs SET rev=rev+1,models=0,changed=? WHERE id=?",now,id);
+              return {ok:true,id,rev:old.rev+1};
+            }
+          }
           if (old && !old.imported) return {ok:true,id,rev:old.rev};
         }
         if (old && unchanged && !discover) return {ok:true,id,rev:old.rev};
@@ -91,6 +121,24 @@ export class Improvements {
         return {ok:true,id,rev};
       }
       if (!old || old.rev!==natural(args.rev)) throw invalid("Unknown or changed input");
+      if (agent && args.op === "pair") {
+        if (this.board.pauseState().paused || ["完了","凍結"].includes(old.choice)) return {ok:true,queued:false};
+        const grant=sql.exec<{expires:number,granted_by:string}>("SELECT expires,granted_by FROM improvement_pilot WHERE slot=1").toArray()[0];
+        if (!grant || grant.expires<=now) return {ok:true,queued:false};
+        if (!/^git-[0-9a-f]{40}$/.test(id) || old.source!=="https://github.com/ishizakahiroshi/many-iris/commit/"+id.slice(4)) throw invalid("Expected Iris commit");
+        const day=new Date(now+9*3600000).toISOString().slice(0,10);
+        if (sql.exec("SELECT 1 FROM improvement_pairs WHERE day=? OR input=? LIMIT 1",day,id).toArray().length) return {ok:true,queued:false};
+        if (args.signal!=="ci-failed" && args.signal!=="overlap") throw invalid("Expected change to review");
+        const signal=args.signal==="ci-failed" ? "CI失敗" : "同じファイルに複数変更";
+        const title="Iris公開版 "+id.slice(4)+"（"+signal+"）。通常操作の機能回帰を読み取りのみで評価して。完了メモに「推奨／根拠／未確認」を記載。コード実行、変更、外部投稿は不要。";
+        for (const actor of ["vps-claude","vps-devin"]) {
+          const card="improve/"+id+"-"+actor;
+          this.board.upsertItem(grant.granted_by,{item_id:card,title,project:PROJECT,kind:"task",state:"planned",source_ref:old.source,expected_revision:0});
+          this.board.requestHandoff(grant.granted_by,{item_id:card,to:actor},this.newId);
+          sql.exec("INSERT INTO improvement_pairs VALUES(?,?,?,?)",day,actor,id,card);
+        }
+        return {ok:true,queued:true};
+      }
       if (agent && args.op === "result") {
         const models = natural(args.models ?? 0);
         if (models > 3 || (old.models & models) !== old.models) throw invalid("Missing previous review");

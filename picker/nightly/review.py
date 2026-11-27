@@ -61,11 +61,17 @@ def detect_overlaps(commits):
             seen.setdefault(path,[]).append(sha[:8])
     return [(name, shas) for name,shas in seen.items() if len(shas)>1]
 
+def deliver_batch(staged):
+    payload={k:v for k,v in staged.items() if k!="signal"}
+    receipt=board("submit",**payload)
+    if staged.get("signal"):
+        board("pair",id=staged["id"],rev=receipt["rev"],signal=staged["signal"])
+
 def collect(db):
     # Only advance the checkpoint once the board has durably accepted this exact input.
     staged=get(db,"staged")
     if staged:
-        board("submit",**staged)
+        deliver_batch(staged)
         put(db,"head",staged["id"][4:])
         put(db,"staged",None)
     repo=gh("")
@@ -88,8 +94,6 @@ def collect(db):
             raise RuntimeError("History diverged; checkpoint retained")
         batch=diff["commits"][:8]
     else:
-        batch=[latest]
-    if not start:
         history=gh('/commits?sha='+head+'&per_page=100')
         if len(history)==100: raise RuntimeError('Initial history exceeds bootstrap window')
         batch=list(reversed(history))[:8]
@@ -108,8 +112,11 @@ def collect(db):
     lines.append("終点のCI："+("、".join(r["name"]+"="+str(r["conclusion"] or r["status"]) for r in runs[:10]) or "取得した実行なし"))
     lines.append("判定範囲は公開版。非公開の手元変更・配備版・利用結果は観測外。")
     staged={"id":"git-"+end,"rev":0,"title":"夜間レビュー "+now_day()+" · "+end[:8],"source":"https://github.com/"+REPO+"/commit/"+end,"body":"\n".join(lines)[:4900]}
+    failed=any(r.get("conclusion") in ("failure","timed_out","action_required") for r in runs)
+    if failed or overlaps:
+        staged["signal"]="ci-failed" if failed else "overlap"
     put(db,"staged",staged)
-    board("submit",**staged)
+    deliver_batch(staged)
     put(db,"head",end)
     put(db,"staged",None)
     put(db,"more-commits",end!=head)
@@ -131,7 +138,7 @@ def discover(db):
             ident = "memo-"+hashlib.sha256(source.encode()).hexdigest()[:36]
             title = ("PR" if "pull_request" in row else "Issue")+" #"+str(row["number"])+" "+row["title"]
             body = "GitHub "+row["state"]+" ／ 更新 "+updated+"\n"+(row["body"] or "")[:2200]
-            board("discover",id=ident,rev=0,title=title[:150],body=body,source=source,state=row["state"])
+            board("discover",id=ident,rev=0,title=title[:150],body=body,source=source,state=row["state"],updatedAt=updated)
             put(db,cache,updated)
             count+=1
         if len(rows)<50 or rows[-1]["updated_at"]>until: break
@@ -260,8 +267,16 @@ def main():
             if not get(db,"more-commits"): put(db,"night-date",now_day())
             pending=board("pending",models=enabled_models(db))
             if pending["paused"]: return
+            put(db,"issue-checked",int(now.timestamp()))
         except (ValueError,KeyError,OSError,RuntimeError) as exc:
             errors.append("夜間収集 "+diagnostic(exc))
+    elif args.scheduled and now.timestamp()-(get(db,"issue-checked") or 0)>=900:
+        try:
+            changes=discover(db)
+            put(db,"issue-checked",int(now.timestamp()))
+            if changes: scope+=" ／ 日中のIssue・PR更新 "+str(changes)+"件"
+        except (ValueError,KeyError,OSError,RuntimeError) as exc:
+            errors.append("日中収集 "+diagnostic(exc))
     count=0
     for item in pending["items"]:
         try:

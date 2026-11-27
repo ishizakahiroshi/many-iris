@@ -103,7 +103,7 @@ export class BoardStore extends DurableObject<Env> {
     if (!policies) throw new Error("Invalid BOARD_STATUS_ONLY configuration");
     this.store = new Store(ctx.storage, limitsFrom(env), publicOrigin(env.BOARD_PUBLIC_ORIGIN), policies, pollIntervals(env.BOARD_POLL_INTERVALS));
     this.inbox = new ConfirmationInbox(ctx.storage);
-    this.improvements = new Improvements(ctx.storage, this.store);
+    this.improvements = new Improvements(ctx.storage, this.store, newBacklogId);
     ctx.blockConcurrencyWhile(async () => {
       this.store.init();
       this.inbox.init();
@@ -205,7 +205,9 @@ export class BoardStore extends DurableObject<Env> {
     return guarded(() => this.inbox.list());
   }
   async review(agent: boolean, args: unknown) {
-    return guarded(() => this.improvements.run(agent,args));
+    const result=guarded(() => this.improvements.run(agent,args));
+    if (result.ok && result.queued===true) this.pokeWatchers();
+    return result;
   }
   async approveConfirmation(args: unknown): Promise<Record<string, unknown>> {
     return guarded(() => this.inbox.approve(args, this.store.pauseState().paused));

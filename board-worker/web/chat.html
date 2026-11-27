@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="/app.css">
   <link rel="stylesheet" href="/chat.css">
   <script src="/chat.js" defer></script>
+  <script type="module" src="/chat-voice.js"></script>
 </head>
 <body class="chat-page">
   <div class="chat-app">
@@ -45,6 +46,8 @@
             <datalist id="chat-projects"></datalist>
             <label class="chat-pick"><span>相手</span><select id="chat-start-partner"></select></label>
             <span id="chat-start-count" class="chat-count">0 / 200</span>
+            <button id="chat-start-mic" class="quiet" type="button" hidden>声で入力</button>
+            <span id="chat-start-voice-status" role="status"></span>
             <button id="chat-start-send" type="submit" class="chat-send" aria-label="送る">↑</button>
           </div>
         </form>
@@ -60,6 +63,7 @@
       <section id="chat-talk" class="chat-talk" aria-label="会話" hidden>
         <div id="chat-log" class="chat-log"></div>
         <div class="chat-foot">
+          <button id="chat-speak" class="quiet" type="button" hidden>最新の返事を読み上げ</button>
           <p id="chat-state" class="chat-state" role="status"></p>
           <form id="chat-muse-reroute" hidden>
               <label>未受理の依頼の宛先を変更
@@ -82,7 +86,9 @@
               </label>
               <label class="chat-pick"><span>相手</span><select id="chat-partner"></select></label>
               <span id="chat-status" class="chat-status" role="status"></span>
-              <button id="chat-send" type="submit" class="chat-send" aria-label="送る">↑</button>
+              <button id="chat-mic" class="quiet" type="button" hidden>声で入力</button>
+            <span id="chat-voice-status" role="status"></span>
+            <button id="chat-send" type="submit" class="chat-send" aria-label="送る">↑</button>
             </div>
           </form>
         </div>

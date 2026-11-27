@@ -1,4 +1,4 @@
-import { createSpeechRecognizer, detectSupport } from './vtype/recognition.js';
+import { bindDictation, speak } from './voice-input.js';
 const el = id => document.getElementById(id);
 const make = (tag, text='') => Object.assign(document.createElement(tag), {textContent:text});
 const message = text => { el('message').textContent=text; };
@@ -24,9 +24,13 @@ function render(item) {
   if (item.result) article.append(make('strong',ready ? '判定結果' : '前の版の判定'),make('pre',item.result));
   if (!ready) article.append(make('p',['凍結','完了'].includes(item.choice) ? '再開条件を待っています' : 'VPS での確認待ち'));
   if(item.reason) article.append(make('p','判断理由：'+item.reason));
+  for(const pair of pairs.filter(p=>p.input===item.id)){
+    const link=make('a',pair.actor+' の判定を開く'); link.href='/chat#'+encodeURIComponent(pair.card);
+    article.append(link,make('p',pair.report ? (pair.substantive ? '' : '判定本文を要確認 · ')+pair.report : '担当の状態：'+pair.state));
+  }
   const actions=make('div'); actions.className='actions';
   if(ready){
-    if('speechSynthesis' in window) actions.append(button('読み上げ',()=>{speechSynthesis.cancel(); const voice=new SpeechSynthesisUtterance(item.result); voice.lang='ja-JP'; speechSynthesis.speak(voice);}));
+    if('speechSynthesis' in window) actions.append(button('読み上げ',()=>speak(item.result)));
     actions.append(button('この件で質問',()=>{context=item;el('source').value='';el('memo').focus();message('「'+item.title+'」についての質問を入力してください');}));
     if(item.choice==='やる') actions.append(button('看板に積む',async()=>{const r=await api({op:'card',id:item.id,rev:item.rev});message('看板の改善提案に登録しました：'+r.id+'。「任せる」から担当を選べます');}));
   }
@@ -45,6 +49,7 @@ function render(item) {
   }
   return article;
 }
+let pilotUntil=0, pairs=[];
 let signature='';
 async function refresh(){
   const ticket=++generation;
@@ -55,7 +60,12 @@ async function refresh(){
   el('nights').replaceChildren(...(data.nights??[]).map(n=>make('li',n.detail)));
   const frozen=items.filter(i=>i.choice==='凍結').length;
   el('summary').textContent='全 '+items.length+' 件 ／ やる '+items.filter(i=>i.choice==='やる').length+' 件 ／ 凍結 '+frozen+' 件 ／ 完了 '+items.filter(i=>i.choice==='完了').length+' 件';
-  const next=el('filter').value+JSON.stringify(items);
+  pairs=data.pairs??[];
+  pilotUntil=data.pilotUntil??0;
+  const enabled=pilotUntil>Date.now();
+  el('pilot').textContent=enabled ? '夜間の二者レビューを停止' : '二者レビューを2日間有効にする';
+  el('pilot-state').textContent=enabled ? '二者レビュー有効期限：'+new Date(pilotUntil).toLocaleString('ja-JP') : '夜間の二者レビューは停止中';
+  const next=el('filter').value+JSON.stringify([items,pairs]);
   const shown=el('filter').value==='all' ? items : items.filter(i=>!['完了','凍結'].includes(i.choice));
   if(next!==signature && !el('items').querySelector('details[open]')){
     el('items').replaceChildren(...(shown.length ? shown.map(render):[make('p','該当する受付はありません')]));
@@ -80,16 +90,12 @@ el('intake').onsubmit=async e=>{
     draftId=crypto.randomUUID();context=null;usedVoice=false;el('intake').reset();message('受付に保存しました');await refresh();
   }catch(err){message(err.message);}finally{b.disabled=false;}
 };
-if(detectSupport().supported){
-  const mic=el('mic');mic.hidden=false;
-  const recognizer=createSpeechRecognizer({lang:()=>'ja-JP'});
-  let recording=false;
-  recognizer.on('start',()=>{recording=true;mic.setAttribute('aria-pressed','true');mic.textContent='聞き取りを終了';});
-  recognizer.on('stop',()=>{recording=false;mic.setAttribute('aria-pressed','false');mic.textContent='声で入力';el('voice').textContent='';});
-  recognizer.on('error',()=>{message('音声入力を開始できません。マイクの許可を確認するか、文字で入力してください');});
-  recognizer.on('result',r=>{if(!r.isCurrent || !recording)return; if(r.isFinal){usedVoice=true;el('memo').value+=r.transcript;} else el('voice').textContent=r.transcript;});
-  mic.onclick=()=>{window.speechSynthesis?.cancel();if(recording)recognizer.stop();else recognizer.start();};
-}
+bindDictation(el('memo'), el('mic'), el('voice'), ()=>{usedVoice=true;});
+el('pilot').onclick=async()=>{
+  const control=el('pilot');control.disabled=true;
+  try{await api({op:'pilot',enabled:pilotUntil<=Date.now()});await refresh();}
+  catch(e){message(e.message);}finally{control.disabled=false;}
+};
 el('filter').onchange=()=>refresh().catch(e=>message(e.message));
 refresh().catch(e=>message(e.message));
 setInterval(()=>{if(!document.hidden)refresh().catch(e=>message(e.message));},10000);
