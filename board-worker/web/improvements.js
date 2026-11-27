@@ -19,7 +19,7 @@ function render(item) {
   const article=make('article');
   article.append(make('h3',item.title), make('small', item.choice+' · '+(item.entry ? item.entry+' · ' : '')+ new Date(item.changed).toLocaleString('ja-JP')));
   if(item.source){ const link=make('a',' GitHub の原文'); link.href=item.source; article.append(link); }
-  article.append(make('pre',item.body));
+  const original=make('details'); original.append(make('summary','受付の原文'),make('pre',item.body)); article.append(original);
   const ready=item.result_rev===item.rev;
   if (item.result) article.append(make('strong',ready ? '判定結果' : '前の版の判定'),make('pre',item.result));
   if (!ready) article.append(make('p',['凍結','完了'].includes(item.choice) ? '再開条件を待っています' : 'VPS での確認待ち'));
@@ -52,6 +52,9 @@ async function refresh(){
   if(ticket!==generation)return;
   items=data.items;
   el('health').textContent=data.status ? 'VPS · '+(Date.now()-data.status.at>10*60000?'巡回の更新が途絶えています（直近：'+data.status.phase+'）':data.status.phase)+' ／ '+new Date(data.status.at).toLocaleString('ja-JP')+' ／ '+data.status.detail : 'VPS の初回巡回を待っています';
+  el('nights').replaceChildren(...(data.nights??[]).map(n=>make('li',n.detail)));
+  const frozen=items.filter(i=>i.choice==='凍結').length;
+  el('summary').textContent='全 '+items.length+' 件 ／ やる '+items.filter(i=>i.choice==='やる').length+' 件 ／ 凍結 '+frozen+' 件 ／ 完了 '+items.filter(i=>i.choice==='完了').length+' 件';
   const next=el('filter').value+JSON.stringify(items);
   const shown=el('filter').value==='all' ? items : items.filter(i=>!['完了','凍結'].includes(i.choice));
   if(next!==signature && !el('items').querySelector('details[open]')){

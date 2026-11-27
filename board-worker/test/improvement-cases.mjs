@@ -10,6 +10,16 @@ export async function checkImprovements({base, asOwner, reviewKey, check}) {
   check("new GitHub evidence revises same record", (await run(mcp,service,{...auto,body:"merged"})).rev===2);
   check("owner can annotate imported item", (await run(api,owner,{...auto,op:"submit",rev:2,body:"owner notes"})).rev===3);
   check("another import preserves owner notes", (await run(mcp,service,{...auto,body:"closed"})).rev===3);
+  const flow={...auto,id:"memo-"+crypto.randomUUID(),source:"https://github.com/example/test/issues/2",state:"closed"};
+  await run(mcp,service,flow);
+  const list=async()=> (await (await fetch(base+api,{headers:owner})).json()).items.find(i=>i.id===flow.id);
+  check("closed source freezes automatically", (await list()).choice==="凍結");
+  await run(mcp,service,{...flow,body:"reopened",state:"open"});
+  const reopened=await list();
+  check("reopened source resumes automatic observation", reopened.choice==="観測待ち");
+  await run(api,owner,{op:"decide",id:flow.id,rev:reopened.rev,previousChoice:reopened.choice,previousReason:reopened.reason,choice:"完了",reason:"owner accepted"});
+  await run(mcp,service,{...flow,body:"closed again"});
+  check("source update preserves owner's decision", (await list()).choice==="完了");
   const ref = {id:source.id, rev:1};
   check("review page requires owner", (await fetch(base+"/improvements")).status===401);
   check("review page loads with owner", (await (await fetch(base+"/improvements",{headers:owner})).text()).includes("VPS に相談する"));

@@ -20,6 +20,8 @@ export class Improvements {
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_status(slot INTEGER PRIMARY KEY,payload TEXT NOT NULL)");
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_decisions(seq INTEGER PRIMARY KEY,id TEXT NOT NULL,rev INTEGER NOT NULL,choice TEXT NOT NULL,reason TEXT NOT NULL,at INTEGER NOT NULL)");
     this.storage.sql.exec("CREATE INDEX IF NOT EXISTS improvement_decisions_id ON improvement_decisions(id,seq)");
+    this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_auto(id TEXT PRIMARY KEY)");
+    this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_nights(day TEXT PRIMARY KEY,detail TEXT NOT NULL,at INTEGER NOT NULL)");
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_cards(id TEXT PRIMARY KEY)");
   }
   run(agent: boolean, payload: unknown): Record<string, unknown> {
@@ -30,12 +32,18 @@ export class Improvements {
       const now = Date.now();
       if (!agent && args.op === "list") {
         const status = sql.exec<{payload:string}>("SELECT payload FROM improvement_status WHERE slot=1").toArray()[0];
-        return {ok:true, items:sql.exec("SELECT * FROM improvement_inputs ORDER BY changed DESC,id").toArray(), status:status ? JSON.parse(status.payload) : null};
+        return {ok:true, nights:sql.exec("SELECT day,detail FROM improvement_nights ORDER BY day DESC LIMIT 7").toArray(), items:sql.exec("SELECT * FROM improvement_inputs ORDER BY changed DESC,id").toArray(), status:status ? JSON.parse(status.payload) : null};
       }
       if (agent && args.op === "pending") {
         const models = natural(args.models ?? 0);
         if (models > 3) throw invalid("Unknown models");
         return {ok:true, paused:this.board.pauseState().paused, items:sql.exec("SELECT id,title,body,source,rev,models FROM improvement_inputs WHERE (result_rev < rev OR (models & ?) != ?) AND choice NOT IN ('凍結','完了') ORDER BY (result_rev < rev) DESC,changed,id LIMIT 8",models,models).toArray()};
+      }
+      if (agent && args.op === "night") {
+        const day = line(args.day,10), detail = line(args.detail,500);
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) throw invalid("Invalid date");
+        sql.exec("INSERT OR REPLACE INTO improvement_nights VALUES(?,?,?)",day,detail,now);
+        return {ok:true};
       }
       if (agent && args.op === "status") {
         const phase = line(args.phase, 20);
@@ -55,19 +63,32 @@ export class Improvements {
         if ((agent && !discover) ? !/^git-[0-9a-f]{40}$/.test(id) : !/^memo-[0-9a-f-]{36}$/.test(id)) throw invalid("Invalid source id");
         const title=line(args.title,160), body=line(args.body,5000), source=line(args.source,500,true);
         if (source && !/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:issues\/\d+|pull\/\d+|commit\/[0-9a-f]{40})$/.test(source)) throw invalid("Expected a GitHub source link");
+        const unchanged = Boolean(old && old.title===title && old.body===body && old.source===source);
         if (discover) {
           if (!/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(issues|pull)\/\d+$/.test(source)) throw invalid("Invalid GitHub item");
           if (old && old.source!==source) throw invalid("Conflicting source");
           if (old && !old.imported) return {ok:true,id,rev:old.rev};
         }
-        if (old && old.title===title && old.body===body && old.source===source) return {ok:true,id,rev:old.rev};
+        if (old && unchanged && !discover) return {ok:true,id,rev:old.rev};
         if (old && !discover && (agent || old.rev!==natural(args.rev))) throw invalid("Input has changed");
         if (!old && sql.exec<{n:number}>("SELECT count(*) AS n FROM improvement_inputs").one().n >= 500) throw invalid("Inbox is full");
-        if (old) sql.exec("UPDATE improvement_inputs SET title=?,body=?,source=?,rev=rev+1,models=0,imported=?,changed=? WHERE id=?",title,body,source,Number(discover),now,id);
-        else sql.exec("INSERT INTO improvement_inputs(id,title,body,source,rev,changed,imported) VALUES(?,?,?,?,1,?,?)",id,title,body,source,now,Number(discover));
+        if (old && !unchanged) sql.exec("UPDATE improvement_inputs SET title=?,body=?,source=?,rev=rev+1,models=0,imported=?,changed=? WHERE id=?",title,body,source,Number(discover),now,id);
+        else if (!old) sql.exec("INSERT INTO improvement_inputs(id,title,body,source,rev,changed,imported) VALUES(?,?,?,?,1,?,?)",id,title,body,source,now,Number(discover));
         const entry = agent ? "VPS · GitHub" : String(args.browserFamily ?? "その他")+" · "+(args.voice===true ? "音声入力" : "テキスト入力");
         sql.exec("UPDATE improvement_inputs SET entry=? WHERE id=?",entry,id);
-        return {ok:true,id,rev:(old?.rev??0)+1};
+        const rev = (old?.rev ?? 0) + (unchanged ? 0 : 1);
+        if (discover && (args.state==="closed" || args.state==="open")) {
+          const automatic=sql.exec("SELECT id FROM improvement_auto WHERE id=?",id).toArray().length>0;
+          const hasDecision=sql.exec("SELECT 1 FROM improvement_decisions WHERE id=? LIMIT 1",id).toArray().length>0;
+          const choice=args.state==="closed" ? "凍結" : "観測待ち";
+          if ((automatic || !hasDecision) && (old?.choice!==choice || !unchanged)) {
+            const reason=args.state==="closed" ? "GitHub の原本が閉じたため自動凍結。再オープンで観測を再開。" : "GitHub の原本で対応中。CI失敗または通常利用の不具合で見直す。";
+            sql.exec("UPDATE improvement_inputs SET choice=?,reason=?,changed=? WHERE id=?",choice,reason,now,id);
+            sql.exec("INSERT OR IGNORE INTO improvement_auto VALUES(?)",id);
+            sql.exec("INSERT INTO improvement_decisions(id,rev,choice,reason,at) VALUES(?,?,?,?,?)",id,rev,choice,reason,now);
+          }
+        }
+        return {ok:true,id,rev};
       }
       if (!old || old.rev!==natural(args.rev)) throw invalid("Unknown or changed input");
       if (agent && args.op === "result") {
@@ -83,6 +104,7 @@ export class Improvements {
         const choice=line(args.choice,8), reason=line(args.reason,500);
         if (old.choice!==args.previousChoice || old.reason!==args.previousReason) throw invalid("Decision changed");
         if (!CHOICES.includes(choice)) throw invalid("Invalid decision");
+        sql.exec("DELETE FROM improvement_auto WHERE id=?",id);
         if (old.choice===choice && old.reason===reason) return {ok:true};
         sql.exec("INSERT INTO improvement_decisions(id,rev,choice,reason,at) VALUES(?,?,?,?,?)",id,old.rev,choice,reason,now);
         sql.exec("UPDATE improvement_inputs SET choice=?,reason=?,changed=? WHERE id=?",choice,reason,now,id);

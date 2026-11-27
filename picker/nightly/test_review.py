@@ -15,7 +15,7 @@ class NightlyTests(unittest.TestCase):
         issue={"number":5,"updated_at":"2026-02-02T02:00:00Z","html_url":"https://github.com/example/test/issues/5","title":"Revisit","state":"open","body":"sample"}
         with patch.object(review,"gh",return_value=[issue]), patch.object(review,"board",side_effect=[RuntimeError(),{},{}]) as save:
             with self.assertRaises(RuntimeError): review.discover(self.db)
-            self.assertIsNone(review.get(self.db,"issue-since"))
+            self.assertIsNone(review.get(self.db,"issue-since-v2"))
             self.assertEqual(review.discover(self.db),1)
             self.assertEqual(review.discover(self.db),0)
             self.assertEqual(save.call_count,2)

@@ -116,7 +116,7 @@ def collect(db):
     return "公開変更 "+str(len(batch))+"件を保存。終点 "+end[:8]
 
 def discover(db):
-    since = get(db,"issue-since") or (utc_now()-dt.timedelta(days=1)).isoformat()
+    since = get(db,"issue-since-v2") or (utc_now()-dt.timedelta(days=1)).isoformat()
     until = utc_now().isoformat(timespec="seconds").replace("+00:00","Z")
     page = 1
     count = 0
@@ -126,17 +126,17 @@ def discover(db):
             if row["updated_at"] > until: continue
             source = row["html_url"]
             updated = row["updated_at"]
-            cache = "issue:"+str(row["number"])
+            cache = "source-v2:"+str(row["number"])
             if get(db,cache)==updated: continue
             ident = "memo-"+hashlib.sha256(source.encode()).hexdigest()[:36]
             title = ("PR" if "pull_request" in row else "Issue")+" #"+str(row["number"])+" "+row["title"]
             body = "GitHub "+row["state"]+" ／ 更新 "+updated+"\n"+(row["body"] or "")[:2200]
-            board("discover",id=ident,rev=0,title=title[:150],body=body,source=source)
+            board("discover",id=ident,rev=0,title=title[:150],body=body,source=source,state=row["state"])
             put(db,cache,updated)
             count+=1
         if len(rows)<50 or rows[-1]["updated_at"]>until: break
         page+=1
-    put(db,"issue-since",until)
+    put(db,"issue-since-v2",until)
     return count
 
 def source_facts(item):
@@ -255,6 +255,7 @@ def main():
             commits=collect(db)
             changes=discover(db)
             scope=now_day()+" "+commits+" ／ Issue・PR更新 "+str(changes)+"件"
+            board("night",day=now_day(),detail=scope[:490])
             put(db,"last-night",scope)
             if not get(db,"more-commits"): put(db,"night-date",now_day())
             pending=board("pending",models=enabled_models(db))
