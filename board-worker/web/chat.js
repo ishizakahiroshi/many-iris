@@ -119,6 +119,7 @@
   function mark(item) {
     if (item.chat && item.chat.open) return ['wait', '返事待ち'];
     const h = item.handoff;
+    if (h?.identity_reply_via) return ['wait', '本人確認待ち'];
     if (h?.state === 'requested' && h.to === museDev && !h.requester_declined_at) return ['wait', 'MuseDev に送信済み・未受理'];
     if (h?.state === 'accepted' && h.accepted_by === museDev) return ['work', 'MuseDev が受理'];
     if (h?.requester_declined_at) return ['wait', '受付条件により見送り'];
@@ -238,7 +239,10 @@
     const linked = isMuseChat(data.item.item_id);
     const reroute = $('chat-muse-reroute');
     reroute.hidden = !(linked && h?.state === 'requested' && h.to === museDev && !data.project_local);
-    if (h?.state === 'requested' && (linked || h.to === museDev)) {
+    if (h?.identity_reply_via) {
+      wait = partnerLabel(h.to) + ' が依頼元の本人確認待ち。持ち主が' +
+        (h.identity_reply_via === 'slack' ? ' Slack ' : '担当との会話') + 'で返信してください。';
+    } else if (h?.state === 'requested' && (linked || h.to === museDev)) {
       const name = partnerLabel(h.to);
       wait = name + (h.requester_declined_at ? ' が受付条件により見送りました。' :
         data.project_local ? ' に送信済み・未受理。この案件は手元だけのため受理できません。' :
