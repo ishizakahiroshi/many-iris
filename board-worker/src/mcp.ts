@@ -13,7 +13,7 @@ export type ToolPolicy = "trusted" | "restricted" | "interactive";
 
 const RESTRICTED_TOOLS = new Set([
   "iris_request_confirmation", "iris_confirmation_status", "iris_close_confirmation",
-  "board_my_work", "board_accept_handoff", "board_report_requester_declined",
+  "board_my_work", "board_accept_handoff", "board_report_requester_declined", "board_report_identity_wait",
   "board_heartbeat_handoff", "board_progress_handoff", "board_complete_handoff",
 ]);
 
@@ -80,6 +80,12 @@ export const TOOLS: Json[] = [
     "Record that this picker saw its pending request and declined the requester or route setter under its local admission policy. Does not take or run the work.",
     { item_id: text("Item ID"), request_id: text("Observed request ID"), to_set_by: text("Observed routing actor") },
     ["item_id", "request_id", "to_set_by"],
+  ),
+  tool(
+    "board_report_identity_wait",
+    "Report that the owner needs to confirm their identity before you accept your assigned request. Give the reply channel. This receipt grants no approval and starts no work.",
+    { item_id: text("Item ID"), request_id: text("Observed request ID"), route_revision: { type: "integer", minimum: 0 }, reply_via: { type: "string", enum: ["slack", "assignee_chat"] } },
+    ["item_id", "request_id", "route_revision", "reply_via"],
   ),
   tool(
     "board_request_status",

@@ -144,6 +144,8 @@ export class BoardStore extends DurableObject<Env> {
           return this.store.listForTool(args);
         case "board_my_work":
           return this.store.myWork(actor, args, policy === "restricted");
+        case "board_report_identity_wait":
+          return this.store.reportIdentityWait(actor, args);
         case "board_report_requester_declined":
           return this.store.reportRequesterDeclined(actor, args);
         case "board_request_status":
@@ -240,8 +242,8 @@ export class BoardStore extends DurableObject<Env> {
     return guarded(() => ({ ok: true, ...this.store.attachmentMeta(id) }));
   }
   /** A write by the signed-in owner from the page (see Store.ownerWrite). */
-  async ownerWrite(args: unknown): Promise<Record<string, unknown>> {
-    const result = guarded(() => this.store.ownerWrite(OWNER_ACTOR, args, newBacklogId));
+  async ownerWrite(args: unknown, browser: string): Promise<Record<string, unknown>> {
+    const result = guarded(() => this.store.ownerWrite(OWNER_ACTOR, args, newBacklogId, browser));
     this.pokeWatchers();
     return result;
   }
@@ -342,6 +344,14 @@ export class BoardStore extends DurableObject<Env> {
 /** The name the owner's own writes carry on the board. The colon keeps it apart
  * from every writer key and OAuth client: their names match ^[a-z0-9-]{1,32}$
  * (rules.ts validActor), so none of them can be this one. */
+// Keep only a coarse family on the request. Browser versions and the raw header are discarded.
+function browserFamily(ua: string): string {
+  if (/Edg(?:A|iOS)?\//i.test(ua)) return "Edge";
+  if (/(?:Firefox|FxiOS)\//i.test(ua)) return "Firefox";
+  if (/(?:Chrome|CriOS)\//i.test(ua)) return "Chrome";
+  if (/Version\/.+Safari\//i.test(ua)) return "Safari";
+  return "unknown";
+}
 const OWNER_ACTOR = "page:owner";
 
 /**
@@ -639,7 +649,7 @@ const siteHandler = {
       if (request.headers.get("origin") !== url.origin) return failure(403, "ORIGIN", "Requests from other sites are refused");
       const body = await readBody(request);
       if (body instanceof Response) return body;
-      const result = await boardStub(env).ownerWrite(body.value);
+      const result = await boardStub(env).ownerWrite(body.value, browserFamily(request.headers.get("user-agent") ?? ""));
       if (result.ok === false) {
         const error = (result.error ?? {}) as { code?: unknown; detail?: unknown };
         return failure(ownerWriteStatus(error.code), String(error.code ?? "STORAGE"), String(error.detail ?? "Board unavailable"));

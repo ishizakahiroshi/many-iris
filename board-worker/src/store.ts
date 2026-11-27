@@ -191,7 +191,7 @@ const num = (v: SqlStorageValue) => Number(v);
 const HANDOFF_COLUMNS = [
   "handoff_state", "handoff_request", "handoff_at", "handoff_actor", "handoff_accepted_at", "handoff_to", "handoff_by",
   "handoff_to_by", "handoff_title", "handoff_generation", "handoff_heartbeat_at", "handoff_lease_until",
-  "handoff_versions", "handoff_result_ref", "handoff_result_commit", "handoff_phase", "handoff_phase_at", "handoff_declined_at",
+  "handoff_versions", "handoff_result_ref", "handoff_result_commit", "handoff_phase", "handoff_phase_at", "handoff_declined_at", "handoff_route_revision", "handoff_verify_via",
 ];
 // Only exact notes from the current, fenced run can change its reported phase.
 const PHASE_NOTE = /^工程：(作業コマンド起動|担当AI起動|調査中|実装中|テスト中|回答待ち|提出前検査中)$/u;
@@ -256,6 +256,9 @@ export class Store {
     try { this.sql.exec("SELECT context_confirmed FROM chat_messages LIMIT 0"); } catch {
       this.sql.exec("ALTER TABLE chat_messages ADD COLUMN context_confirmed INTEGER NOT NULL DEFAULT 0");
     }
+    try { this.sql.exec("SELECT browser FROM chat_messages LIMIT 0"); } catch {
+      this.sql.exec("ALTER TABLE chat_messages ADD COLUMN browser TEXT");
+    }
     // The owner's order of the pile. Added after the first boards were made, so
     // an existing table gets the column here (NULL = not ordered yet). It is not
     // one of the writers' fields: the Rust board does not have it.
@@ -303,6 +306,8 @@ export class Store {
     this.addColumn("handoff_phase", "TEXT");
     this.addColumn("handoff_phase_at", "INTEGER");
     this.addColumn("handoff_declined_at", "INTEGER");
+    this.addColumn("handoff_route_revision", "INTEGER");
+    this.addColumn("handoff_verify_via", "TEXT");
     // Every tool call looks for requested handoffs (watchTargets, after each
     // answer) and the dispatcher does every ten minutes; without this index
     // each look read the whole item table (issue #38).
@@ -627,10 +632,11 @@ export class Store {
   private chatRows(itemId: string): Record<string, unknown>[] {
     const attachments = this.attachmentsBySeq(itemId);
     return (this.sql.exec(
-      "SELECT seq,at,actor,role,to_target,text,ref,status FROM chat_messages WHERE item_id=? ORDER BY seq", itemId,
+      "SELECT seq,at,actor,role,to_target,text,ref,status,browser FROM chat_messages WHERE item_id=? ORDER BY seq", itemId,
     ).toArray() as Row[]).map((r) => ({
       seq: num(r.seq), at: num(r.at), actor: str(r.actor), role: str(r.role), to: strOrNull(r.to_target ?? null),
       text: str(r.text), ref: strOrNull(r.ref ?? null), status: strOrNull(r.status ?? null),
+      ...(r.browser ? { browser: str(r.browser) } : {}),
       attachments: attachments.get(num(r.seq)) ?? [],
     }));
   }
@@ -741,7 +747,7 @@ export class Store {
     return out;
   }
   /** The owner sends a message (from the page only: ownerWrite). One open turn per item. */
-  private chatSend(actor: string, obj: Record<string, unknown>): Record<string, unknown> {
+  private chatSend(actor: string, obj: Record<string, unknown>, browser: string): Record<string, unknown> {
     onlyKeys(obj, ["op", "item_id", "text", "to", "attachments", "context_confirmed"]);
     const itemId = requiredStr(obj, "item_id");
     // Attachments (ids from the upload). With at least one, the text may be empty.
@@ -782,8 +788,8 @@ export class Store {
         throw new BoardError("BOARD_EVENT_LIMIT", "The conversations are full");
       const target = (to as string | null) ?? this.chatPartner(itemId, this.loadHandoff(itemId));
       this.sql.exec(
-        "INSERT INTO chat_messages(item_id,at,actor,role,to_target,text,status,context_confirmed) VALUES(?,?,?,'owner',?,?,'waiting',?)",
-        itemId, Date.now(), actor, target, text, confirmed,
+        "INSERT INTO chat_messages(item_id,at,actor,role,to_target,text,status,context_confirmed,browser) VALUES(?,?,?,'owner',?,?,'waiting',?,?)",
+        itemId, Date.now(), actor, target, text, confirmed, browser,
       );
       if (ids.length > 0) {
         const seq = num((this.sql.exec("SELECT MAX(seq) AS s FROM chat_messages").one() as Row).s);
@@ -921,7 +927,7 @@ export class Store {
       const handoff = this.loadHandoff(itemId);
       if (handoff === null || handoff.state !== "requested" || handoff.request_id !== request || handoff.to !== null)
         return { ok: true, changed: false, handoff };
-      this.sql.exec("UPDATE board_items SET handoff_to=?,handoff_to_by=?,handoff_declined_at=NULL WHERE item_id=?", to, toSetBy, itemId);
+      this.sql.exec("UPDATE board_items SET handoff_to=?,handoff_to_by=?,handoff_declined_at=NULL,handoff_verify_via=NULL,handoff_route_revision=COALESCE(handoff_route_revision,0)+1 WHERE item_id=?", to, toSetBy, itemId);
       this.insertEvent(itemId, Date.now(), actor, "note", text, null);
       return { ok: true, changed: true, handoff: this.loadHandoff(itemId) };
     });
@@ -955,6 +961,8 @@ export class Store {
       heartbeat_at: heartbeatAt === null ? null : num(heartbeatAt),
       phase: r[prefix + "handoff_phase"] ?? null,
       ...(state === "requested" && r[prefix + "handoff_declined_at"] != null ? { requester_declined_at: num(r[prefix + "handoff_declined_at"]) } : {}),
+      ...(state === "requested" ? { route_revision: num(r[prefix + "handoff_route_revision"] ?? 0) } : {}),
+      ...(state === "requested" && r[prefix + "handoff_verify_via"] ? { identity_reply_via: r[prefix + "handoff_verify_via"] } : {}),
       phase_at: r[prefix + "handoff_phase_at"] ?? null,
       lease_until: view.lease_until,
       lease_expired: leaseExpired(view, Date.now()),
@@ -989,7 +997,7 @@ export class Store {
   /** Clears a handoff back to the pile. The generation stays, on purpose. */
   private clearHandoff(itemId: string): void {
     this.sql.exec(
-      "UPDATE board_items SET handoff_state=NULL,handoff_request=NULL,handoff_at=NULL,handoff_actor=NULL,handoff_accepted_at=NULL,handoff_to=NULL,handoff_by=NULL,handoff_to_by=NULL,handoff_title=NULL,handoff_heartbeat_at=NULL,handoff_lease_until=NULL,handoff_versions=NULL,handoff_result_ref=NULL,handoff_result_commit=NULL,handoff_phase=NULL,handoff_phase_at=NULL,handoff_declined_at=NULL WHERE item_id=?",
+      "UPDATE board_items SET handoff_state=NULL,handoff_request=NULL,handoff_at=NULL,handoff_actor=NULL,handoff_accepted_at=NULL,handoff_to=NULL,handoff_by=NULL,handoff_to_by=NULL,handoff_title=NULL,handoff_heartbeat_at=NULL,handoff_lease_until=NULL,handoff_versions=NULL,handoff_result_ref=NULL,handoff_result_commit=NULL,handoff_phase=NULL,handoff_phase_at=NULL,handoff_declined_at=NULL,handoff_verify_via=NULL,handoff_route_revision=COALESCE(handoff_route_revision,0)+1 WHERE item_id=?",
       itemId,
     );
   }
@@ -1181,7 +1189,7 @@ export class Store {
       if (!nonNegativeInteger(obj.expected_revision)) throw invalid("expected_revision must be a non-negative integer");
       expected = obj.expected_revision;
     }
-    const closing = this.tx(() => {
+    return this.tx(() => {
       const item = this.loadItem(itemId);
       if (item === null) throw new BoardError("NOT_FOUND", "No such item");
       const handoff = this.loadHandoff(itemId);
@@ -1189,13 +1197,13 @@ export class Store {
         throw new BoardError("FORBIDDEN", "A request on this item is still open: take it back or let the run finish first");
       if (expected !== null && expected !== item.revision)
         throw new BoardError("REVISION_CONFLICT", `expected_revision ${expected} does not match the current revision ${item.revision}`);
-      if (item.state === outcome) return false;
+      if (this.statusOnlyFor(item.project)?.has(actor) || (note !== null && this.statusOnlyFor(item.project)))
+        throw new BoardError("FORBIDDEN", "Use the fenced status-only reporting tool");
+      if (item.state === outcome) return { ok: true, changed: false, item };
       if (note !== null) this.insertEvent(itemId, Date.now(), actor, "note", note, null);
-      return true;
+      const written = this.upsertItem(actor, { item_id: itemId, state: outcome });
+      return { ok: true, changed: written.changed, item: written.item };
     });
-    if (!closing) return { ok: true, changed: false, item: this.loadItem(itemId) };
-    const written = this.upsertItem(actor, { item_id: itemId, state: outcome });
-    return { ok: true, changed: written.changed, item: written.item };
   }
 
   /**
@@ -1542,7 +1550,7 @@ export class Store {
   }
 
   /** Marks work on the pile as requested (shared by the tool and the page's "hand"). Runs inside a transaction. */
-  private handOver(actor: string, item: Item, day: string | null, to: string | null, newId: (day: string | null, prefix?: string) => string): void {
+  private handOver(actor: string, item: Item, day: string | null, to: string | null, newId: (day: string | null, prefix?: string) => string, browser?: string): void {
     if (item.kind !== "task" || item.state !== "planned")
       throw new BoardError("FORBIDDEN", "Only work on the pile (kind task, state planned) can be handed over");
     const prior = this.loadHandoff(item.item_id);
@@ -1551,10 +1559,10 @@ export class Store {
     const request = newId(day, "REQ-");
     const now = Date.now();
     this.sql.exec(
-      "UPDATE board_items SET handoff_state='requested',handoff_request=?,handoff_at=?,handoff_actor=NULL,handoff_accepted_at=NULL,handoff_to=?,handoff_by=?,handoff_to_by=?,handoff_title=?,handoff_generation=?,handoff_heartbeat_at=NULL,handoff_lease_until=NULL,handoff_versions=NULL,handoff_result_ref=NULL,handoff_result_commit=NULL,handoff_phase=NULL,handoff_phase_at=NULL,handoff_declined_at=NULL WHERE item_id=?",
+      "UPDATE board_items SET handoff_state='requested',handoff_request=?,handoff_at=?,handoff_actor=NULL,handoff_accepted_at=NULL,handoff_to=?,handoff_by=?,handoff_to_by=?,handoff_title=?,handoff_generation=?,handoff_heartbeat_at=NULL,handoff_lease_until=NULL,handoff_versions=NULL,handoff_result_ref=NULL,handoff_result_commit=NULL,handoff_phase=NULL,handoff_phase_at=NULL,handoff_declined_at=NULL,handoff_verify_via=NULL,handoff_route_revision=COALESCE(handoff_route_revision,0)+1 WHERE item_id=?",
       request, now, to, actor, to === null ? null : actor, item.title, nextGeneration(this.loadGeneration(item.item_id)), item.item_id,
     );
-    this.insertEvent(item.item_id, now, actor, "note", handedText(request, to), null, "requested");
+    this.insertEvent(item.item_id, now, actor, "note", handedText(request, to) + (browser ? " [web/" + browser + "]" : ""), null, "requested");
   }
 
   /** Withdraws a request that nobody has taken yet, so the work is back on the pile. Runs inside a transaction. */
@@ -1574,7 +1582,7 @@ export class Store {
       throw new BoardError("FORBIDDEN", "Change the MuseDev chat recipient explicitly from the original conversation");
     const item = this.loadItem(itemId);
     if (item !== null) this.checkScope(item.project, to);
-    this.sql.exec("UPDATE board_items SET handoff_to=?,handoff_to_by=?,handoff_declined_at=NULL WHERE item_id=?", to, to === null ? null : actor, itemId);
+    this.sql.exec("UPDATE board_items SET handoff_to=?,handoff_to_by=?,handoff_declined_at=NULL,handoff_verify_via=NULL,handoff_route_revision=COALESCE(handoff_route_revision,0)+1 WHERE item_id=?", to, to === null ? null : actor, itemId);
     this.insertEvent(itemId, now, actor, "note", `routed ${String(handoff.request_id)} to ${to ?? "the board's choice"}`, null);
     return true;
   }
@@ -1622,6 +1630,21 @@ export class Store {
     });
   }
 
+  reportIdentityWait(actor: string, input: unknown): Record<string, unknown> {
+    const obj = asObject(input);
+    onlyKeys(obj, ["item_id", "request_id", "route_revision", "reply_via"]);
+    const id = requiredStr(obj, "item_id");
+    const request = requiredStr(obj, "request_id");
+    const via = requiredStr(obj, "reply_via");
+    if (!nonNegativeInteger(obj.route_revision) || !["slack", "assignee_chat"].includes(via))
+      throw invalid("A routing revision and a supported reply channel are required");
+    this.sql.exec(
+      "UPDATE board_items SET handoff_verify_via=? WHERE item_id=? AND handoff_request=? AND handoff_to=? AND COALESCE(handoff_route_revision,0)=? AND handoff_state='requested' AND handoff_declined_at IS NULL AND handoff_verify_via IS NOT ?",
+      via, id, request, actor, obj.route_revision, via,
+    );
+    return { ok: true };
+  }
+
   reportRequesterDeclined(actor: string, input: unknown): Record<string, unknown> {
     const obj = asObject(input);
     onlyKeys(obj, ["item_id", "request_id", "to_set_by"]);
@@ -1631,7 +1654,7 @@ export class Store {
     // One fixed receipt, scoped to the exact pending request and routing decision.
     // Stale reports and retries have no effect and disclose no item information.
     this.sql.exec(
-      "UPDATE board_items SET handoff_declined_at=? WHERE item_id=? AND handoff_request=? AND handoff_to=? AND handoff_to_by=? AND handoff_state='requested' AND handoff_declined_at IS NULL",
+      "UPDATE board_items SET handoff_verify_via=NULL,handoff_declined_at=? WHERE item_id=? AND handoff_request=? AND handoff_to=? AND handoff_to_by=? AND handoff_state='requested' AND handoff_declined_at IS NULL",
       Date.now(), id, request, actor, routedBy,
     );
     return { ok: true };
@@ -1670,7 +1693,7 @@ export class Store {
       now,
     );
     const actor = handoff?.to;
-    const poll = handoff?.state === "requested" && actor && actor !== "devin" && !UNTAKEN_TARGETS.has(actor) && handoff.requester_declined_at == null
+    const poll = handoff?.state === "requested" && actor && actor !== "devin" && !UNTAKEN_TARGETS.has(actor) && handoff.requester_declined_at == null && !handoff.identity_reply_via
       ? this.pollFor(actor, item.project, now) : null;
     return { ok: true, item_id: itemId, request_id: handoff?.request_id ?? null, lifecycle, poll };
   }
@@ -1814,7 +1837,7 @@ export class Store {
        LEFT JOIN writer_poll g ON g.actor=i.handoff_to AND g.project=''
        LEFT JOIN writer_poll p ON p.actor=i.handoff_to AND p.project=i.project
        WHERE i.handoff_state='requested' AND i.handoff_to IS NOT NULL
-         AND i.handoff_to NOT IN ('owner','hold','devin') AND i.handoff_declined_at IS NULL
+         AND i.handoff_to NOT IN ('owner','hold','devin') AND i.handoff_declined_at IS NULL AND i.handoff_verify_via IS NULL
        ORDER BY i.handoff_to,i.project`,
     ).toArray() as Row[];
     const poll_by_queue = Object.fromEntries(polls.map((r) => {
@@ -1901,7 +1924,7 @@ export class Store {
    *     open continuation per session.
    * Titles, states and plans stay with the writers that own them.
    */
-  ownerWrite(actor: string, input: unknown, newId: (day: string | null, prefix?: string) => string): Record<string, unknown> {
+  ownerWrite(actor: string, input: unknown, newId: (day: string | null, prefix?: string) => string, browser = "unknown"): Record<string, unknown> {
     const obj = asObject(input);
     const op = requiredStr(obj, "op");
     // The owner's recovery path from the page, for a run whose outcome is
@@ -1944,7 +1967,7 @@ export class Store {
         const handoff = this.loadHandoff(itemId);
         const now = Date.now();
         if (op === "hand") {
-          this.handOver(actor, item, day, to, newId);
+          this.handOver(actor, item, day, to, newId, browser);
         } else if (op === "route") {
           if (!this.reroute(actor, itemId, handoff, to, now)) return { ok: true, changed: false, item, handoff };
         } else {
@@ -1981,7 +2004,7 @@ export class Store {
             !(obj.new_repository === true && /^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$/.test(project)))
           throw new BoardError("NOT_FOUND", "No such project");
         const { item } = this.upsertItem(actor, { item_id: itemId, project, kind: "task", title, state: "planned", expected_revision: 0 });
-        this.handOver(actor, item, day, MUSE_DEV, newId);
+        this.handOver(actor, item, day, MUSE_DEV, newId, browser);
         return { ok: true, changed: true, item, handoff: this.loadHandoff(itemId) };
       });
     }
@@ -2003,7 +2026,7 @@ export class Store {
         return { ok: true, changed: true, item, handoff: this.loadHandoff(itemId) };
       });
     }
-    if (op === "chat_send") return this.chatSend(actor, obj);
+    if (op === "chat_send") return this.chatSend(actor, obj, browser);
     if (op === "pause") {
       // {op:"pause", paused:true|false}: 全部止める / 再開 (see pauseState).
       onlyKeys(obj, ["op", "paused"]);
@@ -2037,7 +2060,7 @@ export class Store {
           ).toArray() as Row[]) {
             const to = str(r.handoff_to);
             if (UNTAKEN_TARGETS.has(to) || isLocalTarget(to) || MUSE_CHAT_ID.test(str(r.item_id))) continue;
-            this.sql.exec("UPDATE board_items SET handoff_to=NULL,handoff_to_by=NULL,handoff_declined_at=NULL WHERE item_id=?", str(r.item_id));
+            this.sql.exec("UPDATE board_items SET handoff_to=NULL,handoff_to_by=NULL,handoff_declined_at=NULL,handoff_verify_via=NULL,handoff_route_revision=COALESCE(handoff_route_revision,0)+1 WHERE item_id=?", str(r.item_id));
             this.insertEvent(str(r.item_id), now, actor, "note",
               `routed ${String(r.handoff_request)} to the board's choice: project ${project} became 手元だけ, and ${to} is outside it`, null);
             rerouted += 1;
@@ -2084,7 +2107,7 @@ export class Store {
       return this.tx(() => {
         const work = this.loadItem(workId);
         if (work === null) throw new BoardError("NOT_FOUND", "No such item");
-        this.handOver(actor, work, day, to, newId);
+        this.handOver(actor, work, day, to, newId, browser);
         return { ok: true, changed: true, item: this.loadItem(workId), handoff: this.loadHandoff(workId) };
       });
     }

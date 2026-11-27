@@ -34,7 +34,7 @@ export interface LifecycleInput {
   handoff: {
     state: string; request_id: string | null; requested_at: number | null; accepted_by: string | null;
     accepted_at: number | null; to: string | null; generation: number | null; heartbeat_at: number | null;
-    lease_until: number | null; phase?: string | null; phase_at?: number | null; requester_declined_at?: number;
+    lease_until: number | null; phase?: string | null; phase_at?: number | null; requester_declined_at?: number; identity_reply_via?: string;
   } | null;
   /** The dispatcher's newest row for this request (devin only), or null. */
   dispatch: { status: string; at: number; session_id: string | null; attempts: number } | null;
@@ -112,6 +112,14 @@ export function deriveLifecycle(input: LifecycleInput, now: number): Lifecycle {
       out.summary = `${to} が依頼元または宛先指定者の受付条件により、この依頼を見送りました。`;
       out.evidence.push(`picker reported at ${stamp(h.requester_declined_at)}`);
       out.options.push("未受理を確認して取り下げ、担当が許可している依頼元から宛先を指定して引き渡してください。");
+      return out;
+    }
+    if (h.identity_reply_via) {
+      out.needs_attention = true;
+      out.stalled = false;
+      const where = h.identity_reply_via === "slack" ? "Slack" : "担当との会話";
+      out.summary = `${to} が依頼元の本人確認を待っています。持ち主が ${where} で担当に返信してください。`;
+      out.options.push(out.summary);
       return out;
     }
     out.unconfirmed.push("実行者が依頼を読んだか、そもそも存在するかは、受付の記録が出るまで確認できません");

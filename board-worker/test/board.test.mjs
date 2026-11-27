@@ -136,7 +136,7 @@ function writeTestEnv(handoff = null, leaseMs = 2000) {
   writeFileSync(join(temp, "test.env"),
     `BOARD_MUSE_SIBLINGS='${JSON.stringify(siblingWriters)}'\n` +
     `BOARD_MUSE_MAIN='${JSON.stringify(personalWriters)}'\n` +
-    `BOARD_INTERACTIVE_CLAIM='${JSON.stringify(interactiveRegistry)}'\nBOARD_CONFIGURED_HANDOFF='${JSON.stringify(handoff)}'\nBOARD_WRITERS='${JSON.stringify(writers)}'\nBOARD_STATUS_ONLY='${JSON.stringify(statusOnly)}'\nBOARD_POLL_INTERVALS='{"muse":600}'\nACCESS_TEAM_DOMAIN=${team}\nACCESS_AUD=${AUD}\nBOARD_OWNERS=other@example.com, ${OWNER.toUpperCase()}\nBOARD_LIMIT_ITEMS=${handoff ? 48 : 32}\nBOARD_LEASE_MS=${leaseMs}\nBOARD_PUBLIC_ORIGIN=${base}\n`);
+    `BOARD_INTERACTIVE_CLAIM='${JSON.stringify(interactiveRegistry)}'\nBOARD_CONFIGURED_HANDOFF='${JSON.stringify(handoff)}'\nBOARD_WRITERS='${JSON.stringify(writers)}'\nBOARD_STATUS_ONLY='${JSON.stringify(statusOnly)}'\nBOARD_POLL_INTERVALS='{"muse":600}'\nACCESS_TEAM_DOMAIN=${team}\nACCESS_AUD=${AUD}\nBOARD_OWNERS=other@example.com, ${OWNER.toUpperCase()}\nBOARD_LIMIT_ITEMS=${handoff ? 48 : 36}\nBOARD_LEASE_MS=${leaseMs}\nBOARD_PUBLIC_ORIGIN=${base}\n`);
 }
 // Native client acceptance is opt-in. Both MCP registrations point at this local Worker.
 async function testNativeCodex() {
@@ -220,7 +220,7 @@ async function main() {
   check("initialize answers", res.status === 200 && res.body.result.protocolVersion === "2025-06-18" && res.body.result.serverInfo.name === "many-iris-board");
   check("notification gets 202", (await mcpRaw(K.alpha, { jsonrpc: "2.0", method: "notifications/initialized" })).status === 202);
   res = await rpc(K.alpha, "tools/list");
-  check("board tool inventory", res.body.result?.tools?.map((t) => t.name).join(",") === "board_upsert_item,board_add_event,board_list,board_my_work,board_report_requester_declined,board_request_status,board_request_handoff,board_accept_handoff,board_route_handoff,board_take_back_handoff,board_close_item,board_heartbeat_handoff,board_progress_handoff,board_complete_handoff,board_mark_handoff_unknown,board_release_handoff,board_resume_handoff,board_chat_pending,board_chat_take,board_chat_attachment,board_chat_reply,board_resolve_dispatch,iris_request_confirmation,iris_confirmation_status,iris_close_confirmation",
+  check("board tool inventory", res.body.result?.tools?.map((t) => t.name).join(",") === "board_upsert_item,board_add_event,board_list,board_my_work,board_report_requester_declined,board_report_identity_wait,board_request_status,board_request_handoff,board_accept_handoff,board_route_handoff,board_take_back_handoff,board_close_item,board_heartbeat_handoff,board_progress_handoff,board_complete_handoff,board_mark_handoff_unknown,board_release_handoff,board_resume_handoff,board_chat_pending,board_chat_take,board_chat_attachment,board_chat_reply,board_resolve_dispatch,iris_request_confirmation,iris_confirmation_status,iris_close_confirmation",
     `${res.status} ${JSON.stringify(res.body).slice(0, 300)}`);
   check("unknown method is 404", (await rpc(K.alpha, "resources/list")).status === 404);
   check("unsupported per-request version is refused",
@@ -228,7 +228,7 @@ async function main() {
   check("unknown tool", code(await call(K.alpha, "board_delete", {})) === -32602);
   res = await rpc(K.restricted, "tools/list");
   check("restricted discovery exposes only own-work and run reporting",
-    res.body.result?.tools?.map((t) => t.name).join(",") === "board_my_work,board_report_requester_declined,board_accept_handoff,board_heartbeat_handoff,board_progress_handoff,board_complete_handoff,iris_request_confirmation,iris_confirmation_status,iris_close_confirmation");
+    res.body.result?.tools?.map((t) => t.name).join(",") === "board_my_work,board_report_requester_declined,board_report_identity_wait,board_accept_handoff,board_heartbeat_handoff,board_progress_handoff,board_complete_handoff,iris_request_confirmation,iris_confirmation_status,iris_close_confirmation");
   check("restricted call cannot reach legacy attachment reads", code(await call(K.restricted, "board_chat_attachment", { attachment_id: "0".repeat(32) })) === -32602);
   check("restricted call cannot reach board_list", code(await call(K.restricted, "board_list", {})) === -32602);
   check("restricted call cannot reach request status", code(await call(K.restricted, "board_request_status", { item_id: "synthetic-b" })) === -32602);
@@ -397,7 +397,7 @@ async function main() {
     const value = new URL(auth.headers.get("location")).searchParams.get("code");
     return (await tokenRequest({ ...grant, code: value, code_verifier: verifier })).json();
   }
-  const betaGrant = await newGrant();
+  const ordinaryGrant = await newGrant();
   const dotsGrant = await newGrant("approve-dots");
   const dotsRefresh = await (await tokenRequest({ grant_type: "refresh_token", refresh_token: dotsGrant.refresh_token, client_id: client.client_id, resource })).json();
   const dotsToken = dotsRefresh.access_token;
@@ -406,13 +406,14 @@ async function main() {
     ["board_my_work", "board_accept_handoff", "board_complete_handoff"].every(t => dotsTools.includes(t)) &&
     !dotsTools.includes("board_list") && (await call(dotsToken, "board_list", {})).rpcError !== undefined);
   check("consenting to dots keeps this client's ordinary board grant usable",
-    (await call(betaGrant.access_token, "board_list", {})).ok === true);
+    (await call(ordinaryGrant.access_token, "board_list", {})).ok === true);
   const alphaGrant = await newGrant();
   const consentRequest = { request_id: randomBytes(16).toString("hex") };
   const oauthQuestion = { ...consentRequest, project: "demo", agent: "AI", task: "Choose", question: "Continue?" };
   check("OAuth grant can register", (await call(alphaGrant.access_token, "iris_request_confirmation", oauthQuestion)).state === "pending");
   const refreshed = await (await tokenRequest({ grant_type: "refresh_token", refresh_token: alphaGrant.refresh_token, client_id: client.client_id, resource })).json();
   check("refresh preserves its questions", (await call(refreshed.access_token, "iris_confirmation_status", consentRequest)).state === "pending");
+  const betaGrant = await newGrant();
   check("separate OAuth consent with same actor cannot read its predecessor",
     code(await call(betaGrant.access_token, "iris_confirmation_status", consentRequest)) === "NOT_FOUND");
 
@@ -610,6 +611,18 @@ async function main() {
   await call(K.alpha, "board_report_requester_declined", decline);
   await call(K.muse, "board_report_requester_declined", { ...decline, request_id: "older" });
   check("other writers and stale requests cannot report a refusal", !(await statusOfPile()).needs_attention);
+  const pendingId = { item_id: "pile3", request_id: museRequest, route_revision: writerHanded.route_revision, reply_via: "assignee_chat" };
+  await call(K.alpha, "board_report_identity_wait", pendingId);
+  check("only the assigned writer can report an identity wait", !(await handoffOf("pile3")).identity_reply_via);
+  await call(K.muse, "board_report_identity_wait", pendingId);
+  await call(K.muse, "board_report_identity_wait", pendingId);
+  const wait = await call(K.alpha, "board_request_status", { item_id: "pile3" });
+  check("an identity wait survives reread without acceptance, poll or execution", wait.lifecycle.stage === "requested" &&
+    wait.lifecycle.needs_attention && wait.lifecycle.summary.includes("担当との会話") && wait.poll === null);
+  await ownerCode({ op: "route", item_id: "pile3", to: "hold" });
+  await call(K.alpha, "board_route_handoff", { item_id: "pile3", to: "muse" });
+  await call(K.muse, "board_report_identity_wait", pendingId);
+  check("returning to the same assignee does not revive an old receipt", !(await handoffOf("pile3")).identity_reply_via);
   await call(K.muse, "board_report_requester_declined", decline);
   const receipt = (await handoffOf("pile3")).requester_declined_at;
   await call(K.muse, "board_report_requester_declined", decline);
@@ -798,9 +811,14 @@ async function main() {
   check("a writer folds an item with a note", out.item?.state === "stopped" &&
     (await call(K.alpha, "board_list", {})).events.some((e) => e.item_id === "close1" && e.kind === "note" && e.text === "not needed after all" && e.actor === "alpha"), JSON.stringify(out));
   await call(K.alpha, "board_upsert_item", { item_id: "close2", project: "demo", kind: "task", title: "to be run then folded", state: "planned" });
-  const closeReq = (await call(K.alpha, "board_request_handoff", { item_id: "close2" })).handoff?.request_id ?? "";
+  const closeReq = (await call(K.alpha, "board_request_handoff", { item_id: "close2", to: "muse" })).handoff?.request_id ?? "";
   check("a requested item cannot be folded", code(await call(K.alpha, "board_close_item", { item_id: "close2" })) === "FORBIDDEN");
+  const closeWait = { item_id: "close2", request_id: closeReq, route_revision: (await handoffOf("close2")).route_revision, reply_via: "slack" };
+  await call(K.muse, "board_report_identity_wait", closeWait);
+  check("the assigned sender can name Slack for an identity reply", (await handoffOf("close2")).identity_reply_via === "slack");
   await call(K.muse, "board_accept_handoff", { item_id: "close2", request_id: closeReq });
+  await call(K.muse, "board_report_identity_wait", closeWait);
+  check("acceptance ends the receipt and an old receipt cannot restore it", !(await handoffOf("close2")).identity_reply_via);
   check("an accepted item cannot be folded either", code(await call(K.alpha, "board_close_item", { item_id: "close2" })) === "FORBIDDEN");
   check("the page cannot fold it while it is run", (await ownerCode({ op: "close", item_id: "close2" })) === "403 FORBIDDEN");
 
@@ -856,10 +874,11 @@ async function main() {
   check("an empty message is refused", (await ownerCode({ op: "chat_send", item_id: orderWork, text: "  " })) === "400 INVALID");
   check("a message over 20000 characters is refused", (await ownerCode({ op: "chat_send", item_id: orderWork, text: "あ".repeat(20001) })) === "400 INVALID");
   const beforeMessage = await snapshot();
-  check("the owner sends a message", (await ownerCode({ op: "chat_send", item_id: orderWork, text: "もう少し短くして" })) === "200 OK");
+  check("the owner sends a message", (await ownerCode({ op: "chat_send", item_id: orderWork, text: "もう少し短くして" }, { ...jar, origin: base, "user-agent": "Test/1 Version/17.0 Safari/605.1" })) === "200 OK");
   check("chat summary invalidates snapshot", (await snapshot(beforeMessage.revision)).items?.some(i => i.item_id === orderWork && i.chat?.open));
   check("one open turn per item", (await ownerCode({ op: "chat_send", item_id: orderWork, text: "まだ?" })) === "409 HANDOFF_CONFLICT");
   chat = await chatOf(orderWork);
+  check("a normal chat keeps only the coarse browser family with the turn", chat.body.messages?.[0]?.browser === "Safari");
   const turnSeq = chat.body.open?.seq;
   check("the page sees the open turn", chat.body.messages?.length === 1 && chat.body.open?.status === "waiting" && chat.body.open?.to === "vps-claude" && typeof turnSeq === "number", JSON.stringify(chat.body.open));
   check("a writer that is not a server worker has no turns", (await call(K.alpha, "board_chat_pending", {})).turns?.length === 0);
@@ -1265,14 +1284,14 @@ check("the chat page is served", chatPage.status === 200 && (await chatPage.text
   const quietDone = await call(K.muse, "board_complete_handoff", { ...fence, outcome: "done", text: "状態：完了" });
   check("a status-word completion closes the work", quietDone.ok === true && quietDone.item?.state === "done", JSON.stringify(quietDone));
 
-  // --- the item limit (32 in this run)
+  // --- the item limit (36 in this run)
   let lastCode = "OK";
-  for (let n = 0; n < 32 && lastCode === "OK"; n++) {
+  for (let n = 0; n < 36 && lastCode === "OK"; n++) {
     lastCode = code(await call(K.alpha, "board_upsert_item", { item_id: `fill${n}`, project: "demo", kind: "task", title: `f${n}`, state: "planned" }));
   }
   check("item limit", lastCode === "BOARD_ITEM_LIMIT");
   list = await call(K.alpha, "board_list", {});
-  check("item count stays at the limit", list.counts.items === 32, String(list.counts.items));
+  check("item count stays at the limit", list.counts.items === 36, String(list.counts.items));
   // The counts are kept by triggers (issue #38), not counted per call: they must
   // still match the rows. Events are never deleted and seq is the rowid, so
   // the newest seq is the number of events.

@@ -10,8 +10,11 @@ import { mountConfirmations } from './confirmations.js';
   // Work (kind task) carries one more mark: on the pile and not started, or a
   // record of work that was done. Work handed out by Iris will get a third mark
   // when Iris keeps such requests; the board holds none yet.
+  const identityWait = h => h?.identity_reply_via
+    ? h.to + ' が依頼元の本人確認待ち。持ち主が' + (h.identity_reply_via === 'slack' ? ' Slack ' : '担当との会話') + 'で返信してください。' : '';
   const workMark = (item) => {
     if (item.handoff && item.handoff.state === 'requested' && item.handoff.to === 'hold') return '任せた・保留中';
+    if (identityWait(item.handoff)) return '本人確認待ち';
     if (item.handoff?.requester_declined_at) return '受付条件により見送り';
     if (item.handoff && item.handoff.state === 'requested') return '任せた・まだ受けていない';
     if (item.handoff && item.handoff.state === 'accepted') return '任せた・受けた';
@@ -573,6 +576,7 @@ import { mountConfirmations } from './confirmations.js';
     const open = data.open;
     if (open && open.status === 'waiting') state.textContent = '送りました。' + talkerLabel(open.to) + ' が 1 分以内に拾います。';
     else if (open && open.status === 'taken') state.textContent = talkerLabel(open.to) + ' が受けました。考えています（' + Math.max(1, Math.round((Date.now() - open.at) / 60000)) + ' 分）。';
+    else if (identityWait(data.handoff)) state.textContent = identityWait(data.handoff);
     else if (data.handoff?.requester_declined_at) state.textContent = '担当が受付条件により見送りました。取り下げて、許可された依頼元から任せ直してください。';
     else if (data.handoff && ['requested', 'accepted'].includes(data.handoff.state)) state.textContent = '任せた仕事を進めています。終わると、ここに結果が出ます。';
     else state.textContent = '';
@@ -706,7 +710,8 @@ import { mountConfirmations } from './confirmations.js';
     if (item.source_ref) { const s = el('span', null, '原本：'); s.append(sourceNode(item.source_ref)); meta.append(s); }
     box.append(meta);
     const h = item.handoff;
-    if (h?.state === 'requested' && !h.requester_declined_at) {
+    if (identityWait(h)) box.append(el('p', 'board-wait', identityWait(h)));
+    else if (h?.state === 'requested' && !h.requester_declined_at) {
       const poll = lastData?.poll_by_queue?.[JSON.stringify([h.to, item.project])];
       if (poll) {
         const last = Number.isFinite(poll.last_poll_at) ? '最終巡回 ' + phaseTime.format(poll.last_poll_at) : '巡回実績なし';
