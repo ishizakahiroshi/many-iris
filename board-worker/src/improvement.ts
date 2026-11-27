@@ -1,3 +1,4 @@
+import { needsThirdReview } from "./review-consensus";
 import { invalid } from "./rules";
 import type { Store } from "./store";
 
@@ -18,6 +19,7 @@ export class Improvements {
   init() {
     this.storage.sql.exec(`CREATE TABLE IF NOT EXISTS improvement_inputs(id TEXT PRIMARY KEY,title TEXT NOT NULL,body TEXT NOT NULL,source TEXT NOT NULL,rev INTEGER NOT NULL,result_rev INTEGER NOT NULL DEFAULT 0,result TEXT NOT NULL DEFAULT '',choice TEXT NOT NULL DEFAULT '未判断',reason TEXT NOT NULL DEFAULT '',changed INTEGER NOT NULL,models INTEGER NOT NULL DEFAULT 0,imported INTEGER NOT NULL DEFAULT 0,entry TEXT NOT NULL DEFAULT '')`);
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_status(slot INTEGER PRIMARY KEY,payload TEXT NOT NULL)");
+    this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_versions(id TEXT NOT NULL,rev INTEGER NOT NULL,title TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(id,rev))");
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_decisions(seq INTEGER PRIMARY KEY,id TEXT NOT NULL,rev INTEGER NOT NULL,choice TEXT NOT NULL,reason TEXT NOT NULL,at INTEGER NOT NULL)");
     this.storage.sql.exec("CREATE INDEX IF NOT EXISTS improvement_decisions_id ON improvement_decisions(id,seq)");
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_auto(id TEXT PRIMARY KEY)");
@@ -27,6 +29,16 @@ export class Improvements {
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_pilot(slot INTEGER PRIMARY KEY,expires INTEGER NOT NULL,granted_by TEXT NOT NULL)");
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_pairs(day TEXT NOT NULL,actor TEXT NOT NULL,input TEXT NOT NULL,card TEXT NOT NULL,PRIMARY KEY(day,actor),UNIQUE(input,actor))");
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_cards(id TEXT PRIMARY KEY)");
+  }
+  private pairReports() {
+    return this.storage.sql.exec<{actor:string,input:string,card:string,day:string}>("SELECT actor,input,card,day FROM improvement_pairs ORDER BY day DESC LIMIT 14").toArray().map(row=>{
+          const view=this.board.chatView(row.card);
+          const replies=(view.messages as {actor:string,role:string,text:string}[]).filter(m=>m.actor===row.actor && m.role!=="owner" && m.text);
+          const reports=(view.notes as {actor:string,text:string}[]).filter(n=>n.actor===row.actor && /^\[(完了|要確認|失敗)\]/.test(n.text));
+          const report=replies.at(-1)?.text || reports.at(-1)?.text || "";
+          const substantive=/根拠|推奨|未確認|要対応|正常|観測待ち|凍結/.test(report);
+          return {...row,state:(view.item as {state:string}).state,report:report.slice(0,1700),substantive};
+        });
   }
   run(agent: boolean, payload: unknown): Record<string, unknown> {
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw invalid('Expected review object');
@@ -44,21 +56,25 @@ export class Improvements {
       if (!agent && args.op === "list") {
         const status = sql.exec<{payload:string}>("SELECT payload FROM improvement_status WHERE slot=1").toArray()[0];
         const grant=sql.exec<{expires:number}>("SELECT expires FROM improvement_pilot WHERE slot=1").toArray()[0];
-        const pairs=sql.exec<{actor:string,input:string,card:string}>("SELECT actor,input,card FROM improvement_pairs ORDER BY day DESC LIMIT 14").toArray().map(row=>{
-          const view=this.board.chatView(row.card);
-          const replies=(view.messages as {actor:string,role:string,text:string}[]).filter(m=>m.actor===row.actor && m.role!=="owner" && m.text);
-          const reports=(view.notes as {actor:string,text:string}[]).filter(n=>n.actor===row.actor && /^\[(完了|要確認|失敗)\]/.test(n.text));
-          const report=replies.at(-1)?.text || reports.at(-1)?.text || "";
-          const substantive=/根拠|推奨|未確認|要対応|正常|観測待ち|凍結/.test(report);
-          return {...row,state:(view.item as {state:string}).state,report:report.slice(0,1700),substantive};
-        });
+        const pairs=this.pairReports();
         const releases=sql.exec("SELECT git,version,at FROM improvement_deployments ORDER BY seq DESC LIMIT 7").toArray();
         return {ok:true, releases, pilotUntil:grant?.expires ?? 0, pairs, nights:sql.exec("SELECT day,detail FROM improvement_nights ORDER BY day DESC LIMIT 7").toArray(), items:sql.exec("SELECT * FROM improvement_inputs ORDER BY changed DESC,id").toArray(), status:status ? JSON.parse(status.payload) : null};
       }
       if (agent && args.op === "pending") {
         const models = natural(args.models ?? 0);
         if (models > 3) throw invalid("Unknown models");
-        return {ok:true, paused:this.board.pauseState().paused, items:sql.exec("SELECT id,title,body,source,rev,models FROM improvement_inputs WHERE (result_rev < rev OR (models & ?) != ?) AND choice NOT IN ('凍結','完了') ORDER BY (result_rev < rev) DESC,changed,id LIMIT 8",models,models).toArray()};
+        const grant=sql.exec<{expires:number}>("SELECT expires FROM improvement_pilot WHERE slot=1").toArray()[0];
+        const candidates:string[]=[];
+        if ((models & 2) && grant && grant.expires>now) {
+          const since=new Date(now-2*86400000+9*3600000).toISOString().slice(0,10);
+          const reports=this.pairReports().filter(p=>p.day>=since);
+          for (const id of new Set(reports.map(p=>p.input))) {
+            if (needsThirdReview(reports.filter(p=>p.input===id))) candidates.push(id);
+          }
+        }
+        const eligible=candidates.length ? "id IN ("+candidates.map(()=>"?").join(",")+")" : "0";
+        const query="WITH inbox AS (SELECT id,title,body,source,rev,result_rev,choice,changed,models,"+eligible+" AS public_trial FROM improvement_inputs) SELECT id,title,body,source,rev,models,public_trial FROM inbox WHERE (result_rev<rev OR ((? & 1)=1 AND (models & 1)=0) OR (public_trial AND (models & 2)=0)) AND choice NOT IN ('凍結','完了') ORDER BY (result_rev<rev) DESC,changed,id LIMIT 8";
+        return {ok:true,paused:this.board.pauseState().paused,items:sql.exec(query,...candidates,models).toArray()};
       }
       if (agent && args.op === "night") {
         const day = line(args.day,10), detail = line(args.detail,500);
@@ -81,7 +97,7 @@ export class Improvements {
       if (!ID.test(id)) throw invalid("Invalid id");
       const old = sql.exec<Row>("SELECT * FROM improvement_inputs WHERE id=?",id).toArray()[0];
       if (!agent && args.op === "history") {
-        return {ok:true,items:sql.exec("SELECT rev,choice,reason,at FROM improvement_decisions WHERE id=? ORDER BY seq DESC LIMIT 50",id).toArray()};
+        return {ok:true,versions:sql.exec("SELECT rev,title,body FROM improvement_versions WHERE id=? ORDER BY rev DESC LIMIT 10",id).toArray(),items:sql.exec("SELECT rev,choice,reason,at FROM improvement_decisions WHERE id=? ORDER BY seq DESC LIMIT 50",id).toArray()};
       }
       const discover = agent && args.op === "discover";
       if (args.op === "submit" || discover) {
@@ -109,6 +125,7 @@ export class Improvements {
         if (old && unchanged && !discover) return {ok:true,id,rev:old.rev};
         if (old && !discover && (agent || old.rev!==natural(args.rev))) throw invalid("Input has changed");
         if (!old && sql.exec<{n:number}>("SELECT count(*) AS n FROM improvement_inputs").one().n >= 500) throw invalid("Inbox is full");
+        if (old && !unchanged) sql.exec("INSERT OR IGNORE INTO improvement_versions VALUES(?,?,?,?)",id,old.rev,old.title,old.body);
         if (old && !unchanged) sql.exec("UPDATE improvement_inputs SET title=?,body=?,source=?,rev=rev+1,models=0,imported=?,changed=? WHERE id=?",title,body,source,Number(discover),now,id);
         else if (!old) sql.exec("INSERT INTO improvement_inputs(id,title,body,source,rev,changed,imported) VALUES(?,?,?,?,1,?,?)",id,title,body,source,now,Number(discover));
         const entry = agent ? "VPS · GitHub" : String(args.browserFamily ?? "その他")+" · "+(args.voice===true ? "音声入力" : "テキスト入力");
@@ -138,7 +155,7 @@ export class Improvements {
         if (sql.exec("SELECT 1 FROM improvement_pairs WHERE day=? OR input=? LIMIT 1",day,id).toArray().length) return {ok:true,queued:false};
         if (args.signal!=="ci-failed" && args.signal!=="overlap") throw invalid("Expected change to review");
         const signal=args.signal==="ci-failed" ? "CI失敗" : "同じファイルに複数変更";
-        const title="Iris公開版 "+id.slice(4)+"（"+signal+"）。通常操作の機能回帰を読み取りのみで評価して。完了メモに「推奨／根拠／未確認」を記載。コード実行、変更、外部投稿は不要。";
+        const title="Iris公開版 "+id.slice(4)+"（"+signal+"）。通常操作の機能回帰を読み取りのみで評価して。完了メモに「推奨＝やる・観測待ち・凍結の1つ」「根拠」「未確認」を記載。コード実行、変更、外部投稿は不要。";
         for (const actor of ["vps-claude","vps-devin"]) {
           const card="improve/"+id+"-"+actor;
           this.board.upsertItem(grant.granted_by,{item_id:card,title,project:PROJECT,kind:"task",state:"planned",source_ref:old.source,expected_revision:0});

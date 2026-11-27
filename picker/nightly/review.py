@@ -220,7 +220,9 @@ def review(db,item):
     errors=[]
     for name,bit,env in PROVIDERS:
         answer=get(db,prefix+name)
-        if not answer and enabled_models(db)&bit:
+        public_trial = item.get("public_trial")==1 and bool(re.fullmatch(r"git-[0-9a-f]{40}",item["id"])) and item["source"]=="https://github.com/"+REPO+"/commit/"+item["id"][4:]
+        eligible = name!="Gemini" or public_trial
+        if not answer and eligible and enabled_models(db)&bit:
             budget="calls:"+name+now_day()
             put(db,budget,(get(db,budget) or 0)+1)
             try:

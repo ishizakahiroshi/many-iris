@@ -55,6 +55,7 @@ export async function checkImprovements({base, asOwner, reviewKey, check}) {
   check("review promoted once", !!card.id && (await run(api,owner,{...ref,op:"card"})).id===card.id);
   check("concurrent decision preserved", !(await post(api,owner,{...decide,choice:"凍結"})).ok);
   check("editing the memo advances its revision", (await run(api,owner,{...source,rev:1,body:"Version two"})).rev===2);
+  check("original memo remains in version history", (await run(api,owner,{op:"history",id:source.id})).versions.some(v=>v.rev===1 && v.body==="Version one"));
   check("stale result refused", !(await post(mcp,service,{...ref,op:"result",text:"late"})).ok);
   check("freeze accepted", (await run(api,owner,{...decide,rev:2,choice:"凍結",previousChoice:"やる",previousReason:decide.reason})).ok);
   check("frozen work stays out of polling and receipts", !(await run(mcp,service,{op:"pending",models:3})).items.some(i=>i.id===source.id) && (await run(mcp,service,{...ref,rev:2,op:"result",text:"late"})).changed===false);

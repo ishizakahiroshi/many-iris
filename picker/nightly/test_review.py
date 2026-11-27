@@ -36,6 +36,16 @@ class NightlyTests(unittest.TestCase):
             self.assertEqual(model.call_count,1)
             self.assertEqual(save.call_args.kwargs["models"],1)
 
+    def test_gemini_only_receives_public_revision_after_pair_is_inconclusive(self):
+        sha="c"*40
+        public={"id":"git-"+sha,"title":"snapshot","body":"CI","rev":1,"models":0,"source":"https://github.com/"+review.REPO+"/commit/"+sha}
+        with patch.dict(os.environ,{"IRIS_REVIEW_GEMINI_KEY":"fixture","IRIS_REVIEW_GEMINI_MODEL":"test"},clear=True), patch.object(review,"model_review",return_value="answer") as model, patch.object(review,"board"):
+            review.review(self.db,{**public,"public_trial":0})
+            review.review(self.db,{**public,"id":"memo-test","source":"","public_trial":1})
+            self.assertEqual(model.call_count,0)
+            review.review(self.db,{**public,"public_trial":1})
+            self.assertEqual(model.call_count,1)
+
     def test_overlap_is_per_commit_and_ci_failure_changes_recommendation(self):
         self.assertEqual(review.detect_overlaps([("abc",["x","x"]),("def",["x"])]),[("x",["abc","def"])])
         self.assertIn("やる",review.machine_result({"id":"git-a","body":"終点のCI：test=failure"},""))

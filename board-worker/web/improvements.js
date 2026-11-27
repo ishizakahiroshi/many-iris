@@ -2,7 +2,7 @@ import { bindDictation, speak } from './voice-input.js';
 const el = id => document.getElementById(id);
 const make = (tag, text='') => Object.assign(document.createElement(tag), {textContent:text});
 const message = text => { el('message').textContent=text; };
-let items=[], draftId=crypto.randomUUID(), context=null, generation=0, usedVoice=false;
+let items=[], draftId=crypto.randomUUID(), context=null, editing=null, generation=0, usedVoice=false;
 async function api(payload) {
   const response=await fetch('/api/improvements',payload ? {method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(payload)} : {cache:'no-store'});
   if (!response.ok) throw new Error(response.status===401 || response.status===403 ? 'ログインを確認してください' : '状態が変わったか、保存できませんでした。再読込してください');
@@ -29,9 +29,13 @@ function render(item) {
     article.append(link,make('p',pair.report ? (pair.substantive ? '' : '判定本文を要確認 · ')+pair.report : '担当の状態：'+pair.state));
   }
   const actions=make('div'); actions.className='actions';
+  if(item.id.startsWith('memo-')) actions.append(button('受付を編集',()=>{
+    context=null;editing=item;usedVoice=false;el('source').value=item.source;el('source').disabled=true;
+    el('memo').value=item.body;el('cancel-edit').hidden=false;el('memo').focus();message('第'+item.rev+'版を編集中');
+  }));
   if(ready){
     if('speechSynthesis' in window) actions.append(button('読み上げ',()=>speak(item.result)));
-    actions.append(button('この件で質問',()=>{context=item;el('source').value='';el('memo').focus();message('「'+item.title+'」についての質問を入力してください');}));
+    actions.append(button('この件で質問',()=>{editing=null;context=item;el('source').disabled=false;el('cancel-edit').hidden=false;el('source').value='';el('memo').focus();message('「'+item.title+'」についての質問を入力してください');}));
     if(item.choice==='やる') actions.append(button('看板に積む',async()=>{const r=await api({op:'card',id:item.id,rev:item.rev});message('看板の改善提案に登録しました：'+r.id+'。「任せる」から担当を選べます');}));
   }
   article.append(actions);
@@ -40,11 +44,12 @@ function render(item) {
   for(const choice of ['未判断','やる','観測待ち','凍結','完了']) select.append(new Option(choice,choice,false,item.choice===choice));
   const reason=make('input');reason.setAttribute('aria-label','理由と見直す条件');reason.placeholder='理由と見直す条件';reason.maxLength=500;reason.value=item.reason;
   details.append(select,reason,button('判断を保存',async()=>{if(!reason.value.trim()){reason.focus();return;}await api({op:'decide',id:item.id,rev:item.rev,previousChoice:item.choice,previousReason:item.reason,choice:select.value,reason:reason.value});details.open=false;message('判断を保存しました');await refresh();}));article.append(details);
-  if(item.reason){
+  if(item.reason || item.rev>1){
     const history=make('pre');
-    article.append(button('判断の履歴',async()=>{
+    article.append(button('変更と判断の履歴',async()=>{
       const data=await api({op:'history',id:item.id});
-      history.textContent=data.items.map(h=>new Date(h.at).toLocaleDateString('ja-JP')+' · 第'+h.rev+'版 · '+h.choice+' ／ '+h.reason).join('\n');
+      const versions=(data.versions??[]).map(v=>'第'+v.rev+'版 · '+v.title+'\n'+v.body);
+      history.textContent=[...versions,...data.items.map(h=>new Date(h.at).toLocaleDateString('ja-JP')+' · 第'+h.rev+'版 · '+h.choice+' ／ '+h.reason)].join('\n\n');
     }),history);
   }
   return article;
@@ -83,15 +88,21 @@ el('intake').onsubmit=async e=>{
     const body=context ? ('対象：'+context.title+'\n前回判断：'+context.choice+' '+context.reason+'\n前回の記録：'+context.result.slice(0,1100)+'\n質問：'+question) : question;
     if(body.length>5000)throw new Error('質問を短くしてください');
     let id='memo-'+draftId, rev=0;
-    if(source){
+    if(editing){id=editing.id;rev=editing.rev;}
+    else if(source){
       const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(source));
       id='memo-'+Array.from(new Uint8Array(hash),v=>v.toString(16).padStart(2,'0')).join('').slice(0,36);
       rev=items.find(i=>i.id===id)?.rev??0;
     }
     await api({op:'submit',id,rev,title:question.split('\n')[0].slice(0,130),body,source,voice:usedVoice});
-    draftId=crypto.randomUUID();context=null;usedVoice=false;el('intake').reset();message('受付に保存しました');await refresh();
+    resetDraft();message('受付に保存しました');await refresh();
   }catch(err){message(err.message);}finally{b.disabled=false;}
 };
+function resetDraft(){
+  draftId=crypto.randomUUID();context=null;editing=null;usedVoice=false;el('source').disabled=false;
+  el('cancel-edit').hidden=true;el('intake').reset();
+}
+el('cancel-edit').onclick=()=>{resetDraft();message('新しい受付を入力できます');};
 bindDictation(el('memo'), el('mic'), el('voice'), ()=>{usedVoice=true;});
 el('pilot').onclick=async()=>{
   const control=el('pilot');control.disabled=true;
