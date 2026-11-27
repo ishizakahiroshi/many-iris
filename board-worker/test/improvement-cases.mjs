@@ -1,0 +1,37 @@
+export async function checkImprovements({base, asOwner, reviewKey, check}) {
+  const owner = { ...asOwner(), origin: base };
+  const service = {"x-iris-review":"1", authorization:"Bearer "+reviewKey};
+  const api = "/api/improvements", mcp = "/board/mcp";
+  const post = (path, headers, value) => fetch(base+path, {method:"POST", headers:{"content-type":"application/json",...headers},body:JSON.stringify(value)});
+  const run = async (path, headers, value) => (await post(path,headers,value)).json();
+  const source = {id:"memo-"+crypto.randomUUID(), rev:0,title:"Check a draft",body:"Version one",source:"",op:"submit"};
+  const auto = {id:"memo-"+crypto.randomUUID(),op:"discover",rev:0,title:"PR #1",body:"initial",source:"https://github.com/example/test/pull/1"};
+  check("new GitHub snapshot imports once", (await run(mcp,service,auto)).rev===1 && (await run(mcp,service,auto)).rev===1);
+  check("new GitHub evidence revises same record", (await run(mcp,service,{...auto,body:"merged"})).rev===2);
+  check("owner can annotate imported item", (await run(api,owner,{...auto,op:"submit",rev:2,body:"owner notes"})).rev===3);
+  check("another import preserves owner notes", (await run(mcp,service,{...auto,body:"closed"})).rev===3);
+  const ref = {id:source.id, rev:1};
+  check("review page requires owner", (await fetch(base+"/improvements")).status===401);
+  check("review page loads with owner", (await (await fetch(base+"/improvements",{headers:owner})).text()).includes("VPS に相談する"));
+  check("review module and speech module are bundled", (await fetch(base+"/improvements.js")).ok && (await fetch(base+"/vtype/recognition.js")).ok);
+  check("cross-origin review write refused", (await post(api,{...owner,origin:"https://example.com"},source)).status===403);
+  check("unknown reviewer refused", (await post(mcp,{...service,authorization:"Bearer "+"0".repeat(64)},{op:"pending"})).status===401);
+  check("review service cannot write an owner memo", !(await post(mcp,service,source)).ok);
+  check("review memo saved", (await run(api,owner,source)).rev===1);
+  check("review memo can be retried", (await run(api,owner,source)).rev===1);
+  check("review service sees submitted memo", (await run(mcp,service,{op:"pending"})).items.some(i=>i.id===source.id));
+  check("review result saved", (await run(mcp,service,{...ref,op:"result",text:"Machine evidence"})).changed);
+  check("same evidence not duplicated", (await run(mcp,service,{...ref,op:"result",text:"Machine evidence"})).changed===false);
+  check("model reconnect queues existing evidence", (await run(mcp,service,{op:"pending",models:1})).items.some(i=>i.id===source.id));
+  check("model evidence saved in same revision", (await run(mcp,service,{...ref,op:"result",text:"Model evidence",models:1})).changed);
+  check("review cannot promote undecided", !(await post(api,owner,{...ref,op:"card"})).ok);
+  const decide = {op:"decide",...ref,previousChoice:"未判断",previousReason:"",choice:"やる",reason:"A reproducible issue"};
+  check("review decision saved", (await run(api,owner,decide)).ok);
+  const card=await run(api,owner,{...ref,op:"card"});
+  check("review promoted once", !!card.id && (await run(api,owner,{...ref,op:"card"})).id===card.id);
+  check("concurrent decision preserved", !(await post(api,owner,{...decide,choice:"凍結"})).ok);
+  check("editing the memo advances its revision", (await run(api,owner,{...source,rev:1,body:"Version two"})).rev===2);
+  check("stale result refused", !(await post(mcp,service,{...ref,op:"result",text:"late"})).ok);
+  check("freeze accepted", (await run(api,owner,{...decide,rev:2,choice:"凍結",previousChoice:"やる",previousReason:decide.reason})).ok);
+  check("frozen work stays out of polling and receipts", !(await run(mcp,service,{op:"pending",models:3})).items.some(i=>i.id===source.id) && (await run(mcp,service,{...ref,rev:2,op:"result",text:"late"})).changed===false);
+}

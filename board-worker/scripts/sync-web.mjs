@@ -10,12 +10,15 @@ import { fileURLToPath } from "node:url";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const out = join(root, "public");
 const sources = [
-  [join(root, "web"), ["_headers", "app.css", "board.css", "board.js", "board-activity.js", "confirmations.js", "chat.css", "chat.js"]],
+  [join(root, "web"), ["_headers", "app.css", "board.css", "board.js", "board-activity.js", "confirmations.js", "chat.css", "chat.js", "improvements.js", "improvements.css", "vtype/recognition.js", "vtype/LICENSE"]],
 ];
 
 mkdirSync(out, { recursive: true });
 for (const name of readdirSync(out)) rmSync(join(out, name), { recursive: true, force: true });
 for (const [dir, names] of sources) {
-  for (const name of names) copyFileSync(join(dir, name), join(out, name));
+  for (const name of names) {
+    mkdirSync(dirname(join(out, name)), { recursive: true });
+    copyFileSync(join(dir, name), join(out, name));
+  }
 }
 console.log(`sync-web: ${sources.reduce((n, [, names]) => n + names.length, 0)} files -> public/`);

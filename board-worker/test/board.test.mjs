@@ -3,6 +3,7 @@
 // folder is removed at the end.
 //
 //   node test/board.test.mjs
+import { checkImprovements } from "./improvement-cases.mjs";
 import { checkConfirmations, ageTestConfirmations } from "./confirmation-cases.mjs";
 import { spawn, execFileSync, execFile } from "node:child_process";
 import { createHash, createSign, generateKeyPairSync, randomBytes } from "node:crypto";
@@ -27,6 +28,7 @@ const personalWriters = { schema_version: 1, writers: [{ actor: "muse-main", tok
 const siblingWriters = { schema_version: 1, writers: [...siblingKeys].map(([actor, token]) => ({
   actor, token_sha256: sha(token), enabled: true, policy: "restricted",
 })) };
+const reviewKey = key();
 const K = { alpha: key(), beta: key(), stranger: key(), muse: key(), vps: key(), devin: key(), local: key(), restricted: key(), restrictedRevoked: key() };
 const writers = { schema_version: 1, writers: [
   { actor: "alpha", token_sha256: sha(K.alpha), enabled: true },
@@ -134,6 +136,7 @@ const interactiveRegistry = { schema_version: 1, project: "dialog-test", writers
   ({ actor, token_sha256: sha(token), enabled: true, policy: "restricted" })) };
 function writeTestEnv(handoff = null, leaseMs = 2000) {
   writeFileSync(join(temp, "test.env"),
+    `IRIS_REVIEW_KEY_HASH=${sha(reviewKey)}\n` +
     `BOARD_MUSE_SIBLINGS='${JSON.stringify(siblingWriters)}'\n` +
     `BOARD_MUSE_MAIN='${JSON.stringify(personalWriters)}'\n` +
     `BOARD_INTERACTIVE_CLAIM='${JSON.stringify(interactiveRegistry)}'\nBOARD_CONFIGURED_HANDOFF='${JSON.stringify(handoff)}'\nBOARD_WRITERS='${JSON.stringify(writers)}'\nBOARD_STATUS_ONLY='${JSON.stringify(statusOnly)}'\nBOARD_POLL_INTERVALS='{"muse":600}'\nACCESS_TEAM_DOMAIN=${team}\nACCESS_AUD=${AUD}\nBOARD_OWNERS=other@example.com, ${OWNER.toUpperCase()}\nBOARD_LIMIT_ITEMS=${handoff ? 48 : 36}\nBOARD_LEASE_MS=${leaseMs}\nBOARD_PUBLIC_ORIGIN=${base}\n`);
@@ -1370,6 +1373,7 @@ check("the chat page is served", chatPage.status === 200 && (await chatPage.text
   check("configured handoff rejects a repeat", code(await call(sender, single, {})) === "FORBIDDEN");
 
   await testInteractiveClaims(ownerPost, target.item_id);
+  await checkImprovements({ base, asOwner, reviewKey, check });
 }
 
 async function testInteractiveClaims(ownerPost, outsideItemId) {

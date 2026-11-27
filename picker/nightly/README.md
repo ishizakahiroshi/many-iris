@@ -1,0 +1,11 @@
+# Iris improvement review
+
+The signed-in owner opens the board’s improvement inbox. The reviewer accepts only explicitly submitted text and public evidence from the configured GitHub repository. The board records input revision, browser family, and whether voice contributed to the submitted memo. Speech recognition and playback run on the user's device. The runner needs Python 3, flock and cron.
+
+Keep the runtime and its state under a dedicated service account. Install review.py and run.sh together. Put the scoped reviewer token in ~/.local/state/iris-review/key with mode 0600, and provision only its lowercase SHA-256 digest as the Worker secret IRIS_REVIEW_KEY_HASH. Configure IRIS_REVIEW_BOARD and IRIS_REVIEW_REPO in the mode-0600 shell settings file in that state directory. Run run.sh --scheduled every minute with the service account's crontab. Nightly collection becomes due at 02:00 JST. A missed run retries on the next eligible tick. Run run.sh --nightly for immediate collection. Use a STOP file in the state directory or pause the board to stop processing. The latest execution is recorded in last-run.log and in the owner page.
+
+GitHub reads include the public default branch, changed Issue/PR records, overlapping files and the commit's Actions runs. Suggestions do not close upstream items. Review the evidence, choose a decision and, for actionable items, promote to a board card. Existing handoff controls can assign the work. A maximum of eight pending inputs are read in one cycle. Identical deliveries, source snapshots and saved model responses are reused after interruption.
+
+Optional independent reviewers use dedicated IRIS_REVIEW_ANTHROPIC_KEY or IRIS_REVIEW_GEMINI_KEY settings. Gemini also requires IRIS_REVIEW_GEMINI_MODEL. Claude's model is configurable with IRIS_REVIEW_CLAUDE_MODEL. Each enabled provider receives only the memo and source evidence, with up to twelve attempts per JST day. Responses are cached by input revision and provider before delivery. With no configured model the service records machine evidence. When connected later, the model can supplement the same revision. Frozen and completed inputs stay out of processing. No paid review is required for collection.
+
+Run python -m unittest discover -s picker/nightly from the repository root to check cursor recovery and billing deduplication.

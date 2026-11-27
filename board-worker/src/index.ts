@@ -20,6 +20,8 @@ import { accessUser, type AccessResult } from "./access";
 import { ATTACHMENT_MAX_BYTES, IMAGE_MAX_BYTES, attachmentKey, cleanName, isImageType, parseText, sliceChars, sniffImage, toBase64 } from "./attachments";
 import { DISPATCH_ACTOR, runDispatcher, spawnDevinSession, type DispatchDeps } from "./dispatch.ts";
 import { ConfirmationInbox } from "./confirmations";
+import { Improvements } from "./improvement";
+import improvementHtml from "../web/improvements.html";
 import { authenticate } from "./keys";
 import { handle, type ToolPolicy } from "./mcp";
 import { interactiveConfig, interactivePrincipal } from "./interactive";
@@ -33,6 +35,7 @@ import { DEFAULT_LIMITS, Store, guarded, type Limits } from "./store";
 import { HANDOFF_LEASE_MS } from "./resume";
 
 export interface Env {
+  IRIS_REVIEW_KEY_HASH?: string;
   BOARD_INTERACTIVE_CLAIM?: string;
   BOARD_CONFIGURED_HANDOFF?: string;
   BOARD: DurableObjectNamespace<BoardStore>;
@@ -93,15 +96,18 @@ function limitsFrom(env: Env): Limits {
 export class BoardStore extends DurableObject<Env> {
   private store: Store;
   private inbox: ConfirmationInbox;
+  private improvements: Improvements;
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     const policies = env.BOARD_STATUS_ONLY === undefined ? [] : parseStatusOnly(env.BOARD_STATUS_ONLY);
     if (!policies) throw new Error("Invalid BOARD_STATUS_ONLY configuration");
     this.store = new Store(ctx.storage, limitsFrom(env), publicOrigin(env.BOARD_PUBLIC_ORIGIN), policies, pollIntervals(env.BOARD_POLL_INTERVALS));
     this.inbox = new ConfirmationInbox(ctx.storage);
+    this.improvements = new Improvements(ctx.storage, this.store);
     ctx.blockConcurrencyWhile(async () => {
       this.store.init();
       this.inbox.init();
+      this.improvements.init();
     });
   }
   async run(tool: string, actor: string, args: Record<string, unknown>, policy: ToolPolicy = "trusted", source: string | null = null): Promise<Record<string, unknown>> {
@@ -197,6 +203,9 @@ export class BoardStore extends DurableObject<Env> {
   }
   async confirmations(): Promise<Record<string, unknown>> {
     return guarded(() => this.inbox.list());
+  }
+  async review(agent: boolean, args: unknown) {
+    return guarded(() => this.improvements.run(agent,args));
   }
   async approveConfirmation(args: unknown): Promise<Record<string, unknown>> {
     return guarded(() => this.inbox.approve(args, this.store.pauseState().paused));
@@ -509,6 +518,24 @@ const siteHandler = {
     const method = request.method;
 
     if (path === "/healthz" && method === "GET") return respond(200, "ok", "text/plain; charset=utf-8");
+    if (path === "/improvements" || path === "/api/improvements") {
+      const who = await accessUser(request, env);
+      if (!who.ok) return accessFailure(who);
+      if (path === "/improvements" && method === "GET") return html(improvementHtml);
+      if (path === "/api/improvements" && method === "GET") return json(200,await boardStub(env).review(false,{op:"list"}));
+      if (path !== "/api/improvements" || method !== "POST") return failure(405,"METHOD","Unsupported method");
+      if (request.headers.get("origin") !== url.origin) return failure(403,"ORIGIN","Expected same origin");
+      const body = await readBody(request);
+      if (body instanceof Response) return body;
+      const input = body.value;
+      if (input && typeof input === "object" && "op" in input && input.op === "submit") {
+        const ua = request.headers.get("user-agent") ?? "";
+        const family = /Edg(?:e|iOS|A)?\//.test(ua) ? "Edge" : /(?:Chrome|CriOS)\//.test(ua) ? "Chrome" : /(?:Firefox|FxiOS)\//.test(ua) ? "Firefox" : /Safari\//.test(ua) ? "Safari" : "その他";
+        Object.assign(input, { browserFamily: family });
+      }
+      const result = await boardStub(env).review(false,input);
+      return result.ok ? json(200,result) : refusal(result);
+    }
     if (path === "/" && method === "GET") return respond(302, null, "text/plain", { location: "/board" });
     if (path === "/authorize") return authorize(request, env);
 
@@ -740,6 +767,20 @@ export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const origin = publicOrigin(env.BOARD_PUBLIC_ORIGIN);
     if (origin === null) return failure(503, "CONFIG", "The board's public origin is not set up");
+    // The VPS can only consume explicitly submitted improvement inputs and return text.
+    // It has no board writer key and cannot dispatch work or perform owner actions.
+    if (new URL(request.url).pathname === MCP_PATH && request.headers.get("x-iris-review") === "1") {
+      if (request.method !== "POST" || foreignOrigin(request,new URL(request.url))) return failure(403,"FORBIDDEN","Unsupported request");
+      const auth = /^Bearer ([a-f0-9]{64})$/.exec(request.headers.get("authorization") ?? "");
+      if (!auth || !env.IRIS_REVIEW_KEY_HASH) return failure(401,"AUTH","Reviewer credential required");
+      const digest = await crypto.subtle.digest("SHA-256",new TextEncoder().encode(auth[1]));
+      const hash = Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,"0")).join("");
+      if (hash !== env.IRIS_REVIEW_KEY_HASH) return failure(401,"AUTH","Reviewer credential required");
+      const body = await readBody(request);
+      if (body instanceof Response) return body;
+      const result = await boardStub(env).review(true,body.value);
+      return result.ok ? json(200,result) : refusal(result);
+    }
     return providerFor(origin).fetch(request, env, ctx);
   },
 

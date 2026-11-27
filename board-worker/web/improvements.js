@@ -1,0 +1,92 @@
+import { createSpeechRecognizer, detectSupport } from './vtype/recognition.js';
+const el = id => document.getElementById(id);
+const make = (tag, text='') => Object.assign(document.createElement(tag), {textContent:text});
+const message = text => { el('message').textContent=text; };
+let items=[], draftId=crypto.randomUUID(), context=null, generation=0, usedVoice=false;
+async function api(payload) {
+  const response=await fetch('/api/improvements',payload ? {method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(payload)} : {cache:'no-store'});
+  if (!response.ok) throw new Error(response.status===401 || response.status===403 ? 'ログインを確認してください' : '状態が変わったか、保存できませんでした。再読込してください');
+  const data=await response.json();
+  if (!data.ok) throw new Error('処理できませんでした');
+  return data;
+}
+function button(label, action) {
+  const b=make('button',label); b.type='button';
+  b.onclick=async()=>{ b.disabled=true; try {await action();} catch(e){message(e.message);} finally{b.disabled=false;} };
+  return b;
+}
+function render(item) {
+  const article=make('article');
+  article.append(make('h3',item.title), make('small', item.choice+' · '+(item.entry ? item.entry+' · ' : '')+ new Date(item.changed).toLocaleString('ja-JP')));
+  if(item.source){ const link=make('a',' GitHub の原文'); link.href=item.source; article.append(link); }
+  article.append(make('pre',item.body));
+  const ready=item.result_rev===item.rev;
+  if (item.result) article.append(make('strong',ready ? '判定結果' : '前の版の判定'),make('pre',item.result));
+  if (!ready) article.append(make('p',['凍結','完了'].includes(item.choice) ? '再開条件を待っています' : 'VPS での確認待ち'));
+  if(item.reason) article.append(make('p','判断理由：'+item.reason));
+  const actions=make('div'); actions.className='actions';
+  if(ready){
+    if('speechSynthesis' in window) actions.append(button('読み上げ',()=>{speechSynthesis.cancel(); const voice=new SpeechSynthesisUtterance(item.result); voice.lang='ja-JP'; speechSynthesis.speak(voice);}));
+    actions.append(button('この件で質問',()=>{context=item;el('source').value='';el('memo').focus();message('「'+item.title+'」についての質問を入力してください');}));
+    if(item.choice==='やる') actions.append(button('看板に積む',async()=>{const r=await api({op:'card',id:item.id,rev:item.rev});message('看板の改善提案に登録しました：'+r.id+'。「任せる」から担当を選べます');}));
+  }
+  article.append(actions);
+  const details=make('details'); details.append(make('summary','判断・再開条件を記録'));
+  const select=make('select');select.setAttribute('aria-label','判断');
+  for(const choice of ['未判断','やる','観測待ち','凍結','完了']) select.append(new Option(choice,choice,false,item.choice===choice));
+  const reason=make('input');reason.setAttribute('aria-label','理由と見直す条件');reason.placeholder='理由と見直す条件';reason.maxLength=500;reason.value=item.reason;
+  details.append(select,reason,button('判断を保存',async()=>{if(!reason.value.trim()){reason.focus();return;}await api({op:'decide',id:item.id,rev:item.rev,previousChoice:item.choice,previousReason:item.reason,choice:select.value,reason:reason.value});details.open=false;message('判断を保存しました');await refresh();}));article.append(details);
+  if(item.reason){
+    const history=make('pre');
+    article.append(button('判断の履歴',async()=>{
+      const data=await api({op:'history',id:item.id});
+      history.textContent=data.items.map(h=>new Date(h.at).toLocaleDateString('ja-JP')+' · 第'+h.rev+'版 · '+h.choice+' ／ '+h.reason).join('\n');
+    }),history);
+  }
+  return article;
+}
+let signature='';
+async function refresh(){
+  const ticket=++generation;
+  const data=await api();
+  if(ticket!==generation)return;
+  items=data.items;
+  el('health').textContent=data.status ? 'VPS · '+(Date.now()-data.status.at>10*60000?'巡回の更新が途絶えています（直近：'+data.status.phase+'）':data.status.phase)+' ／ '+new Date(data.status.at).toLocaleString('ja-JP')+' ／ '+data.status.detail : 'VPS の初回巡回を待っています';
+  const next=el('filter').value+JSON.stringify(items);
+  const shown=el('filter').value==='all' ? items : items.filter(i=>!['完了','凍結'].includes(i.choice));
+  if(next!==signature && !el('items').querySelector('details[open]')){
+    el('items').replaceChildren(...(shown.length ? shown.map(render):[make('p','該当する受付はありません')]));
+    signature=next;
+  }
+}
+el('intake').onsubmit=async e=>{
+  e.preventDefault();const b=e.submitter;if(!b||b.disabled)return;b.disabled=true;
+  try{
+    if(el('mic').getAttribute('aria-pressed')==='true'){message('聞き取りを終了してから送信してください');return;}
+    const question=el('memo').value.trim(), source=el('source').value.trim();
+    if(!question)return;
+    const body=context ? ('対象：'+context.title+'\n前回判断：'+context.choice+' '+context.reason+'\n前回の記録：'+context.result.slice(0,1100)+'\n質問：'+question) : question;
+    if(body.length>5000)throw new Error('質問を短くしてください');
+    let id='memo-'+draftId, rev=0;
+    if(source){
+      const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(source));
+      id='memo-'+Array.from(new Uint8Array(hash),v=>v.toString(16).padStart(2,'0')).join('').slice(0,36);
+      rev=items.find(i=>i.id===id)?.rev??0;
+    }
+    await api({op:'submit',id,rev,title:question.split('\n')[0].slice(0,130),body,source,voice:usedVoice});
+    draftId=crypto.randomUUID();context=null;usedVoice=false;el('intake').reset();message('受付に保存しました');await refresh();
+  }catch(err){message(err.message);}finally{b.disabled=false;}
+};
+if(detectSupport().supported){
+  const mic=el('mic');mic.hidden=false;
+  const recognizer=createSpeechRecognizer({lang:()=>'ja-JP'});
+  let recording=false;
+  recognizer.on('start',()=>{recording=true;mic.setAttribute('aria-pressed','true');mic.textContent='聞き取りを終了';});
+  recognizer.on('stop',()=>{recording=false;mic.setAttribute('aria-pressed','false');mic.textContent='声で入力';el('voice').textContent='';});
+  recognizer.on('error',()=>{message('音声入力を開始できません。マイクの許可を確認するか、文字で入力してください');});
+  recognizer.on('result',r=>{if(!r.isCurrent || !recording)return; if(r.isFinal){usedVoice=true;el('memo').value+=r.transcript;} else el('voice').textContent=r.transcript;});
+  mic.onclick=()=>{window.speechSynthesis?.cancel();if(recording)recognizer.stop();else recognizer.start();};
+}
+el('filter').onchange=()=>refresh().catch(e=>message(e.message));
+refresh().catch(e=>message(e.message));
+setInterval(()=>{if(!document.hidden)refresh().catch(e=>message(e.message));},10000);

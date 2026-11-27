@@ -1,0 +1,10 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>改善提案 · Iris</title><link rel="stylesheet" href="/improvements.css"><script type="module" src="/improvements.js"></script></head>
+<body><main><header><a href="/board">案件の看板</a><h1>改善提案</h1><p id="health" role="status">巡回記録を読み込み中…</p></header>
+<section><h2>VPS に相談する</h2><form id="intake"><label>案件メモ・質問<textarea id="memo" required maxlength="5000" rows="3" placeholder="次に確かめたいこと"></textarea></label>
+<div class="actions"><button id="mic" type="button" hidden>声で入力</button><span id="voice" role="status"></span></div>
+<label>関連する公開 GitHub Issue・PR（任意）<input id="source" type="url" maxlength="500" placeholder="https://github.com/…"></label>
+<p>送信した内容は、この案件の VPS と有効な AI 判定担当が読みます。入力中の文字は送信されません。</p>
+<button type="submit" class="primary">送って確認を依頼</button></form><p id="message" role="status"></p></section>
+<section><h2>判定と次の一手</h2><label>表示する案件<select id="filter"><option value="active">判断待ち・やる・観測待ち</option><option value="all">すべて（凍結・完了を含む）</option></select></label><div id="items"></div></section></main></body></html>
