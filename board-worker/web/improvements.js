@@ -20,10 +20,23 @@ function render(item) {
   article.append(make('h3',item.title), make('small', item.choice+' · '+(item.entry ? item.entry+' · ' : '')+ new Date(item.changed).toLocaleString('ja-JP')));
   if(item.source){ const link=make('a',' GitHub の原文'); link.href=item.source; article.append(link); }
   const original=make('details'); original.append(make('summary','受付の原文'),make('pre',item.body)); article.append(original);
-  const ready=item.result_rev===item.rev;
-  if (item.result) article.append(make('strong',ready ? '判定結果' : '前の版の判定'),make('pre',item.result));
+  const ready=item.result_rev===item.rev || !!item.closure;
+  if(item.result && item.closure){
+    const prior=make('details');prior.append(make('summary','以前の受付判定'),make('pre',item.result));article.append(prior);
+  } else if(item.result) article.append(make('strong',ready ? '判定結果' : '前の版の判定'),make('pre',item.result));
   if (!ready) article.append(make('p',['凍結','完了'].includes(item.choice) ? '再開条件を待っています' : 'VPS での確認待ち'));
   if(item.reason) article.append(make('p','判断理由：'+item.reason));
+  if(item.closure){
+    const links=make('p');
+    const evidence=make('a',item.closure.evidence===item.source ? '終了時の状態' : '終了時のコメント');
+    evidence.href=item.closure.evidence;
+    links.append(evidence);
+    for(const target of item.closure.targets){
+      const link=make('a','引き継ぎ・取り込み先 #'+target.split('/').pop());
+      link.href=target; links.append(' ／ ',link);
+    }
+    article.append(links);
+  }
   for(const pair of pairs.filter(p=>p.input===item.id)){
     const link=make('a',pair.actor+' の判定を開く'); link.href='/chat#'+encodeURIComponent(pair.card);
     article.append(link,make('p',pair.report ? (pair.substantive ? '' : '判定本文を要確認 · ')+pair.report : '担当の状態：'+pair.state));
@@ -34,7 +47,7 @@ function render(item) {
     el('memo').value=item.body;el('cancel-edit').hidden=false;el('memo').focus();message('第'+item.rev+'版を編集中');
   }));
   if(ready){
-    if('speechSynthesis' in window) actions.append(button('読み上げ',()=>speak(item.result)));
+    if('speechSynthesis' in window) actions.append(button('読み上げ',()=>speak(item.closure?.reason ?? item.result)));
     actions.append(button('この件で質問',()=>{editing=null;context=item;el('source').disabled=false;el('cancel-edit').hidden=false;el('source').value='';el('memo').focus();message('「'+item.title+'」についての質問を入力してください');}));
     if(item.choice==='やる') actions.append(button('看板に積む',async()=>{const r=await api({op:'card',id:item.id,rev:item.rev});message('看板の改善提案に登録しました：'+r.id+'。「任せる」から担当を選べます');}));
   }
@@ -64,8 +77,9 @@ async function refresh(){
   el('health').textContent=data.status ? 'VPS · '+(Date.now()-data.status.at>10*60000?'巡回の更新が途絶えています（直近：'+data.status.phase+'）':data.status.phase)+' ／ '+new Date(data.status.at).toLocaleString('ja-JP')+' ／ '+data.status.detail : 'VPS の初回巡回を待っています';
   el('releases').replaceChildren(...(data.releases??[]).map(r=>make('li',new Date(r.at).toLocaleString('ja-JP')+' ／ Git '+r.git+' ／ Worker '+r.version)));
   el('nights').replaceChildren(...(data.nights??[]).map(n=>make('li',n.detail)));
+  const missing=items.filter(i=>i.choice==='やる' && i.closure?.kind==='missing');
   const frozen=items.filter(i=>i.choice==='凍結').length;
-  el('summary').textContent='全 '+items.length+' 件 ／ やる '+items.filter(i=>i.choice==='やる').length+' 件 ／ 凍結 '+frozen+' 件 ／ 完了 '+items.filter(i=>i.choice==='完了').length+' 件';
+  el('summary').textContent='全 '+items.length+' 件 ／ やる '+items.filter(i=>i.choice==='やる').length+' 件（引き継ぎ漏れの候補 '+missing.length+' 件） ／ 凍結 '+frozen+' 件 ／ 完了 '+items.filter(i=>i.choice==='完了').length+' 件';
   pairs=data.pairs??[];
   pilotUntil=data.pilotUntil??0;
   const enabled=pilotUntil>Date.now();
@@ -73,7 +87,7 @@ async function refresh(){
   el('pilot').disabled=typeof data.pilotUntil!=='number';
   el('pilot-state').textContent=el('pilot').disabled ? '二者レビューの設定を反映中です。画面は自動で更新されます。' : enabled ? '二者レビュー有効期限：'+new Date(pilotUntil).toLocaleString('ja-JP') : '夜間の二者レビューは停止中';
   const next=el('filter').value+JSON.stringify([items,pairs]);
-  const shown=el('filter').value==='all' ? items : items.filter(i=>!['完了','凍結'].includes(i.choice));
+  const shown=el('filter').value==='all' ? items : el('filter').value==='missing' ? missing : items.filter(i=>!['完了','凍結'].includes(i.choice));
   if(next!==signature && !el('items').querySelector('details[open]')){
     el('items').replaceChildren(...(shown.length ? shown.map(render):[make('p','該当する受付はありません')]));
     signature=next;
@@ -85,7 +99,7 @@ el('intake').onsubmit=async e=>{
     if(el('mic').getAttribute('aria-pressed')==='true'){message('聞き取りを終了してから送信してください');return;}
     const question=el('memo').value.trim(), source=el('source').value.trim();
     if(!question)return;
-    const body=context ? ('対象：'+context.title+'\n前回判断：'+context.choice+' '+context.reason+'\n前回の記録：'+context.result.slice(0,1100)+'\n質問：'+question) : question;
+    const body=context ? ('対象：'+context.title+'\n前回判断：'+context.choice+' '+context.reason+'\n前回の記録：'+(context.closure?.reason ?? context.result).slice(0,1100)+'\n質問：'+question) : question;
     if(body.length>5000)throw new Error('質問を短くしてください');
     let id='memo-'+draftId, rev=0;
     if(editing){id=editing.id;rev=editing.rev;}
@@ -109,6 +123,6 @@ el('pilot').onclick=async()=>{
   try{await api({op:'pilot',enabled:pilotUntil<=Date.now()});await refresh();}
   catch(e){message(e.message);}finally{control.disabled=false;}
 };
-el('filter').onchange=()=>refresh().catch(e=>message(e.message));
+el('filter').onchange=()=>{for(const details of el('items').querySelectorAll('details[open]')) details.open=false;refresh().catch(e=>message(e.message));};
 refresh().catch(e=>message(e.message));
 setInterval(()=>{if(!document.hidden)refresh().catch(e=>message(e.message));},10000);

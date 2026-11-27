@@ -14,6 +14,16 @@ function natural(value: unknown): number {
   if (!Number.isSafeInteger(value) || Number(value) < 0) throw invalid("Invalid revision");
   return Number(value);
 }
+type Closure = {kind:"done"|"frozen"|"missing"; reason:string; evidence:string; targets:string[]};
+function readClosure(value:unknown, source:string):Closure {
+  if (!value || typeof value!=="object") throw invalid("Invalid closure");
+  const {kind, reason, evidence, targets} = value as Record<string,unknown>;
+  if (kind!=="done" && kind!=="frozen" && kind!=="missing") throw invalid("Invalid closure kind");
+  if (typeof evidence!=="string" || !(evidence===source || (evidence.startsWith(source+"#") && /^#issuecomment-\d+$/.test(evidence.slice(source.length))))) throw invalid("Invalid closure source");
+  const base = source.split("/").slice(0,5).join("/")+"/";
+  if (!Array.isArray(targets) || targets.length>12 || !targets.every(t=>typeof t==="string" && t.startsWith(base) && /^(issues|pull)\/[1-9]\d*$/.test(t.slice(base.length)))) throw invalid("Invalid closure destination");
+  return {kind,reason:line(reason,500),evidence,targets};
+}
 export class Improvements {
   constructor(private storage: DurableObjectStorage, private board: Store, private newId: (day: string | null, prefix?: string) => string) {}
   init() {
@@ -22,6 +32,7 @@ export class Improvements {
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_versions(id TEXT NOT NULL,rev INTEGER NOT NULL,title TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(id,rev))");
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_decisions(seq INTEGER PRIMARY KEY,id TEXT NOT NULL,rev INTEGER NOT NULL,choice TEXT NOT NULL,reason TEXT NOT NULL,at INTEGER NOT NULL)");
     this.storage.sql.exec("CREATE INDEX IF NOT EXISTS improvement_decisions_id ON improvement_decisions(id,seq)");
+    this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_closures(id TEXT PRIMARY KEY,payload TEXT NOT NULL)");
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_auto(id TEXT PRIMARY KEY)");
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_deployments(seq INTEGER PRIMARY KEY,git TEXT NOT NULL,version TEXT NOT NULL,at INTEGER NOT NULL)");
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_nights(day TEXT PRIMARY KEY,detail TEXT NOT NULL,at INTEGER NOT NULL)");
@@ -58,7 +69,7 @@ export class Improvements {
         const grant=sql.exec<{expires:number}>("SELECT expires FROM improvement_pilot WHERE slot=1").toArray()[0];
         const pairs=this.pairReports();
         const releases=sql.exec("SELECT git,version,at FROM improvement_deployments ORDER BY seq DESC LIMIT 7").toArray();
-        return {ok:true, releases, pilotUntil:grant?.expires ?? 0, pairs, nights:sql.exec("SELECT day,detail FROM improvement_nights ORDER BY day DESC LIMIT 7").toArray(), items:sql.exec("SELECT * FROM improvement_inputs ORDER BY changed DESC,id").toArray(), status:status ? JSON.parse(status.payload) : null};
+        return {ok:true, releases, pilotUntil:grant?.expires ?? 0, pairs, nights:sql.exec("SELECT day,detail FROM improvement_nights ORDER BY day DESC LIMIT 7").toArray(), items:sql.exec<{closure_json:string|null}>("SELECT i.*, c.payload AS closure_json FROM improvement_inputs i LEFT JOIN improvement_closures c ON c.id=i.id ORDER BY i.changed DESC,i.id").toArray().map(({closure_json,...item})=>({...item,closure:closure_json ? JSON.parse(closure_json) : null})), status:status ? JSON.parse(status.payload) : null};
       }
       if (agent && args.op === "pending") {
         const models = natural(args.models ?? 0);
@@ -73,8 +84,8 @@ export class Improvements {
           }
         }
         const eligible=candidates.length ? "id IN ("+candidates.map(()=>"?").join(",")+")" : "0";
-        const query="WITH inbox AS (SELECT id,title,body,source,rev,result_rev,choice,changed,models,"+eligible+" AS public_trial FROM improvement_inputs) SELECT id,title,body,source,rev,models,public_trial FROM inbox WHERE (result_rev<rev OR ((? & 1)=1 AND (models & 1)=0) OR (public_trial AND (models & 2)=0)) AND choice NOT IN ('凍結','完了') ORDER BY (result_rev<rev) DESC,changed,id LIMIT 8";
-        return {ok:true,paused:this.board.pauseState().paused,items:sql.exec(query,...candidates,models).toArray()};
+        const query="WITH inbox AS (SELECT id,title,body,source,rev,result_rev,choice,changed,models,"+eligible+" AS public_trial FROM improvement_inputs) SELECT id,title,body,source,rev,models,public_trial FROM inbox WHERE (result_rev<rev OR ((? & 1)=1 AND (models & 1)=0) OR (public_trial AND (models & 2)=0)) AND choice NOT IN ('凍結','完了') AND id NOT IN (SELECT id FROM improvement_closures JOIN improvement_auto USING(id)) ORDER BY (result_rev<rev) DESC,changed,id LIMIT 8";
+        return {ok:true,closureVersion:1,paused:this.board.pauseState().paused,items:sql.exec(query,...candidates,models).toArray()};
       }
       if (agent && args.op === "night") {
         const day = line(args.day,10), detail = line(args.detail,500);
@@ -106,21 +117,25 @@ export class Improvements {
         const title=line(args.title,160), body=line(args.body,5000), source=line(args.source,500,true);
         if (source && !/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:issues\/\d+|pull\/\d+|commit\/[0-9a-f]{40})$/.test(source)) throw invalid("Expected a GitHub source link");
         const unchanged = Boolean(old && old.title===title && old.body===body && old.source===source);
+        const closure = discover && args.state==="closed" && args.closure!=null ? readClosure(args.closure,source) : null;
         if (discover) {
           if (!/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(issues|pull)\/\d+$/.test(source)) throw invalid("Invalid GitHub item");
           if (old && old.source!==source) throw invalid("Conflicting source");
           const stamp = args.updatedAt;
+          if (closure && typeof stamp!=="string") throw invalid("Closure requires source timestamp");
           if (stamp!==undefined && (typeof stamp!=="string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(stamp))) throw invalid("Invalid source timestamp");
           if (typeof stamp==="string") {
             const previous=sql.exec<{stamp:string}>("SELECT stamp FROM improvement_sources WHERE id=?",id).toArray()[0]?.stamp;
-            if (previous && stamp<previous) return {ok:true,id,rev:old?.rev};
+            if (previous && stamp<previous) return {ok:true,id,rev:old?.rev,closureChecked:true,superseded:true};
             sql.exec("INSERT OR REPLACE INTO improvement_sources VALUES(?,?)",id,stamp);
+            if (args.state==="open") sql.exec("DELETE FROM improvement_closures WHERE id=?",id);
+            if (closure) sql.exec("INSERT OR REPLACE INTO improvement_closures VALUES(?,?)",id,JSON.stringify(closure));
             if (old && !old.imported && previous!==stamp) {
               sql.exec("UPDATE improvement_inputs SET rev=rev+1,models=0,changed=? WHERE id=?",now,id);
-              return {ok:true,id,rev:old.rev+1};
+              return {ok:true,id,rev:old.rev+1,closureChecked:!!closure};
             }
           }
-          if (old && !old.imported) return {ok:true,id,rev:old.rev};
+          if (old && !old.imported) return {ok:true,id,rev:old.rev,closureChecked:!!closure};
         }
         if (old && unchanged && !discover) return {ok:true,id,rev:old.rev};
         if (old && !discover && (agent || old.rev!==natural(args.rev))) throw invalid("Input has changed");
@@ -135,15 +150,15 @@ export class Improvements {
         if (discover && (args.state==="closed" || args.state==="open")) {
           const automatic=sql.exec("SELECT id FROM improvement_auto WHERE id=?",id).toArray().length>0;
           const hasDecision=sql.exec("SELECT 1 FROM improvement_decisions WHERE id=? LIMIT 1",id).toArray().length>0;
-          const choice=args.state==="closed" ? "凍結" : "観測待ち";
-          if ((automatic || !hasDecision) && (old?.choice!==choice || !unchanged)) {
-            const reason=args.state==="closed" ? "GitHub の原本が閉じたため自動凍結。再オープンで観測を再開。" : "GitHub の原本で対応中。CI失敗または通常利用の不具合で見直す。";
+          const choice = closure?.kind==="missing" ? "やる" : closure?.kind==="done" ? "完了" : args.state==="closed" ? "凍結" : "観測待ち";
+          const reason = closure?.reason ?? (args.state==="closed" ? "GitHub の原本が閉じたため自動凍結。再オープンで観測を再開。" : "GitHub の原本で対応中。CI失敗または通常利用の不具合で見直す。");
+          if ((automatic || !hasDecision) && (old?.choice!==choice || old?.reason!==reason || !unchanged)) {
             sql.exec("UPDATE improvement_inputs SET choice=?,reason=?,changed=? WHERE id=?",choice,reason,now,id);
             sql.exec("INSERT OR IGNORE INTO improvement_auto VALUES(?)",id);
             sql.exec("INSERT INTO improvement_decisions(id,rev,choice,reason,at) VALUES(?,?,?,?,?)",id,rev,choice,reason,now);
           }
         }
-        return {ok:true,id,rev};
+        return {ok:true,id,rev,closureChecked:!!closure};
       }
       if (!old || old.rev!==natural(args.rev)) throw invalid("Unknown or changed input");
       if (agent && args.op === "pair") {
@@ -165,6 +180,7 @@ export class Improvements {
         return {ok:true,queued:true};
       }
       if (agent && args.op === "result") {
+        if (sql.exec("SELECT id FROM improvement_closures JOIN improvement_auto USING(id) WHERE id=?",id).toArray().length) return {ok:true,changed:false};
         const models = natural(args.models ?? 0);
         if (models > 3 || (old.models & models) !== old.models) throw invalid("Missing previous review");
         if (old.result_rev===old.rev && old.models===models) return {ok:true,changed:false};
@@ -185,11 +201,14 @@ export class Improvements {
       }
       if (!agent && args.op === "card") {
         if (old.choice!=="やる") throw invalid("Select actionable first");
-        if (!old.result_rev || old.rev!==old.result_rev) throw invalid("Current review required");
+        const stored = sql.exec<{payload:string}>("SELECT payload FROM improvement_closures WHERE id=?",id).toArray()[0];
+        const closure:Closure|null = stored ? JSON.parse(stored.payload) : null;
+        if (old.result_rev!==old.rev && !closure) throw invalid("Review is not ready");
+        const evidence=closure ? [closure.reason,closure.evidence,...closure.targets].join("\n") : old.result;
         const card="improve/"+id+"-r"+old.rev;
         if (sql.exec("SELECT id FROM improvement_cards WHERE id=?",card).toArray().length) return {ok:true,id:card};
         const created=this.board.upsertItem("page:owner",{item_id:card,kind:"task",state:"planned",project:PROJECT,title:old.title,...(old.source ? {source_ref:old.source}:{}),expected_revision:0});
-        this.board.addEvent("page:owner",{item_id:card,kind:"note",text:old.body.slice(0,550)+"\n\n"+old.result.slice(0,1250)+"\n\n判断："+old.choice+" "+old.reason.slice(0,130)});
+        this.board.addEvent("page:owner",{item_id:card,kind:"note",text:old.body.slice(0,550)+"\n\n"+evidence.slice(0,1250)+"\n\n判断："+old.choice+" "+old.reason.slice(0,130)});
         sql.exec("INSERT INTO improvement_cards VALUES(?)",card);
         return {ok:true,id:created.item.item_id};
       }

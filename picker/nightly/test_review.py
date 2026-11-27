@@ -15,10 +15,49 @@ class NightlyTests(unittest.TestCase):
         issue={"number":5,"updated_at":"2026-02-02T02:00:00Z","html_url":"https://github.com/example/test/issues/5","title":"Revisit","state":"open","body":"sample"}
         with patch.object(review,"gh",return_value=[issue]), patch.object(review,"board",side_effect=[RuntimeError(),{},{}]) as save:
             with self.assertRaises(RuntimeError): review.discover(self.db)
-            self.assertIsNone(review.get(self.db,"issue-since-v2"))
+            self.assertIsNone(review.get(self.db,"issue-since-v3"))
             self.assertEqual(review.discover(self.db),1)
             self.assertEqual(review.discover(self.db),0)
             self.assertEqual(save.call_count,2)
+
+    def test_closing_evidence_and_missing_handoffs(self):
+        source="https://github.com/"+review.REPO+"/issues/"
+        row={"number":8,"html_url":source+"8","state_reason":"completed"}
+        target={"html_url":source+"5","state":"open"}
+        cases=[
+            ("実装結果は #2、継続する運用確認は #5 からたどれます。","done",[source+"5"]),
+            ("残作業はログ表示の修正。引き継ぎ先は #5。","done",[source+"5"]),
+            ("完了した実装は #2、残作業は再試行の検証です。","missing",[]),
+            ("残作業は #8 にあります。","missing",[]),
+            ("残作業は other/test#5 に引き継ぎます。","done",[]),
+            ("残作業はありません。","done",[]),
+            ("残作業： なし。","done",[]),
+            ("引き継ぎ先は未定です。","missing",[]),
+            ("残作業は利用の機会があるまで凍結します。","done",[]),
+        ]
+        for note,kind,links in cases:
+            with self.subTest(note=note), patch.object(review,"closing_note",return_value=(note,source+"8")), patch.object(review,"gh",return_value=target) as gh:
+                outcome=review.classify_closure(row,{})
+                self.assertEqual((outcome["kind"],outcome["targets"]),(kind,links))
+                if links: gh.assert_called_once_with("/issues/5")
+        with patch.object(review,"closing_note",return_value=("残作業は #5 に集約",source+"8")), patch.object(review,"gh",return_value={**target,"state":"closed","state_reason":"not_planned"}):
+            self.assertEqual(review.classify_closure(row,{})["kind"],"missing")
+
+    def test_latest_trusted_closing_note(self):
+        source="https://github.com/"+review.REPO+"/pull/8"
+        row={"number":8,"html_url":source,"closed_at":"2026-02-03T01:00:00Z","comments":3,"pull_request":{"merged_at":None}}
+        note={"body":"引き継ぎは見送ります","author_association":"OWNER","html_url":source+"#issuecomment-1","created_at":row["closed_at"]}
+        with patch.object(review,"gh",return_value=[note,{**note,"body":"> 残作業あり"},{**note,"author_association":"NONE","body":"未対応あり"}]):
+            result=review.classify_closure(row,{})
+            self.assertEqual((result["kind"],result["evidence"]),("frozen",note["html_url"]))
+
+    def test_closed_discovery_requires_receipt_before_advancing_cursor(self):
+        row={"number":8,"html_url":"https://github.com/"+review.REPO+"/issues/8","state":"closed","state_reason":"completed","updated_at":"2026-02-02T02:00:00Z","title":"Accepted","body":""}
+        with patch.object(review,"gh",return_value=[row]), patch.object(review,"board",side_effect=[{},{"closureChecked":True}]):
+            with self.assertRaises(RuntimeError): review.discover(self.db)
+            self.assertIsNone(review.get(self.db,"source-v3:8"))
+            self.assertEqual(review.discover(self.db),1)
+            self.assertEqual(review.discover(self.db),0)
 
     def test_checkpoint_only_after_board_acknowledges(self):
         staged={"id":"git-"+"a"*40,"rev":0}

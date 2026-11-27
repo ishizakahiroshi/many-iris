@@ -122,8 +122,99 @@ def collect(db):
     put(db,"more-commits",end!=head)
     return "公開変更 "+str(len(batch))+"件を保存。終点 "+end[:8]
 
+# Only promote explicit remaining work from a maintainer's closing discussion.
+REMAINS = re.compile(r"残(?:作業|課題|件|る(?:作業|運用確認|課題))|未対応|要対応|要実装|(?:引き継ぎ先|引継ぎ先|担当)(?:は|が)?未定|引き続き.{0,25}(?:必要|対応する)|still needs?|remains to be|remaining (?:work|task)|needs a follow[- ]?up", re.I)
+HANDOFF = re.compile(r"引き継|集約|取り込|移管|追います|からたどれ|継続|引き受け|対応先|tracked (?:in|by)|follow[- ]?up|superseded|replaced by|moved to", re.I)
+NO_WORK = re.compile(r"残(?:作業|課題|件)(?:は|が|も)?[：:\s]*(?:なし|無し|ない|ありません|ゼロ|0件)|未対応(?:は|が)?(?:なし|ありません)|no (?:remaining work|follow[- ]?up)|nothing (?:remains|outstanding)", re.I)
+PROOF = re.compile(r"検証済|(?:検証|確認|実装|試行|照合|修正|反映)(?:しました|済み|した)|verified|implemented|tested", re.I)
+
+def closing_note(row):
+    total = row.get("comments", 0)
+    if not total or not row.get("closed_at"):
+        return "", row["html_url"]
+    # Fetch the last full page as well when the newest page is short.
+    last = (total + 29) // 30
+    earliest = dt.datetime.fromisoformat(row["closed_at"].replace("Z","+00:00")) - dt.timedelta(days=1)
+    for page in range(last, max(0,last-2), -1):
+        notes = gh("/issues/{}/comments?per_page=30&page={}".format(row["number"], page))
+        for note in reversed(notes):
+            if note.get("author_association") not in ("OWNER","MEMBER","COLLABORATOR"):
+                continue
+            if dt.datetime.fromisoformat(note["created_at"].replace("Z","+00:00")) < earliest:
+                continue
+            url = note["html_url"]
+            if not re.fullmatch(re.escape(row["html_url"]) + r"#issuecomment-\d+",url):
+                continue
+            body = re.sub(r"```[\s\S]*?(?:```|$)|`[^`\n]*`|(?m:^\s*>[^\n]*)", "", note["body"] or "")
+            if any(pattern.search(body) for pattern in (REMAINS,HANDOFF,NO_WORK,PROOF)):
+                return body, url
+    return "", row["html_url"]
+
+def classify_closure(row, targets):
+    note, evidence = closing_note(row)
+    statements = [line.strip() for line in re.split(r"[。！？;\n]|\.\s+",note) if line.strip()]
+    checked = []
+    missing = False
+    for index, sentence in enumerate(statements):
+        outstanding = bool(REMAINS.search(NO_WORK.sub("",sentence)))
+        # A maintainer may explicitly defer work or confirm that it was finished.
+        if re.search(r"凍結|見送|不要|対応済|完了済|(?:でしたが|だったが).{0,25}(?:修正|解消|対応)しました|won.t (?:fix|do)|out of scope",sentence,re.I):
+            outstanding = False
+        if not outstanding and not HANDOFF.search(sentence):
+            continue
+        # The implementation and the remaining work can have different destinations.
+        clauses = re.split(r"[、,]",sentence)
+        for i, clause in enumerate(clauses[1:],1):
+            if re.search(r"^\s*(?:継続|残作業|残る|未対応|follow[- ]?up|remaining)",clause,re.I):
+                sentence = "、".join(clauses[i:])
+                break
+        if outstanding and index+1<len(statements) and HANDOFF.search(statements[index+1]) and not REMAINS.search(statements[index+1]):
+            sentence += " "+statements[index+1]
+        base = "https://github.com/" + REPO + "/"
+        sentence = re.sub(re.escape(base)+r"(?:issues|pull)/(\d+)\b", r" #\1 ", sentence)
+        numbers = re.findall(r"(?<![\w/#.-])#([1-9][0-9]*)",sentence,flags=re.ASCII)
+        found = False
+        unique = list(dict.fromkeys(numbers))
+        for number in unique[:12]:
+            if int(number) == row["number"]:
+                continue
+            if number not in targets:
+                try:
+                    target = gh("/issues/"+number)
+                except urllib.error.HTTPError as exc:
+                    if exc.code not in (404,410): raise
+                    target = {}
+                url = target.get("html_url","")
+                valid = (url in (base+"issues/"+number,base+"pull/"+number) and
+                         (target.get("state")=="open" or target.get("state_reason")=="completed" or
+                          (target.get("pull_request") or {}).get("merged_at")))
+                targets[number] = url if valid else ""
+            if targets[number]:
+                found = True
+                if targets[number] not in checked:
+                    checked.append(targets[number])
+        # External destinations cannot be verified by the public single-repo collector.
+        external = re.search(r"https?://|[\w.-]+/[\w.-]+#\d+", sentence)
+        missing |= outstanding and not found and not external and len(unique)<=12
+    pr = row.get("pull_request")
+    if pr is not None and "merged_at" not in pr:
+        pr = gh("/pulls/"+str(row["number"]))
+    if missing:
+        kind, reason = "missing", "終了時のコメントに残作業が明記されています。引き継ぎ先を確認してください。"
+    elif pr is not None and pr.get("merged_at"):
+        kind, reason = "done", "GitHub でこの PR のマージを確認しました。"
+    elif pr is None and row.get("state_reason")=="completed":
+        kind, reason = "done", "GitHub で完了として閉じられています。"
+        if PROOF.search(note): reason += "担当者が実施結果を記録しています。"
+    else:
+        kind, reason = "frozen", ("マージせずに閉じた PR です。" if pr is not None else "GitHub で終了した案件です。")
+    if checked: reason += "関連する引き継ぎ・取り込み先も記録しました。"
+    return {"kind":kind,"reason":reason,"evidence":evidence,"targets":checked[:12]}
+
 def discover(db):
-    since = get(db,"issue-since-v2") or (utc_now()-dt.timedelta(days=1)).isoformat()
+    lookback = (utc_now()-dt.timedelta(days=1)).isoformat(timespec="seconds").replace("+00:00","Z")
+    since = get(db,"issue-since-v3") or min(get(db,"issue-since-v2") or lookback, lookback)
+    targets = {}
     until = utc_now().isoformat(timespec="seconds").replace("+00:00","Z")
     page = 1
     count = 0
@@ -133,17 +224,20 @@ def discover(db):
             if row["updated_at"] > until: continue
             source = row["html_url"]
             updated = row["updated_at"]
-            cache = "source-v2:"+str(row["number"])
+            cache = "source-v3:"+str(row["number"])
             if get(db,cache)==updated: continue
             ident = "memo-"+hashlib.sha256(source.encode()).hexdigest()[:36]
             title = ("PR" if "pull_request" in row else "Issue")+" #"+str(row["number"])+" "+row["title"]
             body = "GitHub "+row["state"]+" ／ 更新 "+updated+"\n"+(row["body"] or "")[:2200]
-            board("discover",id=ident,rev=0,title=title[:150],body=body,source=source,state=row["state"],updatedAt=updated)
+            closure = classify_closure(row,targets) if row["state"]=="closed" else None
+            receipt = board("discover",id=ident,rev=0,title=title[:150],body=body,source=source,state=row["state"],updatedAt=updated,closure=closure)
+            if closure and not receipt.get("closureChecked"):
+                raise RuntimeError("Closure receipt missing")
             put(db,cache,updated)
             count+=1
         if len(rows)<50 or rows[-1]["updated_at"]>until: break
         page+=1
-    put(db,"issue-since-v2",until)
+    put(db,"issue-since-v3",until)
     return count
 
 def source_facts(item):
@@ -272,7 +366,7 @@ def main():
             put(db,"issue-checked",int(now.timestamp()))
         except (ValueError,KeyError,OSError,RuntimeError) as exc:
             errors.append("夜間収集 "+diagnostic(exc))
-    elif args.scheduled and now.timestamp()-(get(db,"issue-checked") or 0)>=900:
+    elif args.scheduled and (not get(db,"issue-since-v3") or now.timestamp()-(get(db,"issue-checked") or 0)>=900):
         try:
             changes=discover(db)
             put(db,"issue-checked",int(now.timestamp()))
