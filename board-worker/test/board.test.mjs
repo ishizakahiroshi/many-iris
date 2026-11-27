@@ -19,6 +19,12 @@ const base = `http://127.0.0.1:${port}`;
 
 const key = () => randomBytes(32).toString("hex");
 const sha = (s) => createHash("sha256").update(s).digest("hex");
+const siblingKeys = new Map(["muse-dev", "muse-invest", "muse-deal", "muse-ne"].map(actor => [actor, key()]));
+const mainKey = key();
+const personalWriters = { schema_version: 1, writers: [{ actor: "muse-main", token_sha256: sha(mainKey), enabled: true, policy: "restricted" }] };
+const siblingWriters = { schema_version: 1, writers: [...siblingKeys].map(([actor, token]) => ({
+  actor, token_sha256: sha(token), enabled: true, policy: "restricted",
+})) };
 const K = { alpha: key(), beta: key(), stranger: key(), muse: key(), vps: key(), devin: key(), local: key(), restricted: key(), restrictedRevoked: key() };
 const writers = { schema_version: 1, writers: [
   { actor: "alpha", token_sha256: sha(K.alpha), enabled: true },
@@ -121,9 +127,14 @@ const code = (res) => res?.error?.code ?? res?.rpcError?.code ?? "OK";
 // the writer keys — never something a request can switch on.
 const statusOnly = { schema_version: 1, status_only: [{ project: "quiet", actor: "muse" }] };
 
-function writeTestEnv() {
+const interactiveTokens = Object.fromEntries(["local-codex-chat", "local-claude-chat", "local-devin-chat"].map(actor => [actor, "iris-dialog-" + key()]));
+const interactiveRegistry = { schema_version: 1, project: "dialog-test", writers: Object.entries(interactiveTokens).map(([actor, token]) =>
+  ({ actor, token_sha256: sha(token), enabled: true, policy: "restricted" })) };
+function writeTestEnv(handoff = null) {
   writeFileSync(join(temp, "test.env"),
-    `BOARD_WRITERS='${JSON.stringify(writers)}'\nBOARD_STATUS_ONLY='${JSON.stringify(statusOnly)}'\nBOARD_POLL_INTERVALS='{"muse":600}'\nACCESS_TEAM_DOMAIN=${team}\nACCESS_AUD=${AUD}\nBOARD_OWNERS=other@example.com, ${OWNER.toUpperCase()}\nBOARD_LIMIT_ITEMS=28\nBOARD_LEASE_MS=2000\nBOARD_PUBLIC_ORIGIN=${base}\n`);
+    `BOARD_MUSE_SIBLINGS='${JSON.stringify(siblingWriters)}'\n` +
+    `BOARD_MUSE_MAIN='${JSON.stringify(personalWriters)}'\n` +
+    `BOARD_INTERACTIVE_CLAIM='${JSON.stringify(interactiveRegistry)}'\nBOARD_CONFIGURED_HANDOFF='${JSON.stringify(handoff)}'\nBOARD_WRITERS='${JSON.stringify(writers)}'\nBOARD_STATUS_ONLY='${JSON.stringify(statusOnly)}'\nBOARD_POLL_INTERVALS='{"muse":600}'\nACCESS_TEAM_DOMAIN=${team}\nACCESS_AUD=${AUD}\nBOARD_OWNERS=other@example.com, ${OWNER.toUpperCase()}\nBOARD_LIMIT_ITEMS=${handoff ? 48 : 29}\nBOARD_LEASE_MS=2000\nBOARD_PUBLIC_ORIGIN=${base}\n`);
 }
 async function main() {
   mkdirSync(temp, { recursive: true });
@@ -1089,6 +1100,25 @@ check("the chat page is served", chatPage.status === 200 && (await chatPage.text
   check("the owner can quarantine and release the expired run", (await ownerCode({ op: "mark_unknown", item_id: "stop1", request_id: expiringRequest })) === "200 OK" &&
     (await ownerCode({ op: "release", item_id: "stop1", request_id: expiringRequest })) === "200 OK");
 
+  const museConnectors = [...siblingKeys, ["muse-main", mainKey]];
+  for (const [actor, token] of museConnectors) {
+    check(`the owner can assign to ${actor}`, (await ownerCode({ op: "hand", item_id: "stop1", to: actor })) === "200 OK");
+    for (const [reader, readerKey] of museConnectors) {
+      const work = await call(readerKey, "board_my_work", {});
+      check(`${reader} reads only its own assignment to ${actor}`, Array.isArray(work.items) &&
+        work.items.length === (reader === actor ? 1 : 0) && (reader !== actor || work.items[0].item_id === "stop1"));
+    }
+    check(`${actor} cannot list the full board`, (await call(token, "board_list", {})).rpcError !== undefined);
+    check(`take back from ${actor}`, (await ownerCode({ op: "take_back", item_id: "stop1" })) === "200 OK");
+  }
+  await ownerPost({ op: "hand", item_id: "stop1", to: "muse-main" });
+  const personalItem = (await call(mainKey, "board_my_work", {})).items[0];
+  const personalRequest = { item_id: personalItem.item_id, request_id: personalItem.handoff.request_id };
+  const personalRun = await call(mainKey, "board_accept_handoff", personalRequest);
+  const personalFence = { ...personalRequest, generation: personalRun.handoff.generation };
+  const personalResult = await call(mainKey, "board_complete_handoff", { ...personalFence, outcome: "done", text: "Synthetic result" });
+  check("the personal connector returns a result under its own identity", personalResult.handoff?.accepted_by === "muse-main" && personalResult.item?.state === "done");
+  await call(K.alpha, "board_upsert_item", { item_id: "stop1", state: "planned" });
   check("the owner can assign directly to dots", (await ownerCode({ op: "hand", item_id: "stop1", to: "dots" })) === "200 OK");
   const dotsWork = await call(dotsToken, "board_my_work", {});
   check("dots sees only its own assignment", dotsWork.items?.length === 1 && dotsWork.items[0].item_id === "stop1" &&
@@ -1154,14 +1184,14 @@ check("the chat page is served", chatPage.status === 200 && (await chatPage.text
   const quietDone = await call(K.muse, "board_complete_handoff", { ...fence, outcome: "done", text: "状態：完了" });
   check("a status-word completion closes the work", quietDone.ok === true && quietDone.item?.state === "done", JSON.stringify(quietDone));
 
-  // --- the item limit (28 in this run)
+  // --- the item limit (29 in this run)
   let lastCode = "OK";
-  for (let n = 0; n < 28 && lastCode === "OK"; n++) {
+  for (let n = 0; n < 29 && lastCode === "OK"; n++) {
     lastCode = code(await call(K.alpha, "board_upsert_item", { item_id: `fill${n}`, project: "demo", kind: "task", title: `f${n}`, state: "planned" }));
   }
   check("item limit", lastCode === "BOARD_ITEM_LIMIT");
   list = await call(K.alpha, "board_list", {});
-  check("item count stays at the limit", list.counts.items === 28, String(list.counts.items));
+  check("item count stays at the limit", list.counts.items === 29, String(list.counts.items));
   // The counts are kept by triggers (issue #38), not counted per call: they must
   // still match the rows. Events are never deleted and seq is the rowid, so
   // the newest seq is the number of events.
@@ -1196,7 +1226,9 @@ check("the chat page is served", chatPage.status === 200 && (await chatPage.text
   check("trusted writer sees its previously accepted unaddressed task", hasLegacyAssignment(await call(K.muse, "board_my_work", {})));
   stop();
   writers.writers.find(w => w.actor === "muse").policy = "restricted";
-  writeTestEnv();
+  const target = list.items.find(i => i.item_id.startsWith("fill"));
+  writeTestEnv({ actor: "oauth-test-app", project: target.project, item_id: target.item_id,
+    created_at: target.created_at, to: "local-claude", expires_at: Date.now() + 300_000 });
   await new Promise((r) => setTimeout(r, 1500));
   await start();
   check("an unchanged revision survives a worker restart", (await snapshot(page.revision)).unchanged);
@@ -1222,6 +1254,64 @@ check("the chat page is served", chatPage.status === 200 && (await chatPage.text
   check("older activity is complete across the 500-event page boundary", firstBatch.events.length === 500 && rest.events.length >= 1 &&
     [...firstBatch.events, ...rest.events].every((e, i) => e.seq === i + 1) && rest.events.at(-1).seq === busy.next_since_seq);
   check("a writer's free-form note does not claim a historical acceptance", rest.events.at(-1).kind === "note");
+  const single = "board_request_configured_handoff";
+  const sender = (await newGrant()).access_token;
+  check("ordinary writer cannot call configured handoff", code(await call(K.alpha, single, {})) === -32602);
+  check("restricted OAuth cannot call configured handoff", code(await call(dotsToken, single, {})) === -32602);
+  check("caller cannot replace the configured destination", code(await call(sender, single, { to: "muse" })) === -32602);
+  const sent = await call(sender, single, {});
+  check("configured OAuth hands over its single card", sent.ok && sent.item.item_id === target.item_id &&
+    sent.handoff.to === "local-claude" && sent.handoff.requested_by === "oauth-test-app");
+  check("configured handoff rejects a repeat", code(await call(sender, single, {})) === "FORBIDDEN");
+
+  await testInteractiveClaims(ownerPost, target.item_id);
+}
+
+async function testInteractiveClaims(ownerPost, outsideItemId) {
+  const [codex, claude, devin] = Object.values(interactiveTokens);
+  const create = id => call(K.alpha, "board_upsert_item", { item_id: id, kind: "task", state: "planned", project: "dialog-test", title: "Edit a glossary entry" });
+  const a = randomBytes(16).toString("hex"), b = randomBytes(16).toString("hex");
+  const claim = (token, id, attempt, extra = {}) => call(token, "board_claim_item", { item_id: id, attempt_id: attempt, ...extra });
+  await create("dialog-first");
+  const mine = await call(codex, "board_my_work", {});
+  check("inventory issues independent conversation attempts", /^[0-9a-f-]{36}$/.test(mine.new_attempt_id) &&
+    mine.new_attempt_id !== (await call(codex, "board_my_work", {})).new_attempt_id);
+  check("interactive inventory identifies scope and eligible work", mine.actor === "local-codex-chat" && mine.project === "dialog-test" &&
+    mine.available.length === 1 && mine.available[0].item_id === "dialog-first");
+  check("general tools are hidden from the interactive connection", code(await call(codex, "board_list", {})) === -32602);
+  check("general writer cannot claim via the interactive tool", code(await claim(K.alpha, "dialog-first", a)) === -32602);
+  check("outside project inaccessible", code(await claim(codex, outsideItemId, a)) === "NOT_FOUND");
+  await ownerPost({ op: "pause", paused: true });
+  check("pause leaves claim unstarted", code(await claim(codex, "dialog-first", a)) === "PAUSED" && (await call(codex, "board_my_work", {})).available.length === 0);
+  await ownerPost({ op: "pause", paused: false });
+  const outcomes = await Promise.all([claim(codex, "dialog-first", a), claim(codex, "dialog-first", b)]);
+  const winner = outcomes.findIndex(r => r.changed === true);
+  check("two conversations with one actor get one start", winner >= 0 && outcomes.filter(r => r.changed === true).length === 1 &&
+    outcomes.some(r => code(r) === "HANDOFF_CONFLICT"), JSON.stringify(outcomes));
+  if (winner < 0) throw Error("Interactive claim failed");
+  const proof = winner === 0 ? a : b, other = winner === 0 ? b : a;
+  const first = outcomes[winner];
+  const fenceArgs = { item_id: "dialog-first", request_id: first.handoff.request_id, generation: first.handoff.generation, attempt_id: proof };
+  const again = await claim(codex, "dialog-first", proof);
+  check("lost first reply returns the same run without another start", again.changed === false && again.handoff.request_id === fenceArgs.request_id && again.handoff.generation === fenceArgs.generation);
+  check("attempt nonce stays private", !JSON.stringify(await call(K.alpha, "board_list", {})).includes(proof));
+  check("same actor different conversation cannot report", code(await call(codex, "board_progress_handoff", { ...fenceArgs, attempt_id: other, kind: "note", text: "progress" })) === "FORBIDDEN");
+  check("another actor cannot finish even with the same attempt", code(await call(claude, "board_complete_handoff", { ...fenceArgs, outcome: "done" })) === "FORBIDDEN");
+  check("winner reports progress", (await call(codex, "board_progress_handoff", { ...fenceArgs, kind: "note", text: "Editing" })).ok === true);
+  check("winner completes on the original card", (await call(codex, "board_complete_handoff", { ...fenceArgs, outcome: "done", text: "A glossary defines the terms used in a text." })).item?.state === "done");
+  check("completed claim is not started again", (await claim(codex, "dialog-first", proof)).changed === false);
+  await create("dialog-race");
+  const race = await Promise.all([claim(claude, "dialog-race", a), claim(devin, "dialog-race", b)]);
+  check("two distinct actors get a single accepted run", race.filter(r => r.changed === true).length === 1 && race.some(r => code(r) === "HANDOFF_CONFLICT"));
+  await create("dialog-assigned");
+  const addressed = await call(K.alpha, "board_request_handoff", { item_id: "dialog-assigned", to: "local-devin-chat" });
+  check("an addressed request is not available to others", code(await claim(codex, "dialog-assigned", a)) === "HANDOFF_CONFLICT");
+  const accepted = await call(devin, "board_accept_handoff", { item_id: "dialog-assigned", request_id: addressed.handoff.request_id, attempt_id: a });
+  check("interactive receiver can accept explicitly addressed work", accepted.changed && accepted.handoff.accepted_by === "local-devin-chat");
+  await new Promise(resolve => setTimeout(resolve, 2100));
+  check("expired lease refuses late result", code(await call(devin, "board_complete_handoff", {
+    item_id: "dialog-assigned", request_id: accepted.handoff.request_id, generation: accepted.handoff.generation, attempt_id: a, outcome: "done",
+  })) === "STALE_GENERATION");
 }
 
 let crashed = null;

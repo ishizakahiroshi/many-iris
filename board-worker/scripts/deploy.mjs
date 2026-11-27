@@ -18,8 +18,9 @@ function activeRelease() {
 }
 
 const apply = process.argv[2] === "--apply";
+const secretsFile = apply && process.argv[3] === "--secrets-file" && process.argv.length === 5 ? process.argv[4] : null;
 const compare = process.argv[2] === "--candidate" && process.argv.length === 4;
-if (!compare && process.argv.length !== (apply ? 3 : 2)) throw Error("Usage: deploy.mjs [--apply | --candidate <revision>]");
+if (!compare && !secretsFile && process.argv.length !== (apply ? 3 : 2)) throw Error("Usage: deploy.mjs [--apply [--secrets-file <path>] | --candidate <revision>]");
 if (git("status", "--porcelain", "--untracked-files=normal")) throw Error("Deploy from a clean worktree.");
 const candidate = git("rev-parse", "--verify", "--end-of-options", (compare ? process.argv[3] : "HEAD") + "^{commit}");
 const live = activeRelease();
@@ -32,5 +33,6 @@ if (apply) {
   if (activeRelease().version !== live.version || git("rev-parse", "HEAD") !== candidate || git("status", "--porcelain")) {
     throw Error("Deployment inputs changed during the check.");
   }
-  execFileSync(process.execPath, [wrangler, "deploy", "--keep-vars", "--message", `Deploy board (${candidate})`], { cwd, stdio: "inherit" });
+  const secrets = secretsFile ? ["--secrets-file", secretsFile] : [];
+  execFileSync(process.execPath, [wrangler, "deploy", "--keep-vars", ...secrets, "--message", `Deploy board (${candidate})`], { cwd, stdio: "inherit" });
 }

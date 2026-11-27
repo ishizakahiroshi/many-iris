@@ -14,6 +14,8 @@ command = "node scripts/sync-web.mjs"
 
 # The board's public origin: the OAuth issuer, and with /board/mcp the protected resource.
 [vars]
+# Display estimate for the existing ten-minute MuseDev poll.
+BOARD_POLL_INTERVALS = '{"muse-dev":600}'
 BOARD_PUBLIC_ORIGIN = "https://iris.ishizakahiroshi.com"
 
 # OAuth clients, grants and tokens (tokens and codes stored only as hashes).
@@ -56,6 +58,7 @@ new_sqlite_classes = ["BoardStore"]
 
 # Secrets (set with `wrangler secret put`, never in this file):
 #   BOARD_WRITERS       key list of the writers (hashes only)
+#   BOARD_MUSE_MAIN     restricted key list for the personal MuseMain connector (hashes only)
 #   BOARD_STATUS_ONLY   optional status-only registration (#50):
 #                       {"schema_version":1,"status_only":[{"project","actor"}]}
 #                       — a project may run only as its registered taker and

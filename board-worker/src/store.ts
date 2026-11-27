@@ -47,6 +47,9 @@ const SESSION_ITEM = /^session\/\d+(?:\/\d+)?$/;
 const handedText = (request: string, to: string | null) => (to === null ? `handed over ${request}` : `handed over ${request} to ${to}`);
 
 const SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS interactive_claims(
+    item_id TEXT PRIMARY KEY, request_id TEXT NOT NULL, actor TEXT NOT NULL, attempt_hash TEXT NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS board_items(
     item_id TEXT PRIMARY KEY NOT NULL,
     project TEXT NOT NULL,
@@ -1482,7 +1485,8 @@ export class Store {
    * handoff.request_id; whoever takes the work sends that id to
    * board_accept_handoff.
    */
-  requestHandoff(actor: string, input: unknown, newId: (day: string | null, prefix?: string) => string): Record<string, unknown> {
+  requestHandoff(actor: string, input: unknown, newId: (day: string | null, prefix?: string) => string,
+    configured?: { project: string; created_at: number; expires_at: number }): Record<string, unknown> {
     const obj = asObject(input);
     onlyKeys(obj, ["item_id", "day", "to"]);
     const itemId = requiredStr(obj, "item_id");
@@ -1491,6 +1495,9 @@ export class Store {
     return this.tx(() => {
       const item = this.loadItem(itemId);
       if (item === null) throw new BoardError("NOT_FOUND", "No such item");
+      if (configured && (item.project !== configured.project || item.created_at !== configured.created_at ||
+          configured.expires_at <= Date.now() || this.loadGeneration(itemId) !== null || this.loadHandoff(itemId) !== null))
+        throw new BoardError("FORBIDDEN", "Configured handoff is unavailable or already used");
       this.handOver(actor, item, day, to, newId);
       return { ok: true, changed: true, item, handoff: this.loadHandoff(itemId) };
     });
@@ -1649,6 +1656,60 @@ export class Store {
    * stopped everything. Uses the handoff_state index instead of reading
    * every item and its latest event as board_list does.
    */
+  interactiveWork(actor: string, project: string): Record<string, unknown> {
+    if (this.statusOnlyFor(project)) throw new BoardError("FORBIDDEN", "Project requires status-only reporting");
+    this.checkScope(project, actor);
+    const work = this.myWork(actor, { project }, true);
+    const available = work.paused ? [] : this.sql.exec(
+      "SELECT item_id,title,revision FROM board_items WHERE project=? AND kind='task' AND state='planned' AND handoff_state IS NULL ORDER BY created_at,item_id LIMIT 200", project,
+    ).toArray();
+    return { ...work, actor, project, available };
+  }
+
+  interactiveRun(tool: string, actor: string, project: string, args: Record<string, unknown>, attemptHash: string,
+    newId: (day: string | null, prefix?: string) => string): Record<string, unknown> {
+    const itemId = requiredStr(args, "item_id");
+    return this.tx(() => {
+      const item = this.loadItem(itemId);
+      if (!item || item.project !== project || this.statusOnlyFor(project))
+        throw new BoardError("NOT_FOUND", "No eligible card");
+      this.checkScope(project, actor);
+      const handoff = this.loadHandoff(itemId);
+      const isClaim = tool === "board_claim_item" || tool === "board_accept_handoff";
+      const saved = this.sql.exec("SELECT actor,request_id,attempt_hash FROM interactive_claims WHERE item_id=?", itemId).toArray()[0];
+      const owns = !!saved && !!handoff && saved.actor === actor && saved.request_id === handoff.request_id && saved.attempt_hash === attemptHash;
+      if (!isClaim) {
+        if (!owns) throw new BoardError("FORBIDDEN", "This conversation does not own the run");
+        switch (tool) {
+          case "board_heartbeat_handoff": return this.heartbeatHandoff(actor, args, true);
+          case "board_progress_handoff": return this.progressHandoff(actor, args, true);
+          case "board_complete_handoff": return this.completeHandoff(actor, args, true);
+          default: throw new BoardError("FORBIDDEN", "Unknown interactive operation");
+        }
+      }
+      this.refuseWhilePaused();
+      if (handoff && handoff.to !== actor)
+        throw new BoardError("HANDOFF_CONFLICT", `Card is ${handoff.state}; destination: ${handoff.to ?? "awaiting routing"}`);
+      if (handoff && (args.request_id !== undefined && args.request_id !== handoff.request_id))
+        throw new BoardError("HANDOFF_CONFLICT", "Different request");
+      if (handoff?.state === "accepted" || handoff?.state === "completed") {
+        if (!owns) throw new BoardError("HANDOFF_CONFLICT", `Card is ${handoff.state} with ${actor} in another conversation`);
+        if (handoff.state === "accepted") this.checkRun(itemId, actor, String(handoff.request_id), Number(handoff.generation), true);
+        return { ok: true, changed: false, item: withoutParent(item), handoff };
+      }
+      if (item.kind !== "task" || item.state !== "planned" || (handoff && handoff.state !== "requested"))
+        throw new BoardError("HANDOFF_CONFLICT", "Card is not available");
+      if (handoff ? args.request_id !== handoff.request_id : args.request_id !== undefined || tool === "board_accept_handoff")
+        throw new BoardError("HANDOFF_CONFLICT", "Read the current assignment first");
+      if (!handoff) this.handOver(actor, item, null, actor, newId);
+      const request = (handoff ?? this.loadHandoff(itemId))!.request_id;
+      const result = this.acceptHandoff(actor, { ...args, request_id: request }, true);
+      this.sql.exec("INSERT OR REPLACE INTO interactive_claims(item_id,request_id,actor,attempt_hash) VALUES(?,?,?,?)",
+        itemId, String(request), actor, attemptHash);
+      return result;
+    });
+  }
+
   myWork(actor: string, input: unknown, restricted = false): Record<string, unknown> {
     const obj = asObject(input);
     onlyKeys(obj, ["project"]);

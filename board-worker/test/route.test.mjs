@@ -14,7 +14,9 @@ function check(name, condition, detail = "") {
 
 // --- pure parts: the destinations, the order and who is alive
 check("destinations are a tool and the place it runs", ["devin", "vps-claude", "local-claude", "vps-devin", "local-devin"].every((t) => HANDOFF_TARGETS.includes(t)));
-check("the configured order supports MuseDev and excludes owner and hold", HANDOFF_TARGETS.includes("muse-dev") && !ORDERABLE.includes("owner") && !ORDERABLE.includes("hold") && ORDERABLE.includes("muse-dev") && ORDERABLE.length === HANDOFF_TARGETS.length - 2);
+check("only unattended takers enter the order", HANDOFF_TARGETS.every(t =>
+  ORDERABLE.includes(t) === !(t === "owner" || t === "hold" || t.endsWith("-chat"))));
+check("an interactive taker never receives automatic work", chooseByOrder(["local-codex-chat"], () => true).to === "hold");
 check("the default order is the server, the PC, then Devin", DEFAULT_ORDER.join(",") === "vps-claude,local-claude,devin");
 check("an order is distinct destinations in order", parseOrder(["devin", "vps-claude"])?.join(",") === "devin,vps-claude");
 check("an empty order is allowed (everything goes to hold)", parseOrder([])?.length === 0);

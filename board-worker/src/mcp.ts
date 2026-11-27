@@ -9,7 +9,7 @@ const SERVER_INFO = { name: "many-iris-board", version: "0.1.0" };
 
 type Json = Record<string, unknown>;
 export type ToolRunner = (tool: string, args: Json) => Promise<Json>;
-export type ToolPolicy = "trusted" | "restricted";
+export type ToolPolicy = "trusted" | "restricted" | "interactive";
 
 const RESTRICTED_TOOLS = new Set([
   "board_my_work", "board_accept_handoff", "board_report_requester_declined",
@@ -21,6 +21,9 @@ function tool(name: string, description: string, properties: Json, required: str
 }
 const text = (description: string) => ({ type: "string", description });
 const clearable = (description: string) => ({ type: ["string", "null"], description });
+
+const configuredTool = tool("board_request_configured_handoff",
+  "Send the single card and destination preselected by the board owner. Takes no arguments and can hand over this card only once.", {}, []);
 
 export const TOOLS: Json[] = [
   tool(
@@ -254,6 +257,18 @@ function toolResponse(id: unknown, data: Json): Json {
   return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data, isError } };
 }
 
+const attempt = text("Use new_attempt_id from your original board_my_work call. Keep it private. Reuse it for retries, progress and completion.");
+const interactiveTools: Json[] = [
+  tool("board_my_work", "Identify this authenticated interactive taker, its project, available cards and current runs.", {}, []),
+  tool("board_claim_item", "Take one permitted planned card, or a request addressed to you. Start work once when changed is true. On a retry, resume the recorded run without starting another.", {
+    item_id: text("Card id from board_my_work"), attempt_id: attempt, request_id: text("For addressed work, the request id shown by board_my_work"),
+  }, ["item_id", "attempt_id"]),
+  ...TOOLS.filter(t => ["board_accept_handoff", "board_heartbeat_handoff", "board_progress_handoff", "board_complete_handoff"].includes(String(t.name))).map(t => {
+    const schema = t.inputSchema as { properties: Json; required: string[] };
+    return { ...t, inputSchema: { ...schema, properties: { ...schema.properties, attempt_id: attempt }, required: [...schema.required, "attempt_id"] } };
+  }),
+];
+
 function argumentsMatchSchema(definition: Json, args: Json): boolean {
   const schema = definition.inputSchema as { properties: Record<string, { type?: unknown }>; required: string[] };
   if (schema.required.some((f) => !Object.prototype.hasOwnProperty.call(args, f))) return false;
@@ -268,7 +283,7 @@ function argumentsMatchSchema(definition: Json, args: Json): boolean {
 
 /** Handles one JSON-RPC message. Returns `null` for a notification (the HTTP
  * layer answers 202 with no body), otherwise the HTTP status and body. */
-export async function handle(request: unknown, run: ToolRunner, policy: ToolPolicy = "trusted"): Promise<{ status: number; body: Json } | null> {
+export async function handle(request: unknown, run: ToolRunner, policy: ToolPolicy = "trusted", configured = false): Promise<{ status: number; body: Json } | null> {
   if (request === null || typeof request !== "object" || Array.isArray(request))
     return { status: 400, body: errorResponse(null, -32600, "Invalid JSON-RPC request") };
   const r = request as Json;
@@ -295,7 +310,7 @@ export async function handle(request: unknown, run: ToolRunner, policy: ToolPoli
         protocolVersion: version,
         capabilities: { tools: { listChanged: false } },
         serverInfo: SERVER_INFO,
-        instructions: policy === "restricted"
+        instructions: policy === "interactive" ? "Use board_my_work to see your identity and available cards. Claim only the card the user chose with that response's new_attempt_id. Keep it in this conversation and reuse it for run updates. A changed:false reply is a retry, not a new start." : policy === "restricted"
           ? "Use board_my_work for your assigned work. If paused or empty, do not start. Accept a requested item with its item_id and request_id; use the returned generation with board_heartbeat_handoff, board_progress_handoff and board_complete_handoff."
           : "Many Iris board. Read with board_list. Work you take with board_accept_handoff is reported with the fenced tools (board_progress_handoff, board_complete_handoff); plain writes with board_upsert_item and board_add_event stay for everything else, and for your own writes on an item you are running they must carry the run's request_id and generation. Your name on the board comes from your key.",
       });
@@ -306,10 +321,11 @@ export async function handle(request: unknown, run: ToolRunner, policy: ToolPoli
       return ok({});
     case "tools/list":
       if ("cursor" in p) return { status: 200, body: errorResponse(r.id, -32602, "Pagination cursor is not supported") };
-      return ok({ tools: policy === "restricted" ? TOOLS.filter((t) => RESTRICTED_TOOLS.has(t.name as string)) : TOOLS });
+      return ok({ tools: policy === "interactive" ? interactiveTools : policy === "restricted" ? TOOLS.filter((t) => RESTRICTED_TOOLS.has(t.name as string)) : configured ? [...TOOLS, configuredTool] : TOOLS });
     case "tools/call": {
       const name = p.name;
-      const definition = TOOLS.find((t) => t.name === name);
+      const definitions = policy === "interactive" ? interactiveTools : TOOLS;
+      const definition = configured && policy === "trusted" && name === configuredTool.name ? configuredTool : definitions.find((t) => t.name === name);
       if (typeof name !== "string" || definition === undefined)
         return { status: 200, body: errorResponse(r.id, -32602, "Unknown or invalid tool") };
       if (policy === "restricted" && !RESTRICTED_TOOLS.has(name))

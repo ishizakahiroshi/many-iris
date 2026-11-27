@@ -39,7 +39,7 @@
 // - One run per pass, and a daily cap, bound what an unattended
 //   picker can do before a person looks.
 
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BoardRefusal, BoardUnreachable } from "./board-client.mjs";
 import { takeoverRef } from "./takeover.mjs";
@@ -101,15 +101,36 @@ function addressedRequest(item, config) {
   return { itemId: item.item_id, project: item.project ?? null, requestId: handoff.request_id, title };
 }
 
-function requesterAllowed(handoff, config) {
+// The operator may permit one request returned by an authenticated handoff.
+// The receipt stays private to the service and must name this exact board item and run.
+function matchesConfiguredRequest(item, config) {
+  const path = process.env.PICKER_SINGLE_REQUEST_FILE;
+  if (!path || item.state !== "planned" || item.handoff.generation !== 1) return false;
+  try {
+    const permit = JSON.parse(readFileSync(path, "utf8"));
+    return typeof permit.actor === "string" && permit.actor.length > 0 && permit.actor !== config.writer &&
+      Number.isSafeInteger(permit.expires_at) && permit.expires_at > Date.now() &&
+      typeof permit.board === "string" && permit.board === config.boardUrl &&
+      permit.writer === config.writer && permit.project === item.project &&
+      Number.isSafeInteger(permit.created_at) &&
+      permit.item_id === item.item_id && permit.created_at === item.created_at &&
+      permit.request_id === item.handoff.request_id &&
+      permit.actor === item.handoff.requested_by && permit.actor === item.handoff.to_set_by;
+  } catch {
+    return false;
+  }
+}
+
+function requesterAllowed(item, config) {
+  const handoff = item.handoff;
   if (!config.ownerOnly) return true;
   const trusted = new Set([OWNER_ACTOR, ...(config.trustedRequesters ?? [])]);
-  return trusted.has(handoff.requested_by) && trusted.has(handoff.to_set_by);
+  return (trusted.has(handoff.requested_by) && trusted.has(handoff.to_set_by)) || matchesConfiguredRequest(item, config);
 }
 
 export function eligible(item, config) {
   const job = addressedRequest(item, config);
-  return job && requesterAllowed(item.handoff, config) ? job : null;
+  return job && requesterAllowed(item, config) ? job : null;
 }
 
 /**
@@ -209,7 +230,7 @@ export async function runPass({ client, config, executor, state, log = () => {},
     for (const item of items) {
       const run = addressedRequest(item, config);
       if (run === null) continue;
-      if (!requesterAllowed(item.handoff, config)) {
+      if (!requesterAllowed(item, config)) {
         if (item.handoff.requester_declined_at == null && item.handoff.to_set_by) {
           try {
             await client.call("board_report_requester_declined", {

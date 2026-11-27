@@ -21,6 +21,7 @@ function fail(message) {
 const list = arg("--list");
 const actor = arg("--actor");
 const keyOut = arg("--key-out");
+const restricted = process.argv.includes("--restricted");
 if (!list || !actor || !keyOut) fail("usage: --list <keys.json> --actor <name> --key-out <file>");
 if (!/^[a-z0-9-]{1,32}$/.test(actor)) fail("actor must match ^[a-z0-9-]{1,32}$");
 
@@ -43,7 +44,7 @@ try {
   fail(e.code === "EEXIST" ? "the key file already exists; it is not overwritten" : "cannot create the key file");
 }
 const hash = createHash("sha256").update(key).digest("hex");
-keys.writers.push({ actor, token_sha256: hash, enabled: true });
+keys.writers.push({ actor, token_sha256: hash, enabled: true, ...(restricted ? { policy: "restricted" } : {}) });
 const temp = `${list}.${hash.slice(0, 8)}.tmp`;
 try {
   writeFileSync(temp, JSON.stringify(keys, null, 2) + "\n", { flag: "wx", mode: 0o600 });
