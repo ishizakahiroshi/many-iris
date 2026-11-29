@@ -24,7 +24,7 @@ If `docs/obsidian/README.md` exists, use it as an index. Use the repository-rela
 
 ## secrets-scan（このリポジトリの配線）
 
-legacy scanner: `node scripts/secrets-scan.mjs --staged --block`。ローカル pre-commit と GitHub Actions を配置済み。実際の検出範囲・CI は未受入です。Rust 版 doxguard は固定候補の実行ファイル不在のため未導入です。
+legacy scanner: `node scripts/secrets-scan.mjs --staged --block`（commit される中身＝index を読み、名前を変えたファイルも見る。試験は `node scripts/secrets-scan.test.mjs`）。ローカル pre-commit と GitHub Actions を配置済み。実際の検出範囲・CI は未受入です。Rust 版 doxguard は固定候補の実行ファイル不在のため未導入です。
 
 ## 関連ドキュメント
 

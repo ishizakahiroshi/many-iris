@@ -255,13 +255,16 @@ function gitList(args) {
     .split('\0').filter(Boolean);
 }
 
+// --no-renames: a renamed file is listed under its new name as added, so a
+// rename made together with an edit is scanned too (the R status was dropped
+// by the filter before, and diff.renames is on by default).
 function getFilesByMode(mode) {
   try {
     switch (mode) {
       case 'staged':
-        return gitList(['diff', '--cached', '--name-only', '-z', '--diff-filter=ACM']);
+        return gitList(['diff', '--cached', '--name-only', '-z', '--no-renames', '--diff-filter=ACMRT']);
       case 'files-from-diff':
-        return gitList(['diff', '--name-only', '-z', '--diff-filter=ACM', 'HEAD']);
+        return gitList(['diff', '--name-only', '-z', '--no-renames', '--diff-filter=ACMRT', 'HEAD']);
       case 'all-tracked':
         return gitList(['ls-files', '-z']);
       case 'packaged':
@@ -343,22 +346,95 @@ function matchesNeedle(line, needle) {
   }
 }
 
+// 無音でスキップすると「scanned N件」に数だけ入り、走査済みに見えて
+// しまう。1MB超のファイルへ秘密を置けばゲートを素通りできてしまうため、
+// 少なくとも気づけるようにstderrへ出す（ブロック挙動は変えない）。
+function warnTooLarge(path, size) {
+  console.error(`WARN: skipped ${path} (${size} bytes > ${MAX_FILE_SIZE}) — too large to scan for secrets`);
+}
+
+// Working-tree reader (files-from-diff / all-tracked).
 function scanFile(path, needleMap, structuralPatterns) {
   if (!existsSync(path)) return [];
   let stat;
   try { stat = statSync(path); } catch { return []; }
   if (!stat.isFile()) return [];
   if (stat.size > MAX_FILE_SIZE) {
-    // 無音でスキップすると「scanned N件」に数だけ入り、走査済みに見えて
-    // しまう。1MB超のファイルへ秘密を置けばゲートを素通りできてしまうため、
-    // 少なくとも気づけるようにstderrへ出す（ブロック挙動は変えない）。
-    console.error(`WARN: skipped ${path} (${stat.size} bytes > ${MAX_FILE_SIZE}) — too large to scan for secrets`);
+    warnTooLarge(path, stat.size);
     return [];
   }
 
   let content;
   try { content = readFileSync(path, 'utf8'); } catch { return []; }
+  return scanText(path, content, needleMap, structuralPatterns);
+}
 
+// === Index reader (--staged) ===
+// The pre-commit hook must scan what the commit will hold: the index, not the
+// working tree (a file can be added and then edited or deleted without being
+// added again). Blobs are read with two git processes in all: ls-files for
+// the index entries, cat-file --batch-check for the sizes, cat-file --batch
+// for the contents. A staged path that cannot be read from the index stops
+// the scan (exit 2) instead of passing unscanned.
+function gitInput(args, input) {
+  return execFileSync('git', args, { input, maxBuffer: 256 * 1024 * 1024 });
+}
+
+function readStagedBlobs(paths) {
+  // diff --name-only names paths from the top of the repository; ls-files
+  // from the current folder, so it is run from the top as well.
+  const top = execFileSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim();
+  const entries = new Map();
+  for (const record of gitList(['-C', top, 'ls-files', '-s', '-z'])) {
+    // "<mode> <oid> <stage>\t<path>"
+    const tab = record.indexOf('\t');
+    if (tab < 0) continue;
+    const [mode, oid, stage] = record.slice(0, tab).split(' ');
+    if (stage !== '0') continue;
+    entries.set(record.slice(tab + 1), { mode, oid });
+  }
+  const wanted = [];
+  for (const path of paths) {
+    const entry = entries.get(path);
+    if (!entry) {
+      console.error(`ERROR: ${path} is staged but could not be read from the index — not committing it unscanned`);
+      process.exit(2);
+    }
+    if (entry.mode === '160000') continue; // a submodule's commit, no content here
+    wanted.push({ path, oid: entry.oid });
+  }
+  if (wanted.length === 0) return [];
+  const sizes = gitInput(['cat-file', '--batch-check'], wanted.map(w => w.oid).join('\n') + '\n')
+    .toString('utf8').split('\n').filter(Boolean);
+  const readable = [];
+  wanted.forEach((w, i) => {
+    const [oid, type, size] = (sizes[i] || '').split(' ');
+    if (oid !== w.oid || type !== 'blob') {
+      console.error(`ERROR: ${w.path} is staged but its blob could not be read from the index — not committing it unscanned`);
+      process.exit(2);
+    }
+    if (Number(size) > MAX_FILE_SIZE) warnTooLarge(w.path, Number(size));
+    else readable.push(w);
+  });
+  if (readable.length === 0) return [];
+  const out = gitInput(['cat-file', '--batch'], readable.map(w => w.oid).join('\n') + '\n');
+  const blobs = [];
+  let at = 0;
+  for (const w of readable) {
+    const eol = out.indexOf(0x0a, at);
+    const [oid, , size] = out.subarray(at, eol).toString('utf8').split(' ');
+    const length = Number(size);
+    if (oid !== w.oid || !Number.isSafeInteger(length)) {
+      console.error(`ERROR: could not read ${w.path} from the index — not committing it unscanned`);
+      process.exit(2);
+    }
+    blobs.push({ path: w.path, content: out.subarray(eol + 1, eol + 1 + length).toString('utf8') });
+    at = eol + 1 + length + 1; // the content is followed by one newline
+  }
+  return blobs;
+}
+
+function scanText(path, content, needleMap, structuralPatterns) {
   const hits = [];
   const lines = content.split('\n');
 
@@ -456,7 +532,8 @@ function showHelp() {
 Usage: node scripts/secrets-scan.mjs <mode> [options]
 
 Modes (exactly one required):
-  --staged              scan files staged for commit (layer 2 / pre-commit hook)
+  --staged              scan the staged contents (the index) of files added,
+                        changed or renamed in this commit (layer 2 / pre-commit hook)
   --files-from-diff     scan files changed since HEAD (layer 3 / CI on PR)
   --all-tracked         scan all git-tracked files (sweep / audit)
   --packaged            scan packaged tarball (layer 4 / release gate) [TODO]
@@ -529,9 +606,15 @@ function main() {
   const filesToScan = allFiles.filter(f => !isExempt(f) && !isBinary(f) && !isSkipFilename(f));
 
   const allHits = [];
-  for (const file of filesToScan) {
-    const hits = scanFile(file, needleMap, structuralPatterns);
-    allHits.push(...hits);
+  if (args.mode === 'staged') {
+    for (const { path, content } of readStagedBlobs(filesToScan)) {
+      allHits.push(...scanText(path, content, needleMap, structuralPatterns));
+    }
+  } else {
+    for (const file of filesToScan) {
+      const hits = scanFile(file, needleMap, structuralPatterns);
+      allHits.push(...hits);
+    }
   }
 
   for (const w of warnings) console.error(w);
