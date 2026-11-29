@@ -232,6 +232,7 @@ export class Store {
     private chatOrigin: string | null = null,
     statusOnlyEntries: StatusOnlyEntry[] = [],
     private pollCadences = new Map<string, number>(),
+    private onOwnerWait?: (kind: string, seq: number, item: string) => void,
   ) {
     this.statusOnlyMap = statusOnlyActors(statusOnlyEntries);
   }
@@ -860,6 +861,7 @@ export class Store {
       const truncated = kept.length < entries.length;
       if (truncated && num(r.context_confirmed) === 0) {
         this.sql.exec("UPDATE chat_messages SET status='context_waiting',taken_by=NULL,taken_at=NULL WHERE seq=?", seq);
+        this.onOwnerWait?.("context", seq, itemId);
         // Return, rather than throw, so the wait is committed with the refusal.
         return { ok: false, error: { code: "CHAT_CONFIRMATION_REQUIRED", detail: "Earlier conversation was omitted. The owner must confirm a new turn." } };
       }
@@ -893,7 +895,7 @@ export class Store {
   /** The `board_chat_reply` tool: answer the turn this worker took. */
   chatReply(actor: string, input: unknown): Record<string, unknown> {
     const obj = asObject(input);
-    onlyKeys(obj, ["item_id", "seq", "text", "ref", "failed"]);
+    onlyKeys(obj, ["item_id", "seq", "text", "ref", "failed", "owner_reply_required"]);
     const itemId = requiredStr(obj, "item_id");
     this.requireChatAllowed(this.loadItem(itemId)?.project ?? null);
     if (!nonNegativeInteger(obj.seq)) throw invalid("seq must be the turn's number");
@@ -904,15 +906,20 @@ export class Store {
     if (ref !== null && !validHttpsUrl(ref)) throw invalid("ref must be an https URL");
     if (has(obj, "failed") && typeof obj.failed !== "boolean") throw invalid("failed must be true or false");
     const failed = obj.failed === true;
+    if (has(obj, "owner_reply_required") && typeof obj.owner_reply_required !== "boolean")
+      throw invalid("owner_reply_required must be true or false");
+    const needsOwner = obj.owner_reply_required === true;
+    if (needsOwner && failed) throw invalid("A failed turn cannot request a reply");
     return this.tx(() => {
       const rows = this.sql.exec("SELECT role,status,taken_by FROM chat_messages WHERE seq=? AND item_id=?", seq, itemId).toArray() as Row[];
       if (!rows.length || rows[0].role !== "owner") throw new BoardError("NOT_FOUND", "No such turn");
       if (rows[0].status !== "taken" || rows[0].taken_by !== actor) throw new BoardError("HANDOFF_CONFLICT", "This worker has not taken this turn");
       this.sql.exec("UPDATE chat_messages SET status=? WHERE seq=?", failed ? "failed" : "answered", seq);
       this.sql.exec(
-        "INSERT INTO chat_messages(item_id,at,actor,role,text,ref) VALUES(?,?,?,'agent',?,?)",
-        itemId, Date.now(), actor, text, ref,
+        "INSERT INTO chat_messages(item_id,at,actor,role,text,ref,status) VALUES(?,?,?,'agent',?,?,?)",
+        itemId, Date.now(), actor, text, ref, needsOwner ? "owner_reply_required" : null,
       );
+      if (needsOwner) this.onOwnerWait?.("reply", seq, itemId);
       return { ok: true, changed: true, seq };
     });
   }

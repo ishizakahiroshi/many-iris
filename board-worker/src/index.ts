@@ -15,6 +15,9 @@
 import { DurableObject } from "cloudflare:workers";
 import { ExternalTokenError, OAuthProvider, type OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 import boardHtml from "../web/board.html";
+import pushManifest from "../web/notifications-manifest.json";
+import pushHtml from "../web/notifications.html";
+import { OwnerPush, conversationURL, vapidPublic } from "./push";
 import chatHtml from "../web/chat.html";
 import { accessUser, type AccessResult } from "./access";
 import { ATTACHMENT_MAX_BYTES, IMAGE_MAX_BYTES, attachmentKey, cleanName, isImageType, parseText, sliceChars, sniffImage, toBase64 } from "./attachments";
@@ -29,12 +32,14 @@ import { isInteractiveTarget, MUSE_MAIN, MUSE_SIBLINGS } from "./route";
 import { SCOPE, authorize } from "./oauth";
 import { parseStatusOnly } from "./status-only";
 import { pollIntervals } from "./poll";
-import { validActor, validItemId } from "./rules";
+import { invalid, validActor, validItemId } from "./rules";
 import { configuredHandoff } from "./configured-handoff";
 import { DEFAULT_LIMITS, Store, guarded, type Limits } from "./store";
 import { HANDOFF_LEASE_MS } from "./resume";
 
 export interface Env {
+  PUSH_VAPID_JWK?: string;
+  PUSH_OWNER_EMAIL?: string;
   IRIS_REVIEW_KEY_HASH?: string;
   CF_VERSION_METADATA?: {id:string;tag:string;timestamp:string};
   BOARD_INTERACTIVE_CLAIM?: string;
@@ -77,6 +82,12 @@ export interface Env {
   DEVIN_SESSIONS_URL?: string;
 }
 
+function pushOwner(env: Env) {
+  const owners = (env.BOARD_OWNERS ?? "").split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
+  const owner = env.PUSH_OWNER_EMAIL?.trim().toLowerCase() ?? (owners.length === 1 ? owners[0] : null);
+  return owner && owners.includes(owner) ? owner : null;
+}
+
 const MCP_PATH = "/board/mcp";
 
 // A conversation message may be 20,000 characters (store.ts CHAT_TEXT_MAX).
@@ -98,14 +109,23 @@ export class BoardStore extends DurableObject<Env> {
   private store: Store;
   private inbox: ConfirmationInbox;
   private improvements: Improvements;
+  private push: OwnerPush;
+  private pushPending = false;
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     const policies = env.BOARD_STATUS_ONLY === undefined ? [] : parseStatusOnly(env.BOARD_STATUS_ONLY);
     if (!policies) throw new Error("Invalid BOARD_STATUS_ONLY configuration");
-    this.store = new Store(ctx.storage, limitsFrom(env), publicOrigin(env.BOARD_PUBLIC_ORIGIN), policies, pollIntervals(env.BOARD_POLL_INTERVALS));
+    const origin = publicOrigin(env.BOARD_PUBLIC_ORIGIN);
+    this.push = new OwnerPush(ctx.storage, origin ?? "");
+    this.store = new Store(ctx.storage, limitsFrom(env), origin, policies, pollIntervals(env.BOARD_POLL_INTERVALS), (kind, seq, item) => {
+      if (!origin?.startsWith("https://") || !this.pushEnabled()) return;
+      this.push.enqueue({ id: kind + ":" + seq, body: "Irisの会話で返信を待っています。", url: conversationURL(origin, item) });
+      this.pushPending = true;
+    });
     this.inbox = new ConfirmationInbox(ctx.storage);
     this.improvements = new Improvements(ctx.storage, this.store, newBacklogId);
     ctx.blockConcurrencyWhile(async () => {
+      this.push.init();
       this.store.init();
       this.inbox.init();
       this.improvements.init();
@@ -194,6 +214,10 @@ export class BoardStore extends DurableObject<Env> {
           return { ok: false, error: { code: "FORBIDDEN", detail: "Operation unavailable" } };
       }
     });
+    if (this.pushPending) {
+      this.pushPending = false;
+      this.ctx.waitUntil(this.drainPush());
+    }
     // A call that created work (or one that did not) costs two indexed reads
     // when nobody is watching, so this runs after every tool answer.
     this.pokeWatchers();
@@ -201,6 +225,49 @@ export class BoardStore extends DurableObject<Env> {
   }
   async page(since: string | null = null): Promise<Record<string, unknown>> {
     return guarded(() => this.store.pageData(Boolean(this.env.DEVIN_API_KEY), since));
+  }
+  private pushEnabled() {
+    return !!vapidPublic(this.env.PUSH_VAPID_JWK) && !!pushOwner(this.env);
+  }
+  async drainPush() {
+    if (this.pushEnabled()) await this.push.flush(this.env.PUSH_VAPID_JWK!);
+  }
+  private async schedulePush() {
+    const next = this.push.nextDue();
+    if (next === null) return;
+    const due = Math.max(next, Date.now()+1000);
+    const existing = await this.ctx.storage.getAlarm();
+    if (existing === null || existing > due) await this.ctx.storage.setAlarm(due);
+  }
+  async alarm() {
+    if (!this.pushEnabled()) return;
+    await this.drainPush();
+    await this.schedulePush();
+  }
+  async pushControl(args: Record<string, unknown>) {
+    const result = guarded(() => {
+      if (!this.pushEnabled()) return { ok: false, error: { code: "UNAVAILABLE", detail: "Notifications are not configured for one owner" } };
+      const paused = this.push.paused();
+      switch (args.op) {
+        case "status": return { ok: true, paused, deviceCount: this.push.deviceCount(), publicKey: vapidPublic(this.env.PUSH_VAPID_JWK), registered: args.endpoint ? this.push.registered(args.endpoint) : false };
+        case "register": this.push.register(args.subscription); break;
+        case "remove": this.push.remove(args.endpoint); break;
+        case "pause": this.push.pause(true); break;
+        case "resume": this.push.pause(false); break;
+        case "test": {
+          if (paused || !this.push.registered(args.endpoint)) throw invalid("Enable notifications on this device first");
+          if (typeof args.item !== "string" || !validItemId(args.item) || typeof args.id !== "string" || !/^[a-f0-9-]{36}$/.test(args.id)) throw invalid("Invalid test conversation or event");
+          const chat = this.store.chatView(args.item);
+          if ((chat.item as { kind: string }).kind !== "task") throw invalid("This item has no reply field");
+          this.ctx.storage.transactionSync(() => this.push.enqueue({ id: "test:" + args.id, body: "Irisのテスト通知です。", url: conversationURL(this.env.BOARD_PUBLIC_ORIGIN!, args.item as string) }, Date.now()+60000));
+          break;
+        }
+        default: throw invalid("Unknown notification action");
+      }
+      return { ok: true };
+    });
+    if (result.ok && args.op === "test") await this.schedulePush();
+    return result;
   }
   async confirmations(): Promise<Record<string, unknown>> {
     return guarded(() => this.inbox.list());
@@ -396,6 +463,7 @@ function ownerWriteStatus(code: unknown): number {
     case "BOARD_EVENT_LIMIT":
     case "PAUSED":
       return 409;
+    case "UNAVAILABLE":
     case "STORAGE":
       return 503;
     default:
@@ -527,6 +595,28 @@ const siteHandler = {
     const method = request.method;
 
     if (path === "/healthz" && method === "GET") return respond(200, "ok", "text/plain; charset=utf-8");
+    if (path === "/notifications" || path === "/notifications/manifest" || path === "/api/notifications") {
+      const who = await accessUser(request, env);
+      if (!who.ok) return accessFailure(who);
+      if (who.email !== pushOwner(env)) return failure(403, "FORBIDDEN", "Single owner required");
+      if (method === "GET" && path !== "/api/notifications") {
+        const params = new URLSearchParams();
+        const item = url.searchParams.get("item"), trial = url.searchParams.get("trial");
+        if (item && validItemId(item)) params.set("item",item);
+        if (item && trial && /^[a-f0-9-]{36}$/.test(trial)) params.set("trial",trial);
+        const query = params.size ? "?" + params.toString() : "";
+        if (path === "/notifications/manifest")
+          return respond(200, JSON.stringify({ ...pushManifest, start_url: "/notifications" + query }), "application/manifest+json");
+        return html(pushHtml.replace('href="/notifications/manifest"', 'href="/notifications/manifest' + query.replaceAll("&","&amp;") + '"'));
+      }
+      if (path !== "/api/notifications" || method !== "POST") return failure(405, "METHOD", "Unsupported method");
+      if (request.headers.get("origin") !== url.origin) return failure(403, "ORIGIN", "Expected same origin");
+      const body = await readBody(request);
+      if (body instanceof Response) return body;
+      if (!body.value || typeof body.value !== "object" || Array.isArray(body.value)) return failure(400, "INVALID", "Expected an object");
+      const result = await boardStub(env).pushControl(body.value as Record<string, unknown>);
+      return result.ok ? json(200, result) : refusal(result);
+    }
     if (path === "/improvements" || path === "/api/improvements") {
       const who = await accessUser(request, env);
       if (!who.ok) return accessFailure(who);
@@ -798,6 +888,7 @@ export default {
   },
 
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    if (env.PUSH_VAPID_JWK) ctx.waitUntil(boardStub(env).drainPush());
     ctx.waitUntil(runDispatcher(dispatcherDeps(env)));
   },
 } satisfies ExportedHandler<Env>;

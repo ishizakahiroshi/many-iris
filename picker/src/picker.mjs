@@ -433,17 +433,19 @@ export const CHAT_REPLY_MAX = 20000;
  */
 export function chatAnswer(result) {
   let reply = String(result?.text ?? "");
+  let needsOwner = false;
   let ref = null;
   try {
     const parsed = JSON.parse(reply);
     if (parsed && typeof parsed.reply === "string") {
       reply = parsed.reply;
+      needsOwner = parsed.owner_reply_required === true && result?.outcome === "done";
       if (typeof parsed.ref === "string" && parsed.ref.startsWith("https://")) ref = parsed.ref;
     }
   } catch { /* plain text */ }
   reply = reply.trim();
   if (reply.length > CHAT_REPLY_MAX) reply = `${reply.slice(0, CHAT_REPLY_MAX - 1)}…`;
-  return { reply: reply || "（返事が空でした）", ref, failed: result?.outcome !== "done" };
+  return { reply: reply || "（返事が空でした）", ref, failed: result?.outcome !== "done", ...(needsOwner ? { owner_reply_required: true } : {}) };
 }
 
 /**
@@ -568,6 +570,7 @@ export async function runChatPass({ client, executor, log = () => {}, attachDir 
   const args = { item_id: turn.item_id, seq: turn.seq, text: answer.reply };
   if (answer.ref) args.ref = answer.ref;
   if (answer.failed) args.failed = true;
+  if (answer.owner_reply_required) args.owner_reply_required = true;
   try {
     await client.call("board_chat_reply", args);
   } catch (error) {

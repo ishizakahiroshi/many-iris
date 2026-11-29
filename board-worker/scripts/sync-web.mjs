@@ -10,7 +10,8 @@ import { fileURLToPath } from "node:url";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const out = join(root, "public");
 const sources = [
-  [join(root, "web"), ["_headers", "app.css", "board.css", "board.js", "board-activity.js", "confirmations.js", "chat.css", "chat.js", "voice-input.js", "chat-voice.js", "improvements.js", "improvements.css", "vtype/recognition.js", "vtype/LICENSE"]],
+  [join(root, "..", "assets", "icons"), ["icon-192.png", "icon-512.png", "apple-touch-icon.png"]],
+  [join(root, "web"), ["_headers", "notifications.js", "notifications.css", "notifications-sw.js", "app.css", "board.css", "board.js", "board-activity.js", "confirmations.js", "chat.css", "chat.js", "voice-input.js", "chat-voice.js", "improvements.js", "improvements.css", "vtype/recognition.js", "vtype/LICENSE"]],
 ];
 
 mkdirSync(out, { recursive: true });

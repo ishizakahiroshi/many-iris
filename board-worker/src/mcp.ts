@@ -240,6 +240,7 @@ export const TOOLS: Json[] = [
       text: text("The answer, 1 to 20000 characters"),
       ref: text("Optional https URL"),
       failed: { type: "boolean", description: "true when the turn could not be done" },
+      owner_reply_required: { type: "boolean", description: "Set true only when you need the owner to answer in this conversation to continue. Never use for formal approvals or routine completion." },
     },
     ["item_id", "seq", "text"],
   ),

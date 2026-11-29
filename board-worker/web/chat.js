@@ -257,6 +257,7 @@
     } else if (open && open.status === 'waiting') wait = partnerLabel(open.to) + ' が 1 分以内に拾います…';
     else if (open && open.status === 'taken') wait = partnerLabel(open.to) + ' が考えています（' + Math.max(1, Math.round((Date.now() - open.at) / 60000)) + ' 分）…';
     else if (data.handoff && ['requested', 'accepted'].includes(data.handoff.state)) wait = partnerLabel(data.handoff.accepted_by || data.handoff.to) + ' が作業しています。終わると、ここに結果が出ます…';
+    if (data.messages?.at(-1)?.status === 'owner_reply_required') wait = 'あなたの返信を待っています。';
     if (wait) log.append(el('div', 'chat-typing', wait));
     const lastOwner = (data.messages || []).findLast(m => m.role === 'owner');
     const needsConfirmation = !open && lastOwner?.status === 'context_waiting';
@@ -291,7 +292,9 @@
 
   // --- which view: the hash names the open conversation
   function route() {
-    const id = decodeURIComponent(location.hash.slice(1));
+    let id = '';
+    try { id = decodeURIComponent(location.hash.slice(1)); } catch { /* malformed legacy bookmark */ }
+    $('chat-notifications').href = id ? '/notifications?item=' + encodeURIComponent(id) : '/notifications';
     discardPending();
     chosenPartner = null;
     $('chat-reconfirm').hidden = true;
@@ -740,6 +743,9 @@
       loadBoard();
     });
 
+    const linkedItem = new URLSearchParams(location.search).get('item');
+    if (linkedItem && /^[A-Za-z0-9._:/-]{1,128}$/.test(linkedItem))
+      history.replaceState(null, '', '/chat#' + encodeURIComponent(linkedItem));
     window.addEventListener('hashchange', route);
     document.addEventListener('visibilitychange', () => { if (!document.hidden) { loadBoard(); refreshConversation(); } });
     setInterval(() => { if (!document.hidden) loadBoard(); }, 30000);

@@ -17,7 +17,7 @@ const owner = 'page:owner';
 const muse = 'muse-dev';
 const token1 = '12222222-2222-4222-8222-222222222222';
 const token2 = '22222222-2222-4222-8222-222222222222';
-function fixture(statusOnly = []) {
+function fixture(statusOnly = [], onOwnerWait) {
   const db = new DatabaseSync(':memory:');
   let n = 0;
   let depth = 0;
@@ -34,7 +34,7 @@ function fixture(statusOnly = []) {
       catch (e) { db.exec('ROLLBACK TO ' + id); db.exec('RELEASE ' + id); throw e; }
       finally { --depth; }
     },
-  }, DEFAULT_LIMITS, null, statusOnly);
+  }, DEFAULT_LIMITS, null, statusOnly, new Map(), onOwnerWait);
   store.init();
   return { store, write: (obj, actor = owner) => store.ownerWrite(actor, obj, (_day, prefix) => (prefix || 'test/') + ++n),
     count: table => db.prepare('SELECT count(*) AS n FROM ' + table).get().n };
@@ -115,6 +115,24 @@ test('paused, local and status-only work do not trigger legacy or other takers',
   assert.throws(() => write(payload(token2, { project: 'CHAT', new_repository: true })), { code: 'FORBIDDEN' });
   assert.deepEqual(parseOrder([muse]), [muse]);
   assert.equal(chooseByOrder([muse], () => true).to, muse);
+});
+
+test('only an explicitly requested owner reply starts a new notification', () => {
+  const waits = [];
+  const {store,write} = fixture([], (...event) => waits.push(event));
+  const item_id = write({ op:'add', project:'chat', title:'Synthetic trial' }).item.item_id;
+  for (const needsOwner of [false, true, true]) {
+    const seq = write({op:'chat_send', item_id, text:'A turn', to:'vps-claude'}).open.seq;
+    const previous = waits.length;
+    store.chatTake('vps-claude',{item_id,seq});
+    assert.equal(waits.length,previous);
+    const reply = {item_id,seq,text:'Answer',owner_reply_required:needsOwner};
+    store.chatReply('vps-claude',reply);
+    assert.throws(()=>store.chatReply('vps-claude',reply));
+    assert.equal(waits.length, previous + Number(needsOwner));
+    assert.equal(store.chatView(item_id).messages.at(-1).status,needsOwner?'owner_reply_required':null);
+  }
+  assert.notEqual(waits[0][1],waits[1][1]);
 });
 
 test('legacy Claude and Devin chat turns still work; MuseDev does not inherit transcript tools', () => {

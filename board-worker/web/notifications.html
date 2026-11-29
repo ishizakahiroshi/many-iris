@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="ja"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#24463e"><title>返信待ちの通知 · Many Iris</title>
+<link rel="manifest" href="/notifications/manifest" crossorigin="use-credentials"><link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="stylesheet" href="/notifications.css"><script src="/notifications.js" defer></script>
+</head><body><main>
+<a id="back" href="/chat">← 会話に戻る</a>
+<h1>返信待ちの通知</h1>
+<p>Irisであなたの返信が必要になったとき、この端末に知らせます。通知を押すと元の会話が開きます。</p>
+<p id="install" hidden>iPhone・iPadでは共有メニューから「ホーム画面に追加」を選び、追加したIrisを開いてください。</p>
+<p id="status" role="status">登録状態を確認しています…</p>
+<button id="enable" disabled>この端末で受け取る</button>
+<button id="remove" hidden>この端末の登録を解除</button>
+<section><h2>両端末で試す</h2>
+<form id="test"><label for="item">テストする会話の案件ID</label>
+<input id="item" required maxlength="128" autocomplete="off">
+<button id="send" disabled>1分後にテスト通知を送る</button></form></section>
+<section><h2>全端末の通知</h2><button id="pause" disabled>配信を停止</button></section>
+<p id="message" role="status"></p>
+</main></body></html>

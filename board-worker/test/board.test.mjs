@@ -136,6 +136,7 @@ const interactiveRegistry = { schema_version: 1, project: "dialog-test", writers
   ({ actor, token_sha256: sha(token), enabled: true, policy: "restricted" })) };
 function writeTestEnv(handoff = null, leaseMs = 2000) {
   writeFileSync(join(temp, "test.env"),
+    `PUSH_OWNER_EMAIL=${OWNER}\nPUSH_VAPID_JWK='${JSON.stringify(generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({format:"jwk"}))}'\n` +
     `IRIS_REVIEW_KEY_HASH=${sha(reviewKey)}\n` +
     `BOARD_MUSE_SIBLINGS='${JSON.stringify(siblingWriters)}'\n` +
     `BOARD_MUSE_MAIN='${JSON.stringify(personalWriters)}'\n` +
@@ -190,6 +191,15 @@ async function main() {
   let text = await r.text();
   check("board for the owner shows the board", r.status === 200 && text.includes("board-projects") && !text.includes("__IRIS_UI_TOKEN__"));
   const jar = asOwner();
+  check("notification settings require sign-in", (await fetch(base + "/notifications")).status === 401);
+  check("another board owner cannot register for personal push", (await fetch(base + "/notifications", {headers:asOwner(jwt({email:"other@example.com"}))})).status === 403);
+  const manifest = await (await fetch(base + "/notifications/manifest?item=trial%2Fone&trial=aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", {headers:jar})).json();
+  check("home-screen installation preserves the chosen trial", manifest.start_url === "/notifications?item=trial%2Fone&trial=aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" && manifest.id === "/notifications");
+  const pushPost = (body, headers) => fetch(base + "/api/notifications", {method:"POST",headers:{"content-type":"application/json",...headers},body:JSON.stringify(body)});
+  check("push API refuses another origin", (await pushPost({op:"pause"}, {...jar,origin:"https://other.example"})).status === 403);
+  const setup = await (await pushPost({op:"status"}, {...jar,origin:base})).json();
+  check("push setup only returns the application public key", setup.ok && setup.publicKey?.length === 87 && !setup.registered && !setup.paused && setup.deviceCount === 0 && Object.keys(setup).length === 5);
+  check("a machine credential cannot send owner test pushes", (await pushPost({op:"test"},{authorization:"Bearer "+K.alpha,origin:base})).status===401);
   r = await fetch(`${base}/api/board`, { headers: jar });
   let page = await r.json();
   const snapshot = async (since) => (await fetch(base + '/api/board' + (since ? '?since=' + encodeURIComponent(since) : ''), { headers: jar })).json();

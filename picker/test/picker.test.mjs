@@ -474,6 +474,9 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   check("the chat job carries the turn, the handed-over title, the request and the transcript",
     job?.kind === "chat" && job.turn.text === "もう少し短くして" && job.title === "Handed title" && job.requestId === "REQ-9" && job.transcript.length === 1, JSON.stringify(job));
 
+  const asking = new ChatBoard([{item_id:"task1",seq:19,text:"continue"}]);
+  await runChatPass({client:asking,executor:executorOf({outcome:"done",text:JSON.stringify({reply:"Which date?",owner_reply_required:true})})});
+  check("the picker relays an explicit request for an owner reply",asking.replies[0]?.owner_reply_required===true);
   const held = new ChatBoard([{ item_id: "task1", seq: 20, text: "continue", contextWaiting: true }]);
   const heldExecutor = executorOf({ outcome: "done", text: "should not run" });
   const heldResult = await runChatPass({ client: held, executor: heldExecutor });

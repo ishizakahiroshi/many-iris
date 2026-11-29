@@ -1,0 +1,14 @@
+* { box-sizing: border-box }
+body { background: #f5f7f5; color: #19362e; font: 1rem/1.65 system-ui, sans-serif; margin: 0 }
+main { max-width: 36rem; margin: 0 auto; padding: 2rem 1.25rem 4rem }
+a { color: #225c4d }
+h1 { font-size: 1.85rem; margin-bottom: .5rem }
+h2 { font-size: 1.15rem }
+section { border-top: 1px solid #bfd0c8; margin-top: 2rem }
+label, input { display: block }
+input, button { font: inherit; border: 1px solid #728c80; border-radius: .45rem; padding: .6rem .9rem }
+input { width: 100%; margin: .35rem 0 .8rem }
+button { background: #24463e; color: white; cursor: pointer }
+button:disabled { opacity: .55; cursor: default }
+#status { font-weight: 600 }
+#message { min-height: 1.6rem }
