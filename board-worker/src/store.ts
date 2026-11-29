@@ -38,6 +38,13 @@ function handoffTarget(obj: Record<string, unknown>): string | null {
     throw invalid(`to must be one of ${HANDOFF_TARGETS.join(", ")} (or null for the board to choose)`);
   return obj.to;
 }
+/** The progress events one run may write (board_progress_handoff), counted
+ * from its accept, so one narrow key cannot spend the whole board's event
+ * limit. The picker writes one per run. */
+export const RUN_EVENT_MAX = 500;
+/** The share of the event limit kept for hand-offs, state changes and
+ * recovery: writers' free-form events stop short of it (insertEvent). */
+export const EVENT_RESERVE_SHARE = 0.01;
 /** The item of a session on the owner's PC (many-ai-cli's board sync names them so). */
 const SESSION_ITEM = /^session\/\d+(?:\/\d+)?$/;
 const handedText = (request: string, to: string | null) => (to === null ? `handed over ${request}` : `handed over ${request} to ${to}`);
@@ -975,10 +982,19 @@ export class Store {
     return num((this.sql.exec("SELECT n FROM board_counts WHERE name=?", table).one() as Row).n);
   }
 
-  /** Runs `fn` in one transaction; a thrown error rolls everything back. */
+  /** Runs `fn` in one transaction; a thrown error rolls everything back.
+   * Called inside another one, `fn` joins it, so a write made of two steps
+   * (a hand-off and the item's state, say) lands whole or not at all. */
   private tx<T>(fn: () => T): T {
-    return this.storage.transactionSync(fn);
+    if (this.txDepth > 0) return fn();
+    this.txDepth += 1;
+    try {
+      return this.storage.transactionSync(fn);
+    } finally {
+      this.txDepth -= 1;
+    }
   }
+  private txDepth = 0;
 
   /** The optional fence a plain write carries (see checkGenericWrite). The
    * two fields come together or not at all. */
@@ -1120,7 +1136,7 @@ export class Store {
       if (this.loadItem(itemId) === null) throw new BoardError("NOT_FOUND", "No such item");
       this.guardGenericWrite(actor, itemId, fence);
       const at = Date.now();
-      const seq = this.insertEvent(itemId, at, actor, kind, text, reference);
+      const seq = this.insertEvent(itemId, at, actor, kind, text, reference, null, true);
       return { ok: true, event: { seq, item_id: itemId, at, actor, kind, text, ref: reference } };
     });
   }
@@ -1146,7 +1162,7 @@ export class Store {
       if (!nonNegativeInteger(obj.expected_revision)) throw invalid("expected_revision must be a non-negative integer");
       expected = obj.expected_revision;
     }
-    const closing = this.tx(() => {
+    return this.tx(() => {
       const item = this.loadItem(itemId);
       if (item === null) throw new BoardError("NOT_FOUND", "No such item");
       const handoff = this.loadHandoff(itemId);
@@ -1154,13 +1170,12 @@ export class Store {
         throw new BoardError("FORBIDDEN", "A request on this item is still open: take it back or let the run finish first");
       if (expected !== null && expected !== item.revision)
         throw new BoardError("REVISION_CONFLICT", `expected_revision ${expected} does not match the current revision ${item.revision}`);
-      if (item.state === outcome) return false;
+      if (item.state === outcome) return { ok: true, changed: false, item };
       if (note !== null) this.insertEvent(itemId, Date.now(), actor, "note", note, null);
-      return true;
+      // The note and the state change land together or not at all.
+      const written = this.upsertItem(actor, { item_id: itemId, state: outcome });
+      return { ok: true, changed: written.changed, item: written.item };
     });
-    if (!closing) return { ok: true, changed: false, item: this.loadItem(itemId) };
-    const written = this.upsertItem(actor, { item_id: itemId, state: outcome });
-    return { ok: true, changed: written.changed, item: written.item };
   }
 
   /**
@@ -1227,17 +1242,17 @@ export class Store {
       );
       const withVersions = versions === null ? "" : ` (versions: ${Object.entries(versions).map(([k, v]) => `${k} ${v}`).join(", ")})`;
       this.insertEvent(itemId, now, actor, "note", `accepted ${request}${withVersions}`, null, "accepted");
+      // The request is this writer's now; the state follows as an internal
+      // write (the accept itself is the fenced operation; see upsertItem), in
+      // the same transaction, so a refused state change undoes the accept too.
+      if (target.state === "planned") this.upsertItem(actor, { item_id: itemId, state: "in_progress" }, true);
     });
     if (again) {
       const handoff = this.loadHandoff(itemId);
       return { ok: true, changed: false, item: takerView(this.loadItem(itemId), handoff, restricted), handoff };
     }
-    // The request is this writer's now; the state follows as an internal
-    // write (the accept itself is the fenced operation; see upsertItem).
-    const item = this.loadItem(itemId);
-    const written = item !== null && item.state === "planned" ? this.upsertItem(actor, { item_id: itemId, state: "in_progress" }, true) : { item };
     const handoff = this.loadHandoff(itemId);
-    return { ok: true, changed: true, item: takerView(written.item, handoff, restricted), handoff };
+    return { ok: true, changed: true, item: takerView(this.loadItem(itemId), handoff, restricted), handoff };
   }
 
   /** The fencing fields every run-scoped tool sends, checked by resume.ts. */
@@ -1300,8 +1315,17 @@ export class Store {
     if (reference !== null && !validHttpsUrl(reference)) throw invalid("ref must be an https URL of 500 characters at most");
     return this.tx(() => {
       this.checkRun(itemId, actor, request, generation, restricted);
+      // This run's own events since its accept (the accept's milestone event).
+      const since = num((this.sql.exec(
+        "SELECT COALESCE(MAX(seq),0) AS s FROM board_events WHERE item_id=? AND milestone='accepted'", itemId,
+      ).one() as Row).s);
+      const written = num((this.sql.exec(
+        "SELECT COUNT(*) AS n FROM board_events WHERE item_id=? AND seq>? AND actor=? AND kind<>'state_change'", itemId, since, actor,
+      ).one() as Row).n);
+      if (written >= RUN_EVENT_MAX)
+        throw new BoardError("BOARD_EVENT_LIMIT", `This run has written ${RUN_EVENT_MAX} progress events already; finish it with board_complete_handoff`);
       const at = Date.now();
-      const seq = this.insertEvent(itemId, at, actor, kind, text, reference);
+      const seq = this.insertEvent(itemId, at, actor, kind, text, reference, null, true);
       this.sql.exec("UPDATE board_items SET handoff_heartbeat_at=?,handoff_lease_until=? WHERE item_id=?", at, at + this.leaseMs, itemId);
       return { ok: true, event: { seq, item_id: itemId, at, actor, kind, text, ref: reference }, handoff: this.loadHandoff(itemId), ...this.stopSignal() };
     });
@@ -1337,10 +1361,12 @@ export class Store {
       );
       const base = text ?? `completed ${request} (${outcome})`;
       this.insertEvent(itemId, now, actor, "note", commit !== null && !base.includes(commit) ? truncateLine(`${base} (commit ${commit})`) : base, ref);
+      // The item's state in the same transaction: the completion lands whole or not at all.
+      const item = this.loadItem(itemId);
+      if (item !== null && item.state !== outcome) this.upsertItem(actor, { item_id: itemId, state: outcome });
     });
     const item = this.loadItem(itemId);
-    const written = item !== null && item.state !== outcome ? this.upsertItem(actor, { item_id: itemId, state: outcome }) : { item };
-    return { ok: true, changed: true, item: restricted && written.item ? withoutParent(written.item) : written.item, handoff: this.loadHandoff(itemId) };
+    return { ok: true, changed: true, item: restricted && item ? withoutParent(item) : item, handoff: this.loadHandoff(itemId) };
   }
 
   /** Marks an accepted run `unknown`. Shared by the tool and the page. */
@@ -1443,11 +1469,12 @@ export class Store {
       } else {
         throw new BoardError("HANDOFF_CONFLICT", "Only a run in progress, or work marked unknown, can be released");
       }
+      // Back on the pile in the same transaction as the release itself.
+      if (backToPile) {
+        const item = this.loadItem(itemId);
+        if (item !== null && item.state === "in_progress") this.upsertItem(actor, { item_id: itemId, state: "planned" });
+      }
     });
-    if (backToPile) {
-      const item = this.loadItem(itemId);
-      if (item !== null && item.state === "in_progress") this.upsertItem(actor, { item_id: itemId, state: "planned" });
-    }
     return { ok: true, changed: true, item: this.loadItem(itemId), handoff: this.loadHandoff(itemId) };
   }
 
@@ -1748,21 +1775,18 @@ export class Store {
       const itemId = requiredStr(obj, "item_id");
       const request = requiredStr(obj, "request_id");
       const now = Date.now();
-      let backToPile = false;
-      const result = this.tx(() => {
+      return this.tx(() => {
         const item = this.loadItem(itemId);
         if (item === null) throw new BoardError("NOT_FOUND", "No such item");
         if (op === "mark_unknown") this.markUnknown(actor, itemId, request, now);
         else if (op === "resume") this.resumeUnknown(actor, itemId, request, now, true);
-        else { this.releaseUnknown(actor, itemId, request, now); backToPile = true; }
-        return { ok: true, changed: true, item, handoff: this.loadHandoff(itemId) };
+        else {
+          this.releaseUnknown(actor, itemId, request, now);
+          // Back on the pile in the same transaction as the release itself.
+          if (item.state === "in_progress") this.upsertItem(actor, { item_id: itemId, state: "planned" });
+        }
+        return { ok: true, changed: true, item: this.loadItem(itemId), handoff: this.loadHandoff(itemId) };
       });
-      if (backToPile) {
-        const item = this.loadItem(itemId);
-        if (item !== null && item.state === "in_progress") this.upsertItem(actor, { item_id: itemId, state: "planned" });
-        result.item = this.loadItem(itemId);
-      }
-      return result;
     }
     if (op === "hand" || op === "take_back" || op === "route") {
       onlyKeys(obj, op === "hand" ? ["op", "item_id", "day", "to"] : op === "route" ? ["op", "item_id", "to"] : ["op", "item_id"]);
@@ -1850,20 +1874,22 @@ export class Store {
       const itemId = requiredStr(obj, "item_id");
       const day = optionalStr(obj, "day");
       const to = handoffTarget(obj);
-      const session = this.loadItem(itemId);
-      if (session === null) throw new BoardError("NOT_FOUND", "No such item");
-      if (session.kind !== "task" || !SESSION_ITEM.test(itemId))
-        throw new BoardError("FORBIDDEN", "Only the item of a session (session/<number>) can be continued");
-      const open = num((this.sql.exec(
-        "SELECT COUNT(*) AS n FROM board_items WHERE parent_id=? AND handoff_state IN ('requested','accepted','unknown')", itemId,
-      ).one() as Row).n);
-      if (open > 0) throw new BoardError("HANDOFF_CONFLICT", "A continuation of this session is handed over already");
-      const created = this.upsertItem(actor, {
-        item_id: newId(day), project: session.project, kind: "task", title: `${itemId} の続き`, state: "planned",
-        parent_id: itemId, expected_revision: 0,
-      });
-      const workId = (created.item as Item).item_id;
+      // One transaction from the checks to the hand-off: a refused hand-off
+      // (the 手元だけ range, the event limit) leaves no item behind.
       return this.tx(() => {
+        const session = this.loadItem(itemId);
+        if (session === null) throw new BoardError("NOT_FOUND", "No such item");
+        if (session.kind !== "task" || !SESSION_ITEM.test(itemId))
+          throw new BoardError("FORBIDDEN", "Only the item of a session (session/<number>) can be continued");
+        const open = num((this.sql.exec(
+          "SELECT COUNT(*) AS n FROM board_items WHERE parent_id=? AND handoff_state IN ('requested','accepted','unknown')", itemId,
+        ).one() as Row).n);
+        if (open > 0) throw new BoardError("HANDOFF_CONFLICT", "A continuation of this session is handed over already");
+        const created = this.upsertItem(actor, {
+          item_id: newId(day), project: session.project, kind: "task", title: `${itemId} の続き`, state: "planned",
+          parent_id: itemId, expected_revision: 0,
+        });
+        const workId = (created.item as Item).item_id;
         const work = this.loadItem(workId);
         if (work === null) throw new BoardError("NOT_FOUND", "No such item");
         this.handOver(actor, work, day, to, newId);
@@ -1981,9 +2007,16 @@ export class Store {
     };
   }
 
-  private insertEvent(itemId: string, at: number, actor: string, kind: string, text: string, ref: string | null, milestone: "requested" | "accepted" | null = null): number {
-    if (this.count("board_events") >= this.limits.events)
+  /** Appends one event. A writer's free-form event (`freeForm`: board_add_event,
+   * board_progress_handoff) stops short of the limit by EVENT_RESERVE_SHARE, so
+   * the last events stay for the hand-offs, state changes and recovery that
+   * keep the board working. */
+  private insertEvent(itemId: string, at: number, actor: string, kind: string, text: string, ref: string | null, milestone: "requested" | "accepted" | null = null, freeForm = false): number {
+    const have = this.count("board_events");
+    if (have >= this.limits.events)
       throw new BoardError("BOARD_EVENT_LIMIT", `The board holds ${this.limits.events} events already; nothing was added`);
+    if (freeForm && have >= this.limits.events - Math.ceil(this.limits.events * EVENT_RESERVE_SHARE))
+      throw new BoardError("BOARD_EVENT_LIMIT", "The board is nearly full: its last events are kept for hand-offs and state changes; nothing was added");
     const row = this.sql.exec(
       "INSERT INTO board_events(item_id,at,actor,kind,text,ref,milestone) VALUES(?,?,?,?,?,?,?) RETURNING seq",
       itemId, at, actor, kind, text, ref, milestone,

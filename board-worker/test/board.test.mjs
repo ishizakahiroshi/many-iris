@@ -1224,6 +1224,67 @@ check("the chat page is served", chatPage.status === 200 && (await chatPage.text
   await ownerCode2({ op: "hand", item_id: "lock2", to: "local-claude" });
   check("taken back, the work may move to another project", (await ownerCode2({ op: "take_back", item_id: "lock2" })) === "200 OK" &&
     code(await call(K.alpha, "board_upsert_item", { item_id: "lock2", project: "elsewhere" })) === "OK");
+
+  // A continuation that cannot be handed over leaves no item behind.
+  check("a session's item in a 手元だけ project", (await call(K.alpha, "board_upsert_item",
+    { item_id: "session/90", project: "lockproj", kind: "task", title: "synthetic session", state: "in_progress" })).ok === true &&
+    (await ownerCode2({ op: "scope", project: "lockproj", scope: "local" })) === "200 OK");
+  const itemsBeforeContinue = (await call(K.alpha, "board_list", { since_seq: 999999999 })).counts.items;
+  check("a continuation outside the 手元だけ range is refused", (await ownerCode2({ op: "continue", item_id: "session/90", to: "vps-claude" })) === "403 FORBIDDEN");
+  const afterContinue = await call(K.alpha, "board_list", { since_seq: 999999999 });
+  check("the refused continuation left no item", afterContinue.counts.items === itemsBeforeContinue && !afterContinue.items.some((i) => i.parent_id === "session/90"),
+    `${itemsBeforeContinue} -> ${afterContinue.counts.items}`);
+
+  // One run may write RUN_EVENT_MAX progress events, not the whole board's budget.
+  await task("run1");
+  await ownerCode2({ op: "hand", item_id: "run1", to: "vps-claude" });
+  const run1Request = (await handoffOf("run1"))?.request_id;
+  const run1 = await call(K.vps, "board_accept_handoff", { item_id: "run1", request_id: run1Request });
+  const run1Fence = { item_id: "run1", request_id: run1Request, generation: run1.handoff?.generation };
+  let progressOk = 0;
+  for (let n = 0; n < RUN_EVENT_MAX; n += 10) {
+    const batch = await Promise.all(Array.from({ length: 10 }, () => call(K.vps, "board_progress_handoff", { ...run1Fence, kind: "note", text: "synthetic progress" })));
+    progressOk += batch.filter((b) => b.ok === true).length;
+  }
+  check("a run writes its progress up to the per-run limit", progressOk === RUN_EVENT_MAX, String(progressOk));
+  check("past the per-run limit, a run's progress is refused",
+    code(await call(K.vps, "board_progress_handoff", { ...run1Fence, kind: "note", text: "one too many" })) === "BOARD_EVENT_LIMIT");
+  check("the run past its progress limit can still finish", (await call(K.vps, "board_complete_handoff", { ...run1Fence, outcome: "done" })).ok === true);
+
+  // The last part of the event limit is kept for the hand-offs and state changes.
+  await task("res2");
+  await task("lim-a");
+  await task("lim-flip");
+  await ownerCode2({ op: "hand", item_id: "res2", to: "vps-claude" });
+  const res2Request = (await handoffOf("res2"))?.request_id;
+  const res2 = await call(K.vps, "board_accept_handoff", { item_id: "res2", request_id: res2Request });
+  const res2Fence = { item_id: "res2", request_id: res2Request, generation: res2.handoff?.generation };
+  for (let have = await eventCount(); have < eventLimit - reserve; have = await eventCount()) {
+    const n = Math.min(10, eventLimit - reserve - have);
+    const batch = await Promise.all(Array.from({ length: n }, () => call(K.alpha, "board_add_event", { item_id: "lim-flip", kind: "note", text: "synthetic filler" })));
+    if (!batch.every((b) => b.ok === true)) throw new Error("Could not fill the events up to the reserve");
+  }
+  check("the reserve starts where expected", (await eventCount()) === eventLimit - reserve);
+  check("in the reserve, a writer's free-form event is refused",
+    code(await call(K.alpha, "board_add_event", { item_id: "lim-flip", kind: "note", text: "filler in the reserve" })) === "BOARD_EVENT_LIMIT");
+  check("in the reserve, a run's progress is refused",
+    code(await call(K.vps, "board_progress_handoff", { ...res2Fence, kind: "note", text: "progress in the reserve" })) === "BOARD_EVENT_LIMIT");
+  check("in the reserve, the owner can still hand work over", (await ownerCode2({ op: "hand", item_id: "lim-a", to: "vps-claude" })) === "200 OK");
+  const limRequest = (await handoffOf("lim-a"))?.request_id;
+  for (let flip = 0, have = await eventCount(); have < eventLimit - 1 && flip < 2 * reserve; flip++, have = await eventCount()) {
+    await call(K.alpha, "board_upsert_item", { item_id: "lim-flip", state: flip % 2 === 0 ? "waiting" : "planned", waiting_reason: flip % 2 === 0 ? "synthetic" : null });
+  }
+  check("state changes fill the reserve up to one below the limit", (await eventCount()) === eventLimit - 1);
+  check("an accept that does not fit is refused", code(await call(K.vps, "board_accept_handoff", { item_id: "lim-a", request_id: limRequest })) === "BOARD_EVENT_LIMIT");
+  const limAfter = await itemOf("lim-a");
+  check("the refused accept left the request open and the work on the pile", limAfter?.handoff?.state === "requested" && limAfter?.state === "planned",
+    JSON.stringify({ state: limAfter?.state, handoff: limAfter?.handoff?.state }));
+  check("a completion that does not fit is refused", code(await call(K.vps, "board_complete_handoff", { ...res2Fence, outcome: "stopped" })) === "BOARD_EVENT_LIMIT");
+  check("a release that does not fit is refused", code(await call(K.vps, "board_release_handoff", res2Fence)) === "BOARD_EVENT_LIMIT");
+  const resAfter = await itemOf("res2");
+  check("the refused completion and release left the run as it was", resAfter?.handoff?.state === "accepted" && resAfter?.state === "in_progress",
+    JSON.stringify({ state: resAfter?.state, handoff: resAfter?.handoff?.state }));
+  check("nothing was written past the limit", (await eventCount()) === eventLimit - 1);
 }
 
 let crashed = null;
