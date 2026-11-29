@@ -22,8 +22,8 @@ features:
 
 ## ja
 
-Many Iris は、開発者自身の仕事と AI に依頼した仕事の経過を記録する個人向け OSS です。たとえば昨日の作業を振り返るとき、一覧で記録のある日を選ぶと、各案件にどんな進展があったかを確認できます。現在の看板は Cloudflare Workers 上で動作し、出来事を SQLite 型の Durable Object に保存します。
+Many Iris は、開発者自身の仕事と AI に依頼した仕事の経過を記録する個人向け OSS です。たとえば昨日の作業を振り返るとき、一覧で記録のある日を選ぶと、各案件にどんな進展があったかを確認できます。現在の看板は Cloudflare Workers 上で動作し、出来事を SQLite 型の Durable Object に保存します。作者が自分で使う範囲で作っており、一般向けの設定不要なサービスや、すべての AI への対応を約束するものではありません。
 
 ## en
 
-Many Iris is an open-source board for tracking a developer’s own projects alongside tasks assigned to AI. To review yesterday’s work, select a day with recorded activity and inspect the events for each item. The board runs on Cloudflare Workers and stores its history in a SQLite-backed Durable Object.
+Many Iris is an open-source board for tracking a developer’s own projects alongside tasks assigned to AI. To review yesterday’s work, select a day with recorded activity and inspect the events for each item. The board runs on Cloudflare Workers and stores its history in a SQLite-backed Durable Object. It is built for the author's own use; it is not a setup-free service for the general public and does not promise support for every AI.
