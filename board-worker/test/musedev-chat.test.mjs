@@ -135,6 +135,23 @@ test('only an explicitly requested owner reply starts a new notification', () =>
   assert.notEqual(waits[0][1],waits[1][1]);
 });
 
+test('a text-only executor can explicitly ask the owner on a negotiated turn', () => {
+  const waits = [];
+  const {store,write} = fixture([], (...event) => waits.push(event));
+  const item_id = write({op:'add',project:'chat',title:'Test question'}).item.item_id;
+  for (const who of ['vps-claude','vps-devin']) {
+    const seq = write({op:'chat_send',item_id,text:'Continue',to:who}).open.seq;
+    const taken = store.chatTake(who,{item_id,seq},true);
+    const marker = taken.transcript.find(entry => entry.who === "system").text.split('\n').at(-1);
+    assert.match(marker,/^\[iris-owner-reply:[0-9a-f-]{36}\]$/);
+    store.chatReply(who,{item_id,seq,text:'Which date?\n'+marker});
+    const answer = store.chatView(item_id).messages.at(-1);
+    assert.equal(answer.status,'owner_reply_required');
+    assert.equal(answer.text,'Which date?');
+  }
+  assert.equal(waits.length,2);
+});
+
 test('legacy Claude and Devin chat turns still work; MuseDev does not inherit transcript tools', () => {
   const { store, write } = fixture();
   const added = write({ op: 'add', project: 'chat', title: 'legacy' });

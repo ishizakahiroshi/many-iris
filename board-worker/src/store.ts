@@ -144,7 +144,8 @@ const CHAT_SCHEMA = [
     status TEXT,
     taken_by TEXT,
     taken_at INTEGER,
-    context_confirmed INTEGER NOT NULL DEFAULT 0
+    context_confirmed INTEGER NOT NULL DEFAULT 0,
+    owner_reply_marker TEXT
   )`,
   `CREATE INDEX IF NOT EXISTS chat_messages_item ON chat_messages(item_id, seq)`,
   `CREATE INDEX IF NOT EXISTS chat_messages_open ON chat_messages(status, to_target)`,
@@ -256,6 +257,9 @@ export class Store {
     for (const statement of CHAT_SCHEMA) this.sql.exec(statement);
     try { this.sql.exec("SELECT context_confirmed FROM chat_messages LIMIT 0"); } catch {
       this.sql.exec("ALTER TABLE chat_messages ADD COLUMN context_confirmed INTEGER NOT NULL DEFAULT 0");
+    }
+    try { this.sql.exec("SELECT owner_reply_marker FROM chat_messages LIMIT 0"); } catch {
+      this.sql.exec("ALTER TABLE chat_messages ADD COLUMN owner_reply_marker TEXT");
     }
     try { this.sql.exec("SELECT browser FROM chat_messages LIMIT 0"); } catch {
       this.sql.exec("ALTER TABLE chat_messages ADD COLUMN browser TEXT");
@@ -818,7 +822,7 @@ export class Store {
     return { ok: true, turns };
   }
   /** The `board_chat_take` tool: take one turn (atomically) and get the conversation so far. */
-  chatTake(actor: string, input: unknown): Record<string, unknown> {
+  chatTake(actor: string, input: unknown, offerTextReplyMarker = false): Record<string, unknown> {
     const obj = asObject(input);
     onlyKeys(obj, ["item_id", "seq"]);
     const itemId = requiredStr(obj, "item_id");
@@ -866,6 +870,14 @@ export class Store {
         return { ok: false, error: { code: "CHAT_CONFIRMATION_REQUIRED", detail: "Earlier conversation was omitted. The owner must confirm a new turn." } };
       }
       this.sql.exec("UPDATE chat_messages SET status='taken',taken_by=?,taken_at=? WHERE seq=?", actor, Date.now(), seq);
+      // Text-only executors can explicitly request a reply without changing
+      // the owner's message or guessing intent from punctuation.
+      if (offerTextReplyMarker) {
+        const marker = "[iris-owner-reply:" + crypto.randomUUID() + "]";
+        this.sql.exec("UPDATE chat_messages SET owner_reply_marker=? WHERE seq=?", marker, seq);
+        kept.unshift({ at: 0, who: "system", actor: "iris", ref: null,
+          text: "Irisの返信形式。持ち主がこの会話で答えないと続けられない場合だけ、具体的な質問を書き、返事本文の最終行に次の印をそのまま付けてください。通常の報告・任意の提案・正式な承認には印を付けません。\n" + marker });
+      }
       const chatPath = `/chat#${encodeURIComponent(itemId)}`;
       const chatUrl = (this.chatOrigin ?? "") + chatPath;
       const resultRefs = [...new Set(entries.slice().reverse().flatMap(({ ref }) => ref ? [ref] : []))].slice(0, CHAT_RESULT_LINKS);
@@ -908,16 +920,21 @@ export class Store {
     const failed = obj.failed === true;
     if (has(obj, "owner_reply_required") && typeof obj.owner_reply_required !== "boolean")
       throw invalid("owner_reply_required must be true or false");
-    const needsOwner = obj.owner_reply_required === true;
-    if (needsOwner && failed) throw invalid("A failed turn cannot request a reply");
+    if (obj.owner_reply_required === true && failed) throw invalid("A failed turn cannot request a reply");
     return this.tx(() => {
-      const rows = this.sql.exec("SELECT role,status,taken_by FROM chat_messages WHERE seq=? AND item_id=?", seq, itemId).toArray() as Row[];
+      const rows = this.sql.exec("SELECT role,status,taken_by,owner_reply_marker FROM chat_messages WHERE seq=? AND item_id=?", seq, itemId).toArray() as Row[];
       if (!rows.length || rows[0].role !== "owner") throw new BoardError("NOT_FOUND", "No such turn");
       if (rows[0].status !== "taken" || rows[0].taken_by !== actor) throw new BoardError("HANDOFF_CONFLICT", "This worker has not taken this turn");
-      this.sql.exec("UPDATE chat_messages SET status=? WHERE seq=?", failed ? "failed" : "answered", seq);
+      const marker = rows[0].owner_reply_marker;
+      const trimmed = text.trimEnd();
+      const marked = typeof marker === "string" && trimmed.endsWith("\n" + marker);
+      const answer = marked ? trimmed.slice(0, -marker.length).trimEnd() : text;
+      if (!answer.trim()) throw invalid("A reply request needs a question");
+      const needsOwner = !failed && (obj.owner_reply_required === true || marked);
+      this.sql.exec("UPDATE chat_messages SET status=?,owner_reply_marker=NULL WHERE seq=?", failed ? "failed" : "answered", seq);
       this.sql.exec(
         "INSERT INTO chat_messages(item_id,at,actor,role,text,ref,status) VALUES(?,?,?,'agent',?,?,?)",
-        itemId, Date.now(), actor, text, ref, needsOwner ? "owner_reply_required" : null,
+        itemId, Date.now(), actor, answer, ref, needsOwner ? "owner_reply_required" : null,
       );
       if (needsOwner) this.onOwnerWait?.("reply", seq, itemId);
       return { ok: true, changed: true, seq };
