@@ -6,6 +6,7 @@
 //   node test/lifecycle.test.mjs
 import { REQUEST_STALL_MS, STAGES, deriveLifecycle } from "../src/lifecycle.ts";
 import { HANDOFF_LEASE_MS } from "../src/resume.ts";
+import { DISPATCH_DEDUPE_MS } from "../src/dispatch.ts";
 
 let passed = 0;
 const failures = [];
@@ -60,6 +61,11 @@ check("no destination yet is still requested", derive({ handoff: handoff({ to: n
   check("a started session still says the accept is missing", d("started").unconfirmed.some((t) => t.includes("受付")));
   check("a refused start needs attention", d("refused").needs_attention === true);
   check("a claim in flight is not reported as started", d("claimed").unconfirmed.some((t) => t.includes("途中")));
+  check("a fresh claim does not ask a person yet", d("claimed").stage === "requested");
+  // A claim that never got its outcome written is settled by a person, like an unknown one (U3-B1).
+  const stale = d("claimed", { at: NOW - DISPATCH_DEDUPE_MS - 60_000 });
+  check("a claim left without its outcome is dispatch_unknown and needs a person", stale.stage === "dispatch_unknown" && stale.needs_attention === true, JSON.stringify(stale));
+  check("a claim left without its outcome points to board_resolve_dispatch", stale.options.some((t) => t.includes("board_resolve_dispatch") && t.includes("二重実行")), JSON.stringify(stale.options));
 }
 
 // --- taken: accepted vs running vs silent

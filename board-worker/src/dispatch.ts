@@ -44,7 +44,14 @@ type Result = Record<string, unknown>;
 export interface BoardCalls {
   pendingHandoffs(): Promise<Result>;
   dispatchState(request: string, since: number): Promise<Result>;
-  claimDispatch(request: string, at: number, limits: { dedupeMs: number; maxPerRequest: number; daySince: number; maxPerDay: number }): Promise<Result>;
+  /** `expect`: the request as this pass saw it; the claim reads it again and
+   * claims nothing when it was taken back, routed elsewhere or handed over
+   * again meanwhile. A claim answers with the handed-over title it read. */
+  claimDispatch(
+    request: string, at: number,
+    limits: { dedupeMs: number; maxPerRequest: number; daySince: number; maxPerDay: number },
+    expect: { item_id: string; requested_by: string | null; to_set_by: string | null },
+  ): Promise<Result>;
   confirmDispatch(claimId: number, sessionId: string | null): Promise<Result>;
   markDispatchUnknown(claimId: number): Promise<Result>;
   refuseDispatch(claimId: number): Promise<Result>;
@@ -206,15 +213,24 @@ export async function runDispatcher(deps: DispatchDeps): Promise<void> {
     // Claim first, atomically, and only then start anything: a second tick
     // racing this one loses the claim, and a crash or a lost answer from
     // here on leaves the claim behind as the record of the attempt.
+    // The pass read its list once and waits on each start in turn, so the
+    // claim reads the request again: work taken back, routed elsewhere or
+    // handed over again since the list was read is not claimed.
     const claim = await deps.board.claimDispatch(request, clock(), {
       dedupeMs: DISPATCH_DEDUPE_MS, maxPerRequest: DISPATCH_MAX_PER_REQUEST,
       daySince: now - DAY_MS, maxPerDay: DISPATCH_MAX_PER_DAY,
+    }, {
+      item_id: String(item.item_id),
+      requested_by: typeof item.requested_by === "string" ? item.requested_by : null,
+      to_set_by: typeof item.to_set_by === "string" ? item.to_set_by : null,
     });
     if (claim.ok !== true || claim.claimed !== true || typeof claim.claim_id !== "number") continue;
     started += 1;
+    // The handed-over title as the claim read it (the same request, so the same title).
+    const title = typeof claim.title === "string" && claim.title.length > 0 ? claim.title : item.title;
     let session: DevinStart = null;
     try {
-      session = await deps.startDevin(dispatchPrompt(item));
+      session = await deps.startDevin(dispatchPrompt({ ...item, title }));
     } catch {
       session = null;
     }

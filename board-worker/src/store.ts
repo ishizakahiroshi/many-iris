@@ -12,6 +12,7 @@ import {
   ATTACHMENT_TTL_MS, IMAGE_MAX_BYTES, READ_MAX_CHARS, isImageType, markerText, validAttachmentId,
 } from "./attachments";
 import { deriveLifecycle, type LifecycleInput } from "./lifecycle";
+import { DISPATCH_DEDUPE_MS, DISPATCH_MAX_PER_REQUEST } from "./dispatch";
 import { ALIVE_MS, DEFAULT_ORDER, ORDERABLE, isAlive, isLocalTarget, parseOrder, parseVersions } from "./route";
 import {
   HANDOFF_LEASE_MS, canMarkUnknown, canReleaseUnknown, canResumeUnknown, checkFence,
@@ -411,14 +412,35 @@ export class Store {
    * the same row (confirmDispatch / markDispatchUnknown). A request with a
    * claim in flight or an unknown outcome is never claimed again on its
    * own — an unknown outcome waits for a person (resolveDispatch).
+   *
+   * The dispatcher decided from a list read at the start of its pass, and a
+   * pass waits on each start in turn, so the request is read again here, in
+   * the same transaction: it must still be open (requested, the same
+   * request), still for devin, handed over and routed by the same names the
+   * pass checked, and not in a 手元だけ project. Otherwise nothing is
+   * claimed. The claim answers with the title kept at the handover, read in
+   * this transaction, for the session's prompt.
    */
   claimDispatch(
     request: string, at: number,
     limits: { dedupeMs: number; maxPerRequest: number; daySince: number; maxPerDay: number },
+    expect: { item_id: string; requested_by: string | null; to_set_by: string | null },
   ): Record<string, unknown> {
     return this.tx(() => {
       // 全部止める: no Devin session is started while it is on.
       if (this.pauseState().paused) return { ok: true, claimed: false, reason: "paused" };
+      const held = (this.sql.exec(
+        "SELECT project,handoff_state,handoff_request,handoff_to,handoff_by,handoff_to_by,handoff_title FROM board_items WHERE item_id=?",
+        expect.item_id,
+      ).toArray() as Row[])[0];
+      if (
+        held === undefined || held.handoff_state !== "requested" || strOrNull(held.handoff_request ?? null) !== request ||
+        strOrNull(held.handoff_to ?? null) !== "devin" || strOrNull(held.handoff_by ?? null) !== expect.requested_by ||
+        strOrNull(held.handoff_to_by ?? null) !== expect.to_set_by || this.projectIsLocal(str(held.project))
+      )
+        return { ok: true, claimed: false, reason: "moved" };
+      const title = strOrNull(held.handoff_title ?? null);
+      if (title === null || title.length === 0) return { ok: true, claimed: false, reason: "moved" };
       const rows = this.dispatchRows(request);
       if (rows.some((r) => r.status === "claimed" || r.status === "unknown"))
         return { ok: true, claimed: false, reason: "blocked" };
@@ -431,7 +453,7 @@ export class Store {
       const row = this.sql.exec(
         "INSERT INTO dispatch_log(request_id,at,status) VALUES(?,?,?) RETURNING seq", request, at, "claimed",
       ).one() as Row;
-      return { ok: true, claimed: true, claim_id: num(row.seq) };
+      return { ok: true, claimed: true, claim_id: num(row.seq), title };
     });
   }
 
@@ -474,10 +496,14 @@ export class Store {
    * outcome was unknown, after looking at the Devin side themselves.
    * `retry` states that no session is running for the request, so the
    * dispatcher may claim it again (the settled attempt still counts toward
-   * the per-request cap). `started` states that a session IS running, with
-   * its id: it will take the work itself with board_accept_handoff, and the
-   * dispatcher leaves the request alone. Only an `unknown` row can be
-   * resolved; anything else means there is nothing waiting for a person.
+   * the per-request cap: a request that reached it is not started again, and
+   * the answer and the event say so). `started` states that a session IS
+   * running, with its id: it will take the work itself with
+   * board_accept_handoff, and the dispatcher leaves the request alone. An
+   * `unknown` row can be resolved, and so can a `claimed` one older than a
+   * start takes (DISPATCH_DEDUPE_MS): its outcome was never written because
+   * the start never answered or its pass ended first, and nothing else will
+   * ever write it. Anything else means there is nothing waiting for a person.
    */
   resolveDispatch(actor: string, input: unknown): Record<string, unknown> {
     const obj = asObject(input);
@@ -490,22 +516,30 @@ export class Store {
       throw invalid("session_id is required when the resolution is started");
     if (resolution === "retry" && sessionId !== null) throw invalid("session_id is only for the started resolution");
     return this.tx(() => {
+      const now = Date.now();
       const rows = this.sql.exec(
-        "SELECT seq FROM dispatch_log WHERE request_id=? AND status='unknown' ORDER BY seq DESC", request,
+        "SELECT seq FROM dispatch_log WHERE request_id=? AND (status='unknown' OR (status='claimed' AND at<?)) ORDER BY seq DESC",
+        request, now - DISPATCH_DEDUPE_MS,
       ).toArray() as Row[];
       if (!rows.length)
         throw new BoardError("HANDOFF_CONFLICT", "No dispatch of this request is waiting for a person: its outcome is not unknown");
       const seq = num(rows[0].seq);
       if (resolution === "retry") this.sql.exec("UPDATE dispatch_log SET status='resolved' WHERE seq=?", seq);
       else this.sql.exec("UPDATE dispatch_log SET status='started',session_id=? WHERE seq=?", sessionId, seq);
+      // The settled attempt still counts toward the per-request cap, so a
+      // request that reached it is not started again by the dispatcher.
+      const attempts = this.dispatchRows(request).length;
+      const willRestart = resolution === "retry" && attempts < DISPATCH_MAX_PER_REQUEST;
       const items = this.sql.exec("SELECT item_id FROM board_items WHERE handoff_request=?", request).toArray() as Row[];
       if (items.length) {
-        this.insertEvent(str(items[0].item_id), Date.now(), actor, "note",
-          resolution === "retry"
-            ? `dispatch of ${request} settled by ${actor}: no session is running, so the dispatcher may start one again`
-            : `dispatch of ${request} settled by ${actor}: session ${sessionId} is running and will take the work itself`, null);
+        this.insertEvent(str(items[0].item_id), now, actor, "note",
+          resolution === "started"
+            ? `dispatch of ${request} settled by ${actor}: session ${sessionId} is running and will take the work itself`
+            : willRestart
+              ? `dispatch of ${request} settled by ${actor}: no session is running, so the dispatcher may start one again`
+              : `dispatch of ${request} settled by ${actor}: no session is running. It was started ${attempts} times, the most for one request, so the dispatcher will not start it again: take it back and hand it over again, or send it elsewhere`, null);
       }
-      return { ok: true, changed: true, request_id: request, resolution };
+      return { ok: true, changed: true, request_id: request, resolution, will_restart: willRestart };
     });
   }
 

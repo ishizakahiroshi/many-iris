@@ -218,8 +218,9 @@ export class BoardStore extends DurableObject<Env> {
   async claimDispatch(
     request: string, at: number,
     limits: { dedupeMs: number; maxPerRequest: number; daySince: number; maxPerDay: number },
+    expect: { item_id: string; requested_by: string | null; to_set_by: string | null },
   ): Promise<Record<string, unknown>> {
-    return guarded(() => this.store.claimDispatch(request, at, limits));
+    return guarded(() => this.store.claimDispatch(request, at, limits, expect));
   }
   async confirmDispatch(claimId: number, sessionId: string | null): Promise<Record<string, unknown>> {
     return guarded(() => this.store.confirmDispatch(claimId, sessionId));

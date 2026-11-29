@@ -10,11 +10,13 @@
 //   node test/dispatch.test.mjs
 import { spawn, execFileSync } from "node:child_process";
 import { createHash, createSign, generateKeyPairSync, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
+import { DISPATCH_DEDUPE_MS } from "../src/dispatch.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const tempBase = process.env.BOARD_TEST_TEMP ?? tmpdir();
@@ -56,6 +58,8 @@ const devinPort = 17000 + Math.floor(Math.random() * 1000);
 let devinMode = "ok";
 let devinDelayMs = 0;
 const devinPosts = [];
+// "hang": the start never answers (its pass ends with the claim still claimed).
+const hanging = [];
 const devinServer = createServer(async (req, res) => {
   let body = "";
   for await (const chunk of req) body += chunk;
@@ -63,6 +67,7 @@ const devinServer = createServer(async (req, res) => {
   let prompt = "";
   try { prompt = String(JSON.parse(body).prompt ?? ""); } catch {}
   devinPosts.push({ request_id: requestId, at: Date.now(), prompt });
+  if (devinMode === "hang") { hanging.push(res); return; }
   if (devinDelayMs) await new Promise((r) => setTimeout(r, devinDelayMs));
   if (devinMode === "fail") { res.writeHead(500).end("no"); return; }
   res.writeHead(200, { "content-type": "application/json" })
@@ -117,6 +122,33 @@ function stop() {
     try { execFileSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" }); } catch {}
   } else child.kill("SIGTERM");
   child = null;
+}
+
+/** Moves the dispatcher's rows back in time in the stopped, temporary workerd
+ * database (this test's synthetic rows only): all of them, or one request's.
+ * Returns how many rows moved. */
+function ageDispatchRows(ms, request = null) {
+  for (const file of readdirSync(temp, { recursive: true }).filter((name) => String(name).endsWith(".sqlite"))) {
+    const db = new DatabaseSync(join(temp, String(file)));
+    try {
+      if (!db.prepare("SELECT name FROM sqlite_master WHERE name='dispatch_log'").get()) continue;
+      const moved = request === null
+        ? db.prepare("UPDATE dispatch_log SET at=at-?").run(ms)
+        : db.prepare("UPDATE dispatch_log SET at=at-? WHERE request_id=?").run(ms, request);
+      return Number(moved.changes);
+    } finally {
+      db.close();
+    }
+  }
+  throw new Error("Temporary dispatch database not found");
+}
+/** Stops the board, changes its stopped database, and starts it again. */
+async function restartWith(change) {
+  stop();
+  await sleep(1500);
+  const out = change();
+  await start();
+  return out;
 }
 
 let rpcId = 0;
@@ -269,6 +301,64 @@ async function main() {
   const reqN = (await call(K.alpha, "board_request_handoff", { item_id: "dn" })).handoff?.request_id ?? "";
   const takenN = await call(K.alpha, "board_accept_handoff", { item_id: "dn", request_id: reqN });
   check("a taker of other work still gets the item's title", takenN?.ok === true && takenN?.item?.title === "work dn", JSON.stringify(takenN));
+
+  // --- a fresh day: the requests still waiting for devin are taken back, so
+  // none of them starts again, and the rows above move a day back, so the
+  // day's cap has room for the cases below.
+  for (const id of ["dt2", "dt3", "dt4"]) await ownerPost({ op: "take_back", item_id: id });
+  await restartWith(() => ageDispatchRows(25 * 60 * 60 * 1000));
+
+  // --- a request taken back while another one of the same pass is starting
+  // is not started: the claim reads the request as the board holds it now.
+  check("the owner stops everything", (await ownerCode({ op: "pause", paused: true })) === "200 OK");
+  const reqQ1 = await pile("dq1");
+  const reqQ2 = await pile("dq2");
+  await sleep(1500);
+  check("nothing starts while everything is stopped", reqQ1.startsWith("REQ-") && reqQ2.startsWith("REQ-") && postsFor(reqQ1) === 0 && postsFor(reqQ2) === 0);
+  devinDelayMs = 2000;
+  check("the owner resumes, which runs one pass", (await ownerCode({ op: "pause", paused: false })) === "200 OK");
+  check("the pass starts the first request", await waitFor("post", () => postsFor(reqQ1) === 1, 10000), `posts=${postsFor(reqQ1)}`);
+  check("the owner takes the second back while the first is starting", (await ownerCode({ op: "take_back", item_id: "dq2" })) === "200 OK");
+  await sleep(3500);
+  devinDelayMs = 0;
+  check("the request taken back in the middle of the pass is not started", postsFor(reqQ2) === 0, `posts=${postsFor(reqQ2)}`);
+  await ownerPost({ op: "take_back", item_id: "dq1" });
+
+  // --- a claim whose outcome was never written (the start never answered and
+  // its pass ended) is settled by a person once it is older than a start takes.
+  devinMode = "hang";
+  const reqH = await pile("dh");
+  check("the hanging start was tried once", await waitFor("post", () => postsFor(reqH) === 1, 10000), `posts=${postsFor(reqH)}`);
+  check("a claim still in flight cannot be settled",
+    code(await call(K.alpha, "board_resolve_dispatch", { request_id: reqH, resolution: "retry" })) === "HANDOFF_CONFLICT");
+  devinMode = "ok";
+  const aged = await restartWith(() => ageDispatchRows(DISPATCH_DEDUPE_MS + 60_000, reqH));
+  for (const res of hanging.splice(0)) res.destroy();
+  check("the claim was left behind", aged === 1, `rows=${aged}`);
+  const statusH = await call(K.alpha, "board_request_status", { item_id: "dh" });
+  check("a claim left without its outcome asks a person", statusH?.lifecycle?.stage === "dispatch_unknown", JSON.stringify(statusH?.lifecycle));
+  const settledH = await call(K.alpha, "board_resolve_dispatch", { request_id: reqH, resolution: "retry" });
+  check("a person settles a claim left without its outcome", settledH?.ok === true && settledH?.changed === true, JSON.stringify(settledH));
+  await ownerPost({ op: "take_back", item_id: "dh" });
+
+  // --- settling a request that reached its per-request cap says it will not be started again
+  devinMode = "fail";
+  const reqU = await pile("du");
+  check("the failing start was tried", await waitFor("post", () => postsFor(reqU) === 1), `posts=${postsFor(reqU)}`);
+  await waitFor("event", async () => (await eventsOf("du")).some((e) => e.text.includes("is unknown")));
+  const firstSettle = await call(K.alpha, "board_resolve_dispatch", { request_id: reqU, resolution: "retry" });
+  check("settling the first attempt says the dispatcher may start it again", firstSettle?.ok === true && firstSettle?.will_restart === true, JSON.stringify(firstSettle));
+  await tick();
+  check("the dispatcher starts it once more", await waitFor("post", () => postsFor(reqU) === 2), `posts=${postsFor(reqU)}`);
+  await waitFor("event", async () => (await eventsOf("du")).filter((e) => e.text.includes("is unknown")).length === 2);
+  const lastSettle = await call(K.alpha, "board_resolve_dispatch", { request_id: reqU, resolution: "retry" });
+  const settleNotes = (await eventsOf("du")).filter((e) => e.text.includes("settled by")).map((e) => e.text);
+  check("settling at the cap says the dispatcher will not start it again", lastSettle?.ok === true && lastSettle?.will_restart === false &&
+    settleNotes.length === 2 && settleNotes.some((t) => t.includes("may start one again")) && settleNotes.some((t) => t.includes("will not start it again")), JSON.stringify({ lastSettle, settleNotes }));
+  devinMode = "ok";
+  await tick();
+  await sleep(1500);
+  check("a request at its cap is not started again", postsFor(reqU) === 2, `posts=${postsFor(reqU)}`);
 }
 
 let crashed = null;
@@ -279,6 +369,7 @@ try {
 } finally {
   stop();
   certsServer.close();
+  devinServer.closeAllConnections?.();
   devinServer.close();
   await sleep(1000);
   if (existsSync(temp)) rmSync(temp, { recursive: true, force: true });
