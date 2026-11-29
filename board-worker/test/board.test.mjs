@@ -117,11 +117,14 @@ async function call(token, tool, args) {
 }
 const code = (res) => res?.error?.code ?? res?.rpcError?.code ?? "OK";
 
-function writeTestEnv() {
+function writeTestEnv({ items = 32, events = null } = {}) {
   // BOARD_LIMIT_ITEMS is a shared budget: every section that adds an item spends
   // it. Raise it together with the limit checks near the end of this file.
+  // The last section restarts with room for a few more items and a small
+  // event limit (BOARD_LIMIT_EVENTS).
   writeFileSync(join(temp, "test.env"),
-    `BOARD_WRITERS='${JSON.stringify(writers)}'\nACCESS_TEAM_DOMAIN=${team}\nACCESS_AUD=${AUD}\nBOARD_OWNERS=other@example.com, ${OWNER.toUpperCase()}\nBOARD_LIMIT_ITEMS=32\nBOARD_LEASE_MS=2000\nBOARD_PUBLIC_ORIGIN=${base}\n`);
+    `BOARD_WRITERS='${JSON.stringify(writers)}'\nACCESS_TEAM_DOMAIN=${team}\nACCESS_AUD=${AUD}\nBOARD_OWNERS=other@example.com, ${OWNER.toUpperCase()}\nBOARD_LIMIT_ITEMS=${items}\nBOARD_LEASE_MS=2000\nBOARD_PUBLIC_ORIGIN=${base}\n` +
+    (events === null ? "" : `BOARD_LIMIT_EVENTS=${events}\n`));
 }
 async function main() {
   mkdirSync(temp, { recursive: true });
@@ -1191,6 +1194,36 @@ check("the chat page is served", chatPage.status === 200 && (await chatPage.text
   check("older activity is complete across the 500-event page boundary", firstBatch.events.length === 500 && rest.events.length >= 1 &&
     [...firstBatch.events, ...rest.events].every((e, i) => e.seq === i + 1) && rest.events.at(-1).seq === busy.next_since_seq);
   check("a writer's free-form note does not claim a historical acceptance", rest.events.at(-1).kind === "note");
+
+  // --- open requests and the event limit (a restart with room for items and a small event limit)
+  const seeded = (await call(K.alpha, "board_list", { since_seq: 999999999 })).counts;
+  const RUN_EVENT_MAX = 500;
+  const eventLimit = seeded.events + RUN_EVENT_MAX + 300;
+  const reserve = Math.ceil(eventLimit / 100);
+  stop();
+  writeTestEnv({ items: seeded.items + 16, events: eventLimit });
+  await new Promise((r) => setTimeout(r, 1500));
+  await start();
+  const owner2 = { ...asOwner(), origin: base };
+  const ownerCode2 = (body) => ownerCode(body, owner2);
+  const eventCount = async () => (await call(K.alpha, "board_list", { since_seq: 999999999 })).counts.events;
+  const itemOf = async (id) => (await call(K.alpha, "board_list", { since_seq: 999999999 })).items.find((i) => i.item_id === id);
+  const task = (item_id, project = "demo", state = "planned") => call(K.alpha, "board_upsert_item", { item_id, project, kind: "task", title: `synthetic ${item_id}`, state });
+
+  // A request's project stays as it was handed over while the request is open.
+  await task("lock1");
+  check("the owner hands lock1 to the PC", (await ownerCode2({ op: "hand", item_id: "lock1", to: "local-claude" })) === "200 OK");
+  check("a writer cannot move requested work to another project",
+    code(await call(K.alpha, "board_upsert_item", { item_id: "lock1", project: "elsewhere" })) === "FORBIDDEN" && (await itemOf("lock1"))?.project === "demo");
+  check("a writer may still edit the title of requested work", code(await call(K.alpha, "board_upsert_item", { item_id: "lock1", title: "synthetic lock1 renamed" })) === "OK");
+  const lockRequest = (await handoffOf("lock1"))?.request_id;
+  check("the PC takes lock1", (await call(K.local, "board_accept_handoff", { item_id: "lock1", request_id: lockRequest })).ok === true);
+  check("another writer cannot move accepted work to another project",
+    code(await call(K.alpha, "board_upsert_item", { item_id: "lock1", project: "elsewhere" })) === "FORBIDDEN" && (await itemOf("lock1"))?.project === "demo");
+  await task("lock2");
+  await ownerCode2({ op: "hand", item_id: "lock2", to: "local-claude" });
+  check("taken back, the work may move to another project", (await ownerCode2({ op: "take_back", item_id: "lock2" })) === "200 OK" &&
+    code(await call(K.alpha, "board_upsert_item", { item_id: "lock2", project: "elsewhere" })) === "OK");
 }
 
 let crashed = null;

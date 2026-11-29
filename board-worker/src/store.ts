@@ -1033,6 +1033,14 @@ export class Store {
     return this.tx(() => {
       const existing = this.loadItem(itemId);
       if (!internal && existing !== null) this.guardGenericWrite(actor, itemId, fence);
+      // The project decides where the work runs (the picker's folder, the
+      // 手元だけ range), so it stays as handed over while the request is
+      // open: take the request back, move the work, then hand it over again.
+      if (!internal && existing !== null && project !== null && project !== existing.project) {
+        const open = this.loadHandoff(itemId);
+        if (open !== null && ["requested", "accepted", "unknown"].includes(String(open.state)))
+          throw new BoardError("FORBIDDEN", "A request on this item is still open: take it back before moving the work to another project");
+      }
       const current = existing ? existing.revision : 0;
       if (expected !== null && expected !== current)
         throw new BoardError("REVISION_CONFLICT", `expected_revision ${expected} does not match the current revision ${current}`);
