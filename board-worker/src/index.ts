@@ -18,7 +18,7 @@ import boardHtml from "../web/board.html";
 import chatHtml from "../web/chat.html";
 import { accessUser, type AccessResult } from "./access";
 import { ATTACHMENT_MAX_BYTES, IMAGE_MAX_BYTES, attachmentKey, cleanName, isImageType, parseText, sliceChars, sniffImage, toBase64 } from "./attachments";
-import { DISPATCH_ACTOR, runDispatcher, spawnDevinSession, type DispatchDeps } from "./dispatch.ts";
+import { DISPATCH_ACTOR, parseTrustedRequesters, runDispatcher, spawnDevinSession, type DispatchDeps } from "./dispatch.ts";
 import { ConfirmationInbox } from "./confirmations";
 import { authenticate } from "./keys";
 import { handle } from "./mcp";
@@ -54,6 +54,10 @@ export interface Env {
    * A service-user key targets the org-scoped v3 endpoint instead:
    *   https://api.devin.ai/v3/organizations/<org>/sessions */
   DEVIN_SESSIONS_URL?: string;
+  /** Comma-separated writers trusted like the owner to start Devin: work
+   * they handed over and sent to devin starts a session too. Unset, only the
+   * owner's own requests do (dispatch.ts). */
+  DISPATCH_TRUSTED_REQUESTERS?: string;
 }
 
 const MCP_PATH = "/board/mcp";
@@ -445,6 +449,7 @@ function dispatcherDeps(env: Env): DispatchDeps {
     startDevin: devinKey
       ? (prompt) => spawnDevinSession((url, init) => fetch(url, init), env.DEVIN_SESSIONS_URL ?? DEVIN_SESSIONS_URL, devinKey, prompt)
       : null,
+    trustedRequesters: parseTrustedRequesters(env.DISPATCH_TRUSTED_REQUESTERS),
   };
 }
 

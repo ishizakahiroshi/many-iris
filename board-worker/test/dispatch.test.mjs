@@ -60,7 +60,9 @@ const devinServer = createServer(async (req, res) => {
   let body = "";
   for await (const chunk of req) body += chunk;
   const requestId = /request_id: (REQ-[0-9A-Za-z-]+)/.exec(body)?.[1] ?? "?";
-  devinPosts.push({ request_id: requestId, at: Date.now() });
+  let prompt = "";
+  try { prompt = String(JSON.parse(body).prompt ?? ""); } catch {}
+  devinPosts.push({ request_id: requestId, at: Date.now(), prompt });
   if (devinDelayMs) await new Promise((r) => setTimeout(r, devinDelayMs));
   if (devinMode === "fail") { res.writeHead(500).end("no"); return; }
   res.writeHead(200, { "content-type": "application/json" })
@@ -146,17 +148,48 @@ async function main() {
   await start();
 
   await call(K.alpha, "board_upsert_item", { item_id: "dp", project: "demo", kind: "project", title: "Demo", state: "in_progress" });
+  // The owner hands the work to devin on the page: only the owner's own
+  // requests start Devin. The page's hand runs a dispatcher pass right away,
+  // so the stand-in's answer is set before the work is piled.
   const pile = async (id) => {
     await call(K.alpha, "board_upsert_item", { item_id: id, project: "demo", kind: "task", title: `work ${id}`, state: "planned" });
-    const hand = await call(K.alpha, "board_request_handoff", { item_id: id, to: "devin" });
+    const hand = await (await ownerPost({ op: "hand", item_id: id, to: "devin" })).json();
     return hand.handoff?.request_id ?? "";
   };
 
-  // --- a claimed start, confirmed by its answer
-  const req1 = await pile("dt1");
+  // --- only the owner's own requests start Devin. These run first, while the
+  // day's cap has room, so a start that should not happen would show.
+  await call(K.alpha, "board_upsert_item", { item_id: "dw", project: "demo", kind: "task", title: "work dw", state: "planned" });
+  const reqW = (await call(K.alpha, "board_request_handoff", { item_id: "dw", to: "devin" })).handoff?.request_id ?? "";
+  await tick();
+  await sleep(1500);
+  check("work a writer handed to devin starts no session", reqW.startsWith("REQ-") && postsFor(reqW) === 0, `posts=${postsFor(reqW)}`);
+
+  await call(K.alpha, "board_upsert_item", { item_id: "db", project: "demo", kind: "task", title: "work db", state: "planned" });
+  const reqB = (await (await ownerPost({ op: "hand", item_id: "db", to: "hold" })).json()).handoff?.request_id ?? "";
+  await call(K.alpha, "board_route_handoff", { item_id: "db", to: null });
+  check("a writer sending the owner's request back to the board's choice is recorded as the one who chose", (await handoffOf("db"))?.to_set_by === "alpha", JSON.stringify(await handoffOf("db")));
+  await tick();
+  await waitFor("routed", async () => (await handoffOf("db"))?.to != null);
+  await sleep(1500);
+  const routedBack = await handoffOf("db");
+  check("the board's pick for it names the dispatcher, not the owner", routedBack?.to === "devin" && routedBack?.to_set_by === "dispatcher", JSON.stringify(routedBack));
+  check("and it starts no session", reqB.startsWith("REQ-") && postsFor(reqB) === 0, `posts=${postsFor(reqB)}`);
+
+  // --- a claimed start, confirmed by its answer. The owner hands the work
+  // over on hold, a writer renames it and changes its reference, and the
+  // owner then routes it to devin: the session is given the title the work
+  // was handed over with, and not the reference written afterwards.
+  await call(K.alpha, "board_upsert_item", { item_id: "dt1", project: "demo", kind: "task", title: "work dt1", state: "planned" });
+  const req1 = (await (await ownerPost({ op: "hand", item_id: "dt1", to: "hold" })).json()).handoff?.request_id ?? "";
+  await call(K.alpha, "board_upsert_item", { item_id: "dt1", title: "renamed dt1", source_ref: "https://example.com/renamed" });
+  check("the owner routes the work to devin", (await ownerCode({ op: "route", item_id: "dt1", to: "devin" })) === "200 OK");
   check("work is handed to devin", req1.startsWith("REQ-"), req1);
   await tick();
   check("the dispatcher starts one session", await waitFor("post", () => postsFor(req1) === 1), `posts=${postsFor(req1)}`);
+  const prompt1 = devinPosts.find((p) => p.request_id === req1)?.prompt ?? "";
+  check("the session is given the title the work was handed over with", prompt1.includes(JSON.stringify("work dt1")) && !prompt1.includes("renamed"), prompt1);
+  check("the session is not given a reference written after the handover", !prompt1.includes("example.com"), prompt1);
   check("the start is recorded on the board", await waitFor("event", async () =>
     (await eventsOf("dt1")).some((e) => e.actor === "dispatcher" && e.text.startsWith(`dispatched ${req1} to devin session`))));
   await tick();
@@ -164,8 +197,8 @@ async function main() {
   check("a started request is not started twice", postsFor(req1) === 1, `posts=${postsFor(req1)}`);
 
   // --- two ticks racing: the atomic claim lets only one of them start it
-  const req2 = await pile("dt2");
   devinDelayMs = 900;
+  const req2 = await pile("dt2");
   await Promise.all([tick(), tick()]);
   await waitFor("post", () => postsFor(req2) >= 1);
   await sleep(2500);
@@ -173,8 +206,8 @@ async function main() {
   check("two racing ticks start one session", postsFor(req2) === 1, `posts=${postsFor(req2)}`);
 
   // --- the start's answer is lost: unknown, never retried, settled by a person
-  const req3 = await pile("dt3");
   devinMode = "fail";
+  const req3 = await pile("dt3");
   await tick();
   check("the failing start was tried once", await waitFor("post", () => postsFor(req3) === 1), `posts=${postsFor(req3)}`);
   check("the board is told the outcome is unknown", await waitFor("event", async () =>
@@ -191,8 +224,8 @@ async function main() {
   check("after the settlement the dispatcher starts it again", await waitFor("post", () => postsFor(req3) === 2), `posts=${postsFor(req3)}`);
 
   // --- settled as started: the session takes the work itself
-  const req4 = await pile("dt4");
   devinMode = "fail";
+  const req4 = await pile("dt4");
   await tick();
   check("the second failing start was tried once", await waitFor("post", () => postsFor(req4) === 1), `posts=${postsFor(req4)}`);
   await waitFor("event", async () => (await eventsOf("dt4")).some((e) => e.text.includes("unknown")));
@@ -206,8 +239,8 @@ async function main() {
   check("a session settled as started is not started again", postsFor(req4) === 1, `posts=${postsFor(req4)}`);
 
   // --- taken back while its session is still starting
-  const req5 = await pile("dt5");
   devinDelayMs = 1200;
+  const req5 = await pile("dt5");
   const racing = tick();
   check("the start begins", await waitFor("post", () => postsFor(req5) === 1, 10000), `posts=${postsFor(req5)}`);
   check("the owner takes the work back while it is starting", (await ownerCode({ op: "take_back", item_id: "dt5" })) === "200 OK");

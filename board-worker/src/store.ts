@@ -324,15 +324,21 @@ export class Store {
       this.sql.exec(`ALTER TABLE board_items ADD COLUMN ${name} ${type}`);
     }
   }
-  /** Items whose handoff is still waiting to be taken (dispatcher's view). */
+  /** Items whose handoff is still waiting to be taken (dispatcher's view).
+   * `title` is the title kept when the work was handed over (null for a
+   * request from before the board kept one), never the item's current title,
+   * which any writer may change while the request waits; the item's current
+   * reference is not given out for the same reason. `to_set_by` is who chose
+   * the destination. */
   pendingHandoffs(): Record<string, unknown> {
     const rows = this.sql.exec(
-      "SELECT item_id,project,title,source_ref,handoff_request,handoff_at,handoff_to,handoff_by FROM board_items WHERE handoff_state='requested' ORDER BY handoff_at",
+      "SELECT item_id,project,handoff_title,handoff_request,handoff_at,handoff_to,handoff_by,handoff_to_by FROM board_items WHERE handoff_state='requested' ORDER BY handoff_at",
     ).toArray() as Row[];
     const items = rows.map((r) => ({
-      item_id: str(r.item_id), project: str(r.project), title: str(r.title),
-      source_ref: strOrNull(r.source_ref), request_id: strOrNull(r.handoff_request), requested_at: num(r.handoff_at),
+      item_id: str(r.item_id), project: str(r.project), title: strOrNull(r.handoff_title ?? null),
+      request_id: strOrNull(r.handoff_request), requested_at: num(r.handoff_at),
       to: strOrNull(r.handoff_to ?? null), requested_by: strOrNull(r.handoff_by ?? null),
+      to_set_by: strOrNull(r.handoff_to_by ?? null),
     }));
     return { ok: true, items };
   }
@@ -1487,7 +1493,9 @@ export class Store {
     if (handoff.to === to) return false;
     const item = this.loadItem(itemId);
     if (item !== null) this.checkScope(item.project, to);
-    this.sql.exec("UPDATE board_items SET handoff_to=?,handoff_to_by=? WHERE item_id=?", to, to === null ? null : actor, itemId);
+    // Who chose is kept even when the choice is the board's: the dispatcher
+    // then places the work as the owner's choice only when the owner chose.
+    this.sql.exec("UPDATE board_items SET handoff_to=?,handoff_to_by=? WHERE item_id=?", to, actor, itemId);
     this.insertEvent(itemId, now, actor, "note", `routed ${String(handoff.request_id)} to ${to ?? "the board's choice"}`, null);
     return true;
   }
