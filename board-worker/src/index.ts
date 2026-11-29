@@ -54,9 +54,10 @@ export interface Env {
    * A service-user key targets the org-scoped v3 endpoint instead:
    *   https://api.devin.ai/v3/organizations/<org>/sessions */
   DEVIN_SESSIONS_URL?: string;
-  /** Comma-separated writers trusted like the owner to start Devin: work
-   * they handed over and sent to devin starts a session too. Unset, only the
-   * owner's own requests do (dispatch.ts). */
+  /** Comma-separated writers who may start Devin: work they handed over and
+   * sent to devin themselves starts a session too (the owner's order does
+   * not send their work to devin). Unset, only the owner's own requests do
+   * (dispatch.ts). */
   DISPATCH_TRUSTED_REQUESTERS?: string;
 }
 

@@ -173,7 +173,10 @@ async function main() {
   await waitFor("routed", async () => (await handoffOf("db"))?.to != null);
   await sleep(1500);
   const routedBack = await handoffOf("db");
-  check("the board's pick for it names the dispatcher, not the owner", routedBack?.to === "devin" && routedBack?.to_set_by === "dispatcher", JSON.stringify(routedBack));
+  // Nobody else is picking up, and devin is passed over for work it would
+  // not start, so the order puts it on hold rather than parking it at devin.
+  check("the board's pick for it names the dispatcher, not the owner, and is not devin", routedBack?.to === "hold" && routedBack?.to_set_by === "dispatcher", JSON.stringify(routedBack));
+  check("the event says devin was passed over", (await eventsOf("db")).some((e) => e.actor === "dispatcher" && e.text.includes("devin passed over")));
   check("and it starts no session", reqB.startsWith("REQ-") && postsFor(reqB) === 0, `posts=${postsFor(reqB)}`);
 
   // --- a claimed start, confirmed by its answer. The owner hands the work
@@ -195,6 +198,15 @@ async function main() {
   await tick();
   await sleep(1500);
   check("a started request is not started twice", postsFor(req1) === 1, `posts=${postsFor(req1)}`);
+  // The session takes the work: the accept answer gives it the title kept
+  // at the handover, and not the item's current title or reference.
+  const taken1 = await call(K.devin, "board_accept_handoff", { item_id: "dt1", request_id: req1 });
+  check("the devin session takes the work", taken1?.ok === true && taken1?.handoff?.accepted_by === "devin", JSON.stringify(taken1));
+  check("the accept answer gives the title kept at the handover", taken1?.handoff?.title === "work dt1", JSON.stringify(taken1?.handoff));
+  check("the accept answer leaves out the item's current title and reference",
+    taken1?.item?.item_id === "dt1" && !("title" in (taken1?.item ?? {})) && !("source_ref" in (taken1?.item ?? {})) && !JSON.stringify(taken1).includes("renamed"), JSON.stringify(taken1?.item));
+  const again1 = await call(K.devin, "board_accept_handoff", { item_id: "dt1", request_id: req1 });
+  check("a retried accept leaves them out too", again1?.ok === true && again1?.changed === false && !("title" in (again1?.item ?? {})) && !JSON.stringify(again1).includes("example.com"), JSON.stringify(again1?.item));
 
   // --- two ticks racing: the atomic claim lets only one of them start it
   devinDelayMs = 900;
@@ -251,6 +263,12 @@ async function main() {
   check("the started session is refused the work at accept time",
     code(await call(K.devin, "board_accept_handoff", { item_id: "dt5", request_id: req5 })) === "HANDOFF_CONFLICT");
   check("the session did start once (it cannot be unstarted)", postsFor(req5) === 1, `posts=${postsFor(req5)}`);
+
+  // --- a taker of work that is not for devin still gets the item as it is
+  await call(K.alpha, "board_upsert_item", { item_id: "dn", project: "demo", kind: "task", title: "work dn", state: "planned" });
+  const reqN = (await call(K.alpha, "board_request_handoff", { item_id: "dn" })).handoff?.request_id ?? "";
+  const takenN = await call(K.alpha, "board_accept_handoff", { item_id: "dn", request_id: reqN });
+  check("a taker of other work still gets the item's title", takenN?.ok === true && takenN?.item?.title === "work dn", JSON.stringify(takenN));
 }
 
 let crashed = null;

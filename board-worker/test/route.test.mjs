@@ -187,12 +187,49 @@ const startDevin = async () => { devinStarts++; return { session_id: `s${devinSt
   check("the trusted requesters are read from a comma list, never naming the dispatcher",
     parseTrustedRequesters(" alpha, ,dispatcher,beta ").join(",") === "alpha,beta" && parseTrustedRequesters(undefined).length === 0);
 }
+// The order does not park work at devin that no session will take: devin
+// counts as picking up only for work the Devin loop would start.
 {
   const { board, log } = fakeBoard([item("wr", null, "alpha")]);
   devinStarts = 0;
   await runDispatcher({ board, startDevin });
-  check("the order may place a writer's work at devin, but that starts no session",
-    log.routed[0]?.to === "devin" && log.routed[0]?.toSetBy === "dispatcher" && devinStarts === 0, JSON.stringify(log));
+  check("the order passes devin over for a writer's work, and says why",
+    log.routed[0]?.to === "hold" && log.routed[0]?.toSetBy === "dispatcher" && log.routed[0]?.text.includes("devin passed over") && devinStarts === 0, JSON.stringify(log));
+}
+{
+  const { board, log } = fakeBoard([item("wr2", null, "alpha")], { order: ["devin", "vps-claude"], seen: { "vps-claude": fresh() } });
+  devinStarts = 0;
+  await runDispatcher({ board, startDevin });
+  check("a writer's work goes on down the order past devin",
+    log.routed[0]?.to === "vps-claude" && log.routed[0]?.text.includes("number 2") && devinStarts === 0, JSON.stringify(log));
+}
+{
+  const { board, log } = fakeBoard([item("wtr", null, "alpha")]);
+  devinStarts = 0;
+  await runDispatcher({ board, startDevin, trustedRequesters: ["alpha"] });
+  check("a trusted requester's work the order would place is not put at devin either (only its own route starts Devin)",
+    log.routed[0]?.to === "hold" && log.routed[0]?.toSetBy === "dispatcher" && devinStarts === 0, JSON.stringify(log));
+}
+{
+  const { board, log } = fakeBoard([item("bk", null, "page:owner", "alpha")]);
+  devinStarts = 0;
+  await runDispatcher({ board, startDevin });
+  check("the owner's work a writer sent back to the board's choice is not put at devin",
+    log.routed[0]?.to === "hold" && log.routed[0]?.toSetBy === "dispatcher" && devinStarts === 0, JSON.stringify(log));
+}
+{
+  const { board, log } = fakeBoard([{ ...item("legacy-null"), title: null }]);
+  devinStarts = 0;
+  await runDispatcher({ board, startDevin });
+  check("the owner's request without a kept title is not put at devin",
+    log.routed[0]?.to === "hold" && devinStarts === 0, JSON.stringify(log));
+}
+{
+  const { board, log } = fakeBoard([item("od2")]);
+  devinStarts = 0;
+  await runDispatcher({ board, startDevin });
+  check("the owner's own work still reaches devin and says nothing about passing it over",
+    log.routed[0]?.to === "devin" && !log.routed[0]?.text.includes("passed over") && devinStarts === 1, JSON.stringify(log));
 }
 {
   const { board, log } = fakeBoard([{ ...item("legacy", "devin"), title: null }]);
@@ -206,6 +243,8 @@ const startDevin = async () => { devinStarts++; return { session_id: `s${devinSt
   await runDispatcher({ board, startDevin: async (p) => { prompt = p; return { session_id: "s-ref" }; } });
   check("the prompt names the title handed over and leaves out the item's current reference",
     prompt.includes(JSON.stringify("work ref")) && !prompt.includes("example.com"), prompt);
+  check("the prompt tells the session to work from that title alone, not from the board's current title or reference",
+    prompt.includes("上の題名だけで決めて") && prompt.includes("source_ref") && prompt.includes("handoff.title"), prompt);
 }
 // A writer that sent the owner's request back to the board's choice is the
 // one who chose (store.ts reroute records it), so the order's pick is the

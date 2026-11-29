@@ -193,6 +193,20 @@ function withoutParent<T extends { parent_id?: unknown }>(item: T): Omit<T, "par
   return safe;
 }
 
+/** The item in an accept answer. A run the board started itself (a request
+ * for `devin`, dispatch.ts) works from the title kept at the handover
+ * (handoff.title): the item's current title and reference, which any writer
+ * may have changed while the request waited, are left out of its answer. */
+function takerView(item: Item | null, handoff: Record<string, unknown> | null, restricted: boolean): Record<string, unknown> | null {
+  if (item === null) return null;
+  const view: Record<string, unknown> = restricted ? withoutParent(item) : { ...item };
+  if (handoff !== null && handoff.to === "devin") {
+    delete view.title;
+    delete view.source_ref;
+  }
+  return view;
+}
+
 function rowItem(r: Row, prefix = ""): Item {
   const g = (c: string) => r[prefix + c] ?? null;
   return {
@@ -1207,14 +1221,15 @@ export class Store {
       this.insertEvent(itemId, now, actor, "note", `accepted ${request}${withVersions}`, null, "accepted");
     });
     if (again) {
-      const item = this.loadItem(itemId);
-      return { ok: true, changed: false, item: restricted && item ? withoutParent(item) : item, handoff: this.loadHandoff(itemId) };
+      const handoff = this.loadHandoff(itemId);
+      return { ok: true, changed: false, item: takerView(this.loadItem(itemId), handoff, restricted), handoff };
     }
     // The request is this writer's now; the state follows as an internal
     // write (the accept itself is the fenced operation; see upsertItem).
     const item = this.loadItem(itemId);
     const written = item !== null && item.state === "planned" ? this.upsertItem(actor, { item_id: itemId, state: "in_progress" }, true) : { item };
-    return { ok: true, changed: true, item: restricted && written.item ? withoutParent(written.item) : written.item, handoff: this.loadHandoff(itemId) };
+    const handoff = this.loadHandoff(itemId);
+    return { ok: true, changed: true, item: takerView(written.item, handoff, restricted), handoff };
   }
 
   /** The fencing fields every run-scoped tool sends, checked by resume.ts. */
