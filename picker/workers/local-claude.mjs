@@ -131,6 +131,8 @@ export function resultOf(stdout, code) {
 }
 
 async function main() {
+  // Decoded as one stream, so a character split between two reads stays whole.
+  process.stdin.setEncoding("utf8");
   let input = "";
   for await (const chunk of process.stdin) input += chunk;
   let job;
@@ -180,6 +182,7 @@ async function main() {
     cwd: folder, env: childEnv(process.env, apiKey), stdio: ["pipe", "pipe", "ignore"], windowsHide: true,
   });
   let out = "";
+  child.stdout.setEncoding("utf8");
   child.stdout.on("data", (d) => { if (out.length < 4_000_000) out += d; });
   const stop = () => child.kill("SIGTERM");
   process.on("SIGTERM", stop);

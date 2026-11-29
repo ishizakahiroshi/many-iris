@@ -65,10 +65,20 @@ try {
   // The stand-in claude: records what it was given, answers like `claude -p --output-format json`.
   const fake = join(root, "fake-claude.mjs");
   writeFileSync(fake, `import { writeFileSync } from "node:fs";
+process.stdin.setEncoding("utf8");
 let input = ""; for await (const c of process.stdin) input += c;
 writeFileSync(${JSON.stringify(seen)}, JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), key: process.env.ANTHROPIC_API_KEY, picker: process.env.PICKER_KEY_FILE ?? null, input }));
 if (process.env.FAKE_FAIL) { console.log(JSON.stringify({ is_error: true, result: "boom" })); process.exit(1); }
-console.log(JSON.stringify({ type: "result", is_error: false, result: "1行目\\n2行目: README.md を直した" }));
+if (process.env.FAKE_SPLIT) {
+  // One character of the answer is split between two writes.
+  const b = Buffer.from(JSON.stringify({ type: "result", is_error: false, result: "日本語の返事" }) + "\\n", "utf8");
+  const cut = b.indexOf(Buffer.from("本", "utf8")) + 1;
+  process.stdout.write(b.subarray(0, cut));
+  await new Promise((r) => setTimeout(r, 200));
+  process.stdout.write(b.subarray(cut));
+} else {
+  console.log(JSON.stringify({ type: "result", is_error: false, result: "1行目\\n2行目: README.md を直した" }));
+}
 `);
   const runWorker = (job, extra = {}) => spawnSync(process.execPath, [worker], {
     input: JSON.stringify(job), encoding: "utf8",
@@ -111,6 +121,33 @@ console.log(JSON.stringify({ type: "result", is_error: false, result: "1行目\\
     writeFileSync(badBoard, JSON.stringify({ repos: [{ path: folder, project: "demo" }], local_taker: { env_file: join(root, "bad.env") } }));
     const r = runWorker({ itemId: "t6", project: "demo", requestId: "REQ-6", title: "x" }, { LOCAL_WORKER_BOARD_JSON: badBoard });
     check("without an API key claude is not started", r.status === 3 && lastJson(r)?.summary?.includes("ANTHROPIC_API_KEY"), r.stdout);
+  }
+
+  // --- characters split between two reads stay whole (U4-B4) -----------------
+  {
+    const r = runWorker({ kind: "chat", itemId: "t10", project: "demo", title: "x", turn: { seq: 4, text: "どう?" }, transcript: [] }, { FAKE_SPLIT: "1" });
+    check("claude's answer split inside a character is read whole", r.status === 0 && lastJson(r)?.reply === "日本語の返事", r.stdout);
+  }
+  {
+    // A long conversation reaches the worker in several reads.
+    const long = "あ".repeat(70_000);
+    const r = runWorker({ kind: "chat", itemId: "t11", project: "demo", title: "x", turn: { seq: 5, text: "続き" }, transcript: [{ who: "owner", actor: "page:owner", text: long }] });
+    const got = JSON.parse(readFileSync(seen, "utf8"));
+    check("a long job read in several pieces reaches claude whole", r.status === 0 && got.input.includes(long) && !got.input.includes("�"), `${r.status} ${got.input.length}`);
+  }
+  {
+    const split = join(root, "split.mjs");
+    writeFileSync(split, `const b = Buffer.from(JSON.stringify({ summary: "日本語の結果" }) + "\\n", "utf8");
+const cut = b.indexOf(Buffer.from("本", "utf8")) + 1;
+process.stdout.write(b.subarray(0, cut));
+setTimeout(() => { process.stdout.write(b.subarray(cut)); if (process.argv[2]) process.exitCode = Number(process.argv[2]); }, 200);
+`);
+    const ok = await new CommandExecutor({ command: process.execPath, args: [split], timeoutMs: 30_000 }).run({ itemId: "t8" });
+    check("a character split between two reads of a command's output stays whole", ok.outcome === "done" && ok.text === JSON.stringify({ summary: "日本語の結果" }), ok.text);
+    // A command that exits non-zero still gives its last line apart (U4-B5).
+    const failed = await new CommandExecutor({ command: process.execPath, args: [split, "4"], timeoutMs: 30_000 }).run({ itemId: "t9" });
+    check("a command that exits non-zero gives its last line apart", failed.outcome === "stopped" && failed.text.startsWith("command exited with code 4") &&
+      failed.lastLine === JSON.stringify({ summary: "日本語の結果" }), JSON.stringify(failed));
   }
 
   // --- stopping a command stops what it started ------------------------------

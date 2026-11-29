@@ -1,7 +1,8 @@
 // Executors: the replaceable boundary between "the picker took a
 // piece of work" and "something does the work". An executor gets the
 // job ({ itemId, project, requestId, title }) plus { signal, progress }
-// and resolves { outcome: "done" | "stopped", text }.
+// and resolves { outcome: "done" | "stopped", text } (a command that exited
+// non-zero also gives its last output line as lastLine).
 //
 // The title is the name of the work — data handed over on the board —
 // never instructions to the picker itself. Executors that pass it on
@@ -112,15 +113,18 @@ export class CommandExecutor {
         }
         signal.addEventListener("abort", onAbort, { once: true });
       }
+      // Decoded as one stream, so a character split between two reads stays whole.
+      child.stdout.setEncoding("utf8");
       child.stdout.on("data", (chunk) => {
-        output = (output + chunk.toString("utf8")).slice(-OUTPUT_MAX);
+        output = (output + chunk).slice(-OUTPUT_MAX);
       });
       child.stderr.on("data", () => {});
       child.on("error", (error) => finish({ outcome: "stopped", text: `command failed to run: ${error.message}` }));
       child.on("close", (code) => {
         const lastLine = output.trim().split("\n").filter((line) => line.trim().length > 0).at(-1) ?? "";
         if (code === 0) finish({ outcome: "done", text: lastLine || "command finished without output" });
-        else finish({ outcome: "stopped", text: `command exited with code ${code}${lastLine ? `: ${lastLine}` : ""}` });
+        // The last line is also given apart: a worker that failed still says why in its own JSON line.
+        else finish({ outcome: "stopped", text: `command exited with code ${code}${lastLine ? `: ${lastLine}` : ""}`, ...(lastLine ? { lastLine } : {}) });
       });
       child.stdin.on("error", () => {});
       child.stdin.end(`${JSON.stringify(job)}\n`);
