@@ -12,6 +12,7 @@ import {
   ATTACHMENT_TTL_MS, IMAGE_MAX_BYTES, READ_MAX_CHARS, isImageType, markerText, validAttachmentId,
 } from "./attachments";
 import { deriveLifecycle, type LifecycleInput } from "./lifecycle";
+import type { ConfiguredHandoff } from "./configured-handoff";
 import { pollView } from "./poll";
 import { MUSE_DEV, ALIVE_MS, DEFAULT_ORDER, ORDERABLE, isAlive, isLocalTarget, parseOrder, parseVersions } from "./route";
 import {
@@ -367,6 +368,8 @@ export class Store {
     // atomic step and no second writer can take the same request.
     this.addColumn("handoff_state", "TEXT");
     this.addColumn("handoff_request", "TEXT");
+    // Private receipt on the approved card. Withdrawals and later runs leave it intact.
+    this.addColumn("single_sender_receipt", "TEXT");
     this.addColumn("handoff_at", "INTEGER");
     this.addColumn("handoff_actor", "TEXT");
     this.addColumn("handoff_accepted_at", "INTEGER");
@@ -1537,6 +1540,14 @@ export class Store {
         ref, commit, itemId,
       );
       const base = text ?? `completed ${request} (${outcome})`;
+      this.sql.exec(
+        `UPDATE board_items SET single_sender_receipt=json_set(single_sender_receipt,
+           '$.completed_at', ?, '$.accepted_at', handoff_accepted_at, '$.outcome', ?, '$.result', ?)
+         WHERE item_id=? AND json_extract(single_sender_receipt,'$.request_id')=?
+           AND json_extract(single_sender_receipt,'$.generation')=?
+           AND json_extract(single_sender_receipt,'$.to')=?`,
+        now, outcome, text, itemId, request, generation, actor,
+      );
       this.insertEvent(itemId, now, actor, "note", commit !== null && !base.includes(commit) ? truncateLine(`${base} (commit ${commit})`) : base, ref);
     });
     const item = this.loadItem(itemId);
@@ -1687,6 +1698,37 @@ export class Store {
         throw new BoardError("FORBIDDEN", "Configured handoff is unavailable or already used");
       this.handOver(actor, item, day, to, newId);
       return { ok: true, changed: true, item, handoff: this.loadHandoff(itemId) };
+    });
+  }
+
+  singleSenderHandoff(grant: ConfiguredHandoff & { revision: number }, send: boolean,
+    newId: (day: string | null, prefix?: string) => string): Record<string, unknown> {
+    return this.tx(() => {
+      const item = this.loadItem(grant.item_id);
+      if (!item || item.project !== grant.project || item.created_at !== grant.created_at)
+        throw new BoardError("FORBIDDEN", "Approved card unavailable");
+      const raw = this.sql.exec("SELECT single_sender_receipt FROM board_items WHERE item_id=?", item.item_id).one().single_sender_receipt;
+      let receipt = typeof raw === "string" ? JSON.parse(raw) : null;
+      if (send) {
+        this.refuseWhilePaused();
+        if (receipt || Date.now() >= grant.expires_at || item.revision !== grant.revision ||
+            this.loadGeneration(item.item_id) !== null || this.loadHandoff(item.item_id) !== null)
+          throw new BoardError("FORBIDDEN", "Approval expired, changed or already used");
+        this.handOver(grant.actor, item, null, grant.to, newId);
+        const h = this.loadHandoff(item.item_id)!;
+        receipt = { actor: grant.actor, to: grant.to, revision: grant.revision, request_id: h.request_id,
+          generation: h.generation, requested_at: h.requested_at };
+        this.sql.exec("UPDATE board_items SET single_sender_receipt=? WHERE item_id=?", JSON.stringify(receipt), item.item_id);
+      }
+      if (!receipt) return { ok: true, stage: "not_sent", request_id: null };
+      if (receipt.actor !== grant.actor || receipt.to !== grant.to || receipt.revision !== grant.revision)
+        throw new BoardError("FORBIDDEN", "Receipt belongs to another approval");
+      if (receipt.completed_at != null) return { ok: true, stage: "completed", ...receipt };
+      const h = this.loadHandoff(item.item_id) as LifecycleInput["handoff"];
+      if (!h || h.request_id !== receipt.request_id || h.generation !== receipt.generation || h.to !== grant.to)
+        return { ok: true, ...receipt, stage: "unknown" };
+      const lifecycle = deriveLifecycle({ item, handoff: h, dispatch: null, refs: [] }, Date.now());
+      return { ok: true, ...receipt, stage: lifecycle.stage, accepted_at: h.accepted_at };
     });
   }
 

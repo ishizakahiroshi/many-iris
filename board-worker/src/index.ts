@@ -33,7 +33,7 @@ import { SCOPE, authorize } from "./oauth";
 import { parseStatusOnly } from "./status-only";
 import { pollIntervals } from "./poll";
 import { invalid, validActor, validItemId } from "./rules";
-import { configuredHandoff } from "./configured-handoff";
+import { configuredHandoff, singleSenderGrant } from "./configured-handoff";
 import { DEFAULT_LIMITS, GITHUB_OWNER, Store, guarded, type Limits } from "./store";
 import { HANDOFF_LEASE_MS } from "./resume";
 
@@ -44,6 +44,7 @@ export interface Env {
   CF_VERSION_METADATA?: {id:string;tag:string;timestamp:string};
   BOARD_INTERACTIVE_CLAIM?: string;
   BOARD_CONFIGURED_HANDOFF?: string;
+  BOARD_SINGLE_SENDER?: string;
   BOARD: DurableObjectNamespace<BoardStore>;
   /** OAuth clients, grants and tokens (the library's storage). */
   OAUTH_KV: KVNamespace;
@@ -136,6 +137,16 @@ export class BoardStore extends DurableObject<Env> {
     });
   }
   async run(tool: string, actor: string, args: Record<string, unknown>, policy: ToolPolicy = "trusted", source: string | null = null): Promise<Record<string, unknown>> {
+    if (policy === "single-sender") {
+      const grant = singleSenderGrant(this.env.BOARD_SINGLE_SENDER);
+      if (!grant || grant.actor !== actor || grant.token_sha256 !== source || Object.keys(args).length ||
+          (tool !== "board_request_configured_handoff" && tool !== "board_configured_handoff_status"))
+        return { ok: false, error: { code: "FORBIDDEN", detail: "No matching single-card permission" } };
+      const send = tool === "board_request_configured_handoff";
+      const reply = guarded(() => this.store.singleSenderHandoff(grant, send, newBacklogId));
+      if (send && reply.ok) this.pokeWatchers(grant.to);
+      return reply;
+    }
     if (policy === "interactive" || isInteractiveTarget(actor)) {
       const config = interactiveConfig(this.env.BOARD_INTERACTIVE_CLAIM);
       if (policy !== "interactive" || !config?.enabled.includes(actor))
@@ -398,12 +409,13 @@ export class BoardStore extends DurableObject<Env> {
    * picker is stopped, at its day cap, or just slow) a pass's own board
    * calls must not re-wake it. The flag clears when nothing is pending for
    * the actor, so the next request wakes it again. */
-  private pokeWatchers(): void {
+  private pokeWatchers(onlyActor?: string): void {
     const watchers = this.watchers();
     if (!watchers.length) return;
     const targets = new Set(this.store.watchTargets());
     const message = JSON.stringify({ type: "wake", at: Date.now() });
     for (const w of watchers) {
+      if (onlyActor !== undefined && w.actor !== onlyActor) continue;
       const wants = targets.has(w.actor);
       if (wants === w.poked) continue;
       if (wants) {
@@ -567,7 +579,7 @@ const mcpHandler = {
     const props = (ctx as ExecutionContext & { props?: { actor?: unknown; policy?: unknown; writerKey?: boolean; confirmationSource?: unknown } }).props;
     const actor = props?.actor;
     if (typeof actor !== "string" || !validActor(actor)) return failure(401, "AUTH", "A valid key is required");
-    const policy = props?.policy === "interactive" ? "interactive" : props?.policy === "restricted" ? "restricted" : "trusted";
+    const policy = props?.policy === "single-sender" ? "single-sender" : props?.policy === "interactive" ? "interactive" : props?.policy === "restricted" ? "restricted" : "trusted";
     if (isInteractiveTarget(actor) !== (policy === "interactive")) return failure(403, "AUTH", "Mismatched interactive registration");
     if (policy !== "trusted" && request.method === "GET" && (request.headers.get("upgrade") ?? "").toLowerCase() === "websocket")
       return failure(404, "NOT_FOUND", "Not found");
@@ -849,6 +861,17 @@ function providerFor(origin: string): OAuthProvider<Env> {
     // Writer keys (many-ai-cli, Muse) keep working: they are this board's own keys,
     // checked against the hashes in BOARD_WRITERS, never forwarded anywhere.
     resolveExternalToken: async ({ token, env }) => {
+      if (token.startsWith("iris-sender-")) {
+        const grant = singleSenderGrant(env.BOARD_SINGLE_SENDER);
+        if (grant && /^iris-sender-[a-f0-9]{64}$/.test(token)) {
+          const registry = JSON.stringify({ schema_version: 1, writers: [
+            { actor: grant.actor, token_sha256: grant.token_sha256, enabled: true },
+          ] });
+          const who = await authenticate(registry, token);
+          if (who.ok) return { props: { actor: who.actor, policy: "single-sender", writerKey: true, confirmationSource: grant.token_sha256 }, audience: resource };
+        }
+        throw new ExternalTokenError("invalid_token", { description: "Invalid single-card registration", statusCode: 401 });
+      }
       if (token.startsWith("iris-dialog-")) {
         const actor = await interactivePrincipal(env.BOARD_INTERACTIVE_CLAIM, token);
         if (!actor) throw new ExternalTokenError("invalid_token", { description: "Invalid interactive registration", statusCode: 401 });
