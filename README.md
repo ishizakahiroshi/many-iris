@@ -86,7 +86,7 @@ Cloudflare のアカウントと、Cloudflare で管理しているドメイン�
    - `ACCESS_AUD`：手順 3 で作った全体用のアプリの Application Audience（AUD）タグ
    - `BOARD_OWNERS`：看板を読める人のメールアドレス（カンマ区切り）
    - 任意で `DEVIN_API_KEY`：行き先 `devin` の依頼で Devin を起こすときだけ
-6. 既存の本番を更新する場合は `board-worker/` で `npm run deploy:check` を実行します。配信中の版に対応するコミットと配備候補の差分を確認し、`npm run deploy` で再照合して配置します。保守ブランチから分岐していても、稼働版をマージした結果が候補と同じなら通ります。初回の新設は `wrangler deploy --message "Initial deployment (<GitコミットSHA>)"` を使い、括弧内に実際の SHA を指定します。
+6. 既存の本番を更新する場合は `board-worker/` で `npm run deploy:check` を実行します。配信中の版に対応するコミットと配備候補の差分を確認し、`npm run deploy` で再照合して配置します。保守ブランチから分岐していても、稼働版をマージした結果が候補と同じなら通ります。候補の commit が origin のどの branch にも無いときは、配置を断ります（作業 branch で構わないので先に push します。配備した版の元が手元の PC にしか残らない状態を避けるためです）。初回の新設は `wrangler deploy --message "Initial deployment (<GitコミットSHA>)"` を使い、括弧内に実際の SHA を指定します。
 
 鍵のファイルと `<keys.json>` は、リポジトリの外に置いてください。
 

@@ -29,7 +29,12 @@ console.log(git("diff", "--stat", live.commit, candidate) || "Identical trees");
 if (git("merge-tree", "--write-tree", candidate, live.commit) !== git("rev-parse", candidate + "^{tree}")) {
   throw Error("The candidate omits active changes. Reconcile the two commits and rerun.");
 }
+// The deployed source must also live on origin, not only on this machine: a candidate on no
+// remote-tracking branch would leave production running code that a lost disk takes with it.
+const onOrigin = git("branch", "-r", "--contains", candidate);
+console.log(onOrigin ? "Candidate is on origin" : "Candidate is on no origin branch: push it (a work branch is enough) before --apply");
 if (apply) {
+  if (!onOrigin) throw Error("The candidate is on no origin branch. Push it first so the deployed source does not live only on this machine, then rerun.");
   if (activeRelease().version !== live.version || git("rev-parse", "HEAD") !== candidate || git("status", "--porcelain")) {
     throw Error("Deployment inputs changed during the check.");
   }
