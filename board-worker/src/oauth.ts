@@ -12,6 +12,7 @@ import {
   type OAuthHelpers,
 } from "@cloudflare/workers-oauth-provider";
 import { accessUser, type AccessResult } from "./access";
+import { consentPage, isRole } from "./consent-page";
 import { validActor } from "./rules";
 
 /** The one scope: write to and read the board through /board/mcp. */
@@ -42,8 +43,6 @@ export function actorFor(details: Pick<ConsentDescription, "clientDomain" | "cli
   return validActor(actor) ? actor : "oauth-app";
 }
 
-const escape = (value: string) => value.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
-
 function plain(status: number, text: string): Response {
   return new Response(text, {
     status,
@@ -65,35 +64,6 @@ function accessRefusal(result: Exclude<AccessResult, { ok: true }>): Response {
     default:
       return plain(403, "This account may not approve apps for the board");
   }
-}
-
-function consentPage(details: ConsentDescription, handle: string, actor: string): string {
-  const name = escape(details.clientName);
-  const origin = details.clientDomain
-    ? `<p>発行元: <strong>${escape(details.clientDomain)}</strong></p>`
-    : `<p>この app は自分で名乗っているだけで、名前は確かめられていません。</p>`;
-  const loopback = details.redirectIsLoopback
-    ? `<p><strong>この PC の上の app へ鍵を渡します。</strong>自分でいま接続を始めたときだけ許可してください。</p>`
-    : "";
-  return `<!doctype html>
-<html lang="ja">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Many Iris 看板への接続の許可</title>
-<h1>${name} に許可する接続を選んでください</h1>
-${origin}
-<p>鍵の送り先: <strong>${escape(details.redirectHost)}</strong></p>
-${loopback}
-<form method="post">
-<input type="hidden" name="handle" value="${escape(handle)}">
-<p>dots 専用の接続では、dots 宛ての仕事を受け取り、その結果を返せます。</p>
-<p><button name="decision" value="approve-dots">dots の担当として許可する</button></p>
-<p>Claude・Duet 用の接続では、看板全体を読み書きでき、Claude Duet 宛ての仕事も受け取れます。Claude と Claude Duet はつないだアプリが共通なので、どちらからの操作も「duet」として記録されます。</p>
-<p><button name="decision" value="approve-duet">Claude・Duet の担当として許可する</button></p>
-<p>通常の接続では、看板全体を読み書きできます。操作は「${escape(actor)}」として記録されます。</p>
-<p><button name="decision" value="approve">看板全体への接続を許可する</button> <button name="decision" value="deny">許可しない</button></p>
-</form>
-</html>`;
 }
 
 /** The consent page's own policy: no scripts, and the form posts only here and to the client's redirect. */
@@ -145,19 +115,23 @@ export async function authorize(request: Request, env: AuthorizeEnv): Promise<Re
     if (declared > 4096) return plain(413, "Request body is too large");
     const form = await request.formData();
     const handle = String(form.get("handle") ?? "");
-    const decision = form.get("decision");
-    if (decision !== "approve" && decision !== "approve-dots" && decision !== "approve-duet") {
+    if (form.get("decision") !== "approve") {
       const denied = await oauth.denyConsent(request, handle);
       return redirect(denied.redirectTo, denied.headers);
     }
+    // The page cannot be approved without a role; a request that still comes
+    // without one is refused before the consent is used, so it can be resent.
+    const role = form.get("role");
+    if (!isRole(role)) return plain(400, "Choose the connection's role before approving");
     const approved = await oauth.approveConsent(request, handle, { scope: [SCOPE] });
     const details = await oauth.describeConsent(approved.request);
     // Only this owner's explicit consent can select the worker role. Client
-    // names and request parameters cannot assign a handoff identity.
-    const restricted = decision === "approve-dots";
+    // names and request parameters cannot assign a handoff identity (the page
+    // may suggest a role from the verified domain; the owner's choice decides).
+    const restricted = role === "dots";
     // Claude Duet keeps the whole board (it also watches the board for the
     // owner) and takes work handed to "duet".
-    const actor = restricted ? "dots" : decision === "approve-duet" ? "duet" : actorFor(details);
+    const actor = restricted ? "dots" : role === "duet" ? "duet" : actorFor(details);
     const ownerId = encodeURIComponent(who.email);
     const { redirectTo } = await oauth.completeAuthorization({
       request: approved.request,

@@ -39,7 +39,7 @@
 - 看板のいちばん上の「あなたの番」に、持ち主の返答が要る仕事が、案件の選択に関係なく待ち始めの古い順で並びます。会話の返信待ちと判断待ち、本人確認待ち、担当が報告した回答待ち、状態不明、保留、受付条件による見送りの 7 種類で、各行から会話かカードへ移れます。返答して待ちが解けると、次の読み直しで行が消えます。
 - 「あなたの番」の下の確認待ちで、接続元・案件・質問を読み、今回の作業を1件ずつ許可できます。許可した後は、依頼元が受け取るまで「許可済み・受取待ち」と表示します。[Claude Desktop・CLIからの接続と確認の手順](docs/confirmation-inbox.md)を参照してください。
 - AI や道具は、`/board/mcp`（MCP）へ書きます。道具は `board_upsert_item`（項目の作成と更新）・`board_add_event`（出来事の追加）・`board_list`（読み取り）・`board_my_work`（自分宛ての分だけを読む。受けられる仕事・自分の実行・自分宛ての会話の数・「手元だけ」の案件・「全部止める」中かどうか。拾い手が定期的に見るのはこちらで、`board_list` より読む量がずっと少ない）・`board_request_status`（読み取り専用。依頼が「保存しただけ」「依頼済み」「受付済み」「実行中」「連絡途絶」「不明」「完了」のどこにあるかを、根拠・確認できていないこと・停滞・成果物リンクと一緒に返す。何も書かず何も起動しないので、状況を聞いても二重実行にならない。開いている GitHub の Issue は根拠にしない）・`board_request_handoff`（積んである作業を任せる。画面の「任せる」と同じで、行き先 `to` を付けられる）・`board_accept_handoff`（任された作業を、依頼の番号を添えて受ける。受けられるのは最初の 1 つだけで、行き先が付いていればその名前の書き手だけ）・`board_route_handoff`（まだ誰も受けていない依頼の行き先を変える。画面の「行き先を変える」と同じ）・`board_take_back_handoff`（まだ誰も受けていない依頼を取り下げる。画面の「取り下げ」と同じ）・`board_close_item`（未実行の項目を完了・停止に畳む）に、受けた後の実行を守る 7 つ——`board_heartbeat_handoff`（まだ作業中だと伝えて連絡の期限を延ばす）・`board_progress_handoff`（世代で守られた進捗の書き込み）・`board_complete_handoff`（世代で守られた完了）・`board_mark_handoff_unknown`（連絡が途絶えた実行を状態不明にする）・`board_release_handoff`（仕事を積み直す）・`board_resume_handoff`（状態不明から同じ実行で続ける）・`board_resolve_dispatch`（起動したかどうか分からなくなった Devin の起動を、人が確認して後始末する）——を足した 16 個と、会話（「話す」）のための 4 つ——`board_chat_pending`（自分宛ての会話の順番を古い順に見る。VPS の Claude・Devin だけ）・`board_chat_take`（1 つを受けて、それまでのやり取りをもらう）・`board_chat_reply`（20,000 字までで返事を書く）・`board_chat_attachment`（添付を読む。文字は少しずつ、画像はそのまま返す）——と、受付条件を理由に見送ったことを担当が記録する `board_report_requester_declined` 、受理前の本人確認と返答先を元カードに残す `board_report_identity_wait`、確認の登録・照会・終了を行う `iris_request_confirmation`・`iris_confirmation_status`・`iris_close_confirmation` の 26 個です。受けた担当者本人の `board_upsert_item` / `board_add_event` には世代の提示が要ります（他の書き手は従来どおり）。詳しくは [`docs/ipad-cloud-resume.md`](docs/ipad-cloud-resume.md) を見てください。
-- AI や道具の本人確認は、使う場面で 2 通りに分かれます。手元のスクリプトや CLI から書くときは、書き込み用の鍵を `Authorization: Bearer <鍵>` で送ります。ChatGPT のように鍵を送れない MCP の client は、OAuth で接続します。OAuth の許可の画面（`/authorize`）は、Access でログインした看板の持ち主だけが開けます。OAuth の部分は Cloudflare の [`@cloudflare/workers-oauth-provider`](https://github.com/cloudflare/workers-oauth-provider) を使っています。
+- AI や道具の本人確認は、使う場面で 2 通りに分かれます。手元のスクリプトや CLI から書くときは、書き込み用の鍵を `Authorization: Bearer <鍵>` で送ります。ChatGPT のように鍵を送れない MCP の client は、OAuth で接続します。OAuth の許可の画面（`/authorize`）は、Access でログインした看板の持ち主だけが開けます。許可の画面では、その接続の役（Claude・Duet の担当・dots の担当・通常の接続）を 1 つ選び、「許可する」か「許可しない」を押します。Claude や ChatGPT から開くと、発行元に合う役が最初から選ばれています。発行元を確かめられない app では何も選ばれておらず、選ぶまで許可できません。OAuth の部分は Cloudflare の [`@cloudflare/workers-oauth-provider`](https://github.com/cloudflare/workers-oauth-provider) を使っています。
 - 書いた人は、鍵か、許可した client から決まります。本文で名乗ることはできません。
 - 作業（種類 `task`）のうち親の無いものは、画面では案件ごとの「まだ結ばれていない作業」にまとまります。既にある項目の親は、後から付けられます（AI からは `board_upsert_item` に `item_id` と `parent_id` だけを送る。持ち主は画面の「入れる先を変える」）。先に作業を記録し、あとで計画の下へ付け替える使い方ができます。
 - 受けた実行には、世代（`handoff.generation`）と連絡の期限（`handoff.lease_until`、30 分）が付きます。実行はハートビートで期限を延ばし、進捗と完了は世代を添えて書きます。世代の違う古い実行の書き込みは `STALE_GENERATION` で断られます。受理の応答が届かなかったときは、同じ担当が同じ番号でもう一度受けても同じ受理が返ります（二重に走りません）。期限が切れても自動では何も起きません。持ち主が担当の状態を確かめて、画面か道具で「状態不明」にすると、その仕事は勝手に再実行されずに隔離され、停止を確認したときだけ積み直せます（まだ作業中と確認できれば、同じ実行のまま続けられます）。
@@ -60,7 +60,7 @@
 
 ### dots が MCP で依頼を受け取る
 
-1. dots 用に独立したリモート MCP 接続を作り、自分の看板の `https://board.example.com/board/mcp` を登録します。OAuth の本人確認後に「dots の担当として許可する」を選びます。接続先のツールを更新し、`board_my_work`・`board_accept_handoff`・`board_complete_handoff` が表示されることを確認します。
+1. dots 用に独立したリモート MCP 接続を作り、自分の看板の `https://board.example.com/board/mcp` を登録します。OAuth の本人確認後の許可画面で「dots の担当」を選び、「許可する」を押します（ChatGPT から開くと最初から選ばれています）。接続先のツールを更新し、`board_my_work`・`board_accept_handoff`・`board_complete_handoff` が表示されることを確認します。
 2. 看板で予定の仕事を選び、行き先を「dots」にして「任せる」を押します。dots が MCP の `board_my_work` を呼ぶと、その担当分を取得できます。空または一時停止なら新しい仕事を始めません。
 3. dots は `item_id` と `request_id` で受け付け、返された `generation` を使って同じ依頼に結果を返します。長い作業では `board_heartbeat_handoff` で実行を更新します。看板で受付と完了、結果の本文を確認できます。
 
@@ -70,7 +70,7 @@
 
 Claude と Claude Duet は、Claude のアカウントにつないだアプリ（コネクタ）が共通です。看板の接続も 1 つで両方から使います。
 
-1. Claude のコネクタの設定で、自分の看板の `https://board.example.com/board/mcp` をカスタムコネクタとして登録します（登録済みなら接続し直します）。OAuth の本人確認後に「Claude・Duet の担当として許可する」を選びます。看板全体を読み書きできる点は通常の接続と同じで、Claude と Duet のどちらからの操作も `duet` として記録されます。同じ app の通常の接続は、この許可で置き換わります。
+1. Claude のコネクタの設定で、自分の看板の `https://board.example.com/board/mcp` をカスタムコネクタとして登録します（登録済みなら接続し直します）。OAuth の本人確認後の許可画面では「Claude・Duet の担当」が最初から選ばれているので、「許可する」を押します。看板全体を読み書きできる点は通常の接続と同じで、Claude と Duet のどちらからの操作も `duet` として記録されます。同じ app の通常の接続は、この許可で置き換わります。
 2. 看板で予定の仕事を選び、行き先を「Claude Duet」にして「任せる」を押します。Duet が MCP の `board_my_work` を呼ぶと、その担当分を取得できます。
 3. Duet は dots と同じく `item_id` と `request_id` で受け付け、返された `generation` を使って同じ依頼に結果を返します。
 

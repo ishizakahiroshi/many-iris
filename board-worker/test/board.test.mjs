@@ -358,27 +358,36 @@ async function main() {
     const text = await res.text();
     return { res, text, handle: /name="handle" value="([^"]+)"/.exec(text)?.[1] ?? "", cookie: cookiesOf(res) };
   }
-  const answer = (c, decision, headers = asOwner()) => fetch(`${base}/authorize`, { method: "POST", redirect: "manual",
+  // choice: a role ("board", "dots", "duet") approves with that role, "deny"
+  // declines, and "" approves without choosing a role.
+  const answer = (c, choice, headers = asOwner()) => fetch(`${base}/authorize`, { method: "POST", redirect: "manual",
     headers: { ...headers, "content-type": "application/x-www-form-urlencoded", cookie: c.cookie },
-    body: new URLSearchParams({ handle: c.handle, decision }) });
+    body: new URLSearchParams(choice === "deny" ? { handle: c.handle, decision: "deny" }
+      : { handle: c.handle, decision: "approve", ...(choice ? { role: choice } : {}) }) });
 
   let page1 = await consent("s1");
   const csp = page1.res.headers.get("content-security-policy") ?? "";
   check("consent page for the owner", page1.res.status === 200 && page1.handle.length > 0 && page1.text.includes("client.example.com"));
   check("consent page escapes the client's name", page1.text.includes("Test &#60;App&#62;") && !page1.text.includes("Test <App>"));
   check("consent page names the actor", page1.text.includes("oauth-test-app"));
-  check("the owner can consent specifically to the dots role", page1.text.includes('name="decision" value="approve-dots"'));
-  check("the owner can consent specifically to the Claude Duet role", page1.text.includes('name="decision" value="approve-duet"'));
+  check("the consent page offers every role as one required choice",
+    ["board", "dots", "duet"].every((role) => page1.text.includes(`name="role" value="${role}" required`)));
+  check("an app without a verified domain starts with no role selected", !page1.text.includes(" checked"));
+  check("the consent page has two buttons and declining needs no role",
+    page1.text.includes('name="decision" value="approve"') && page1.text.includes('name="decision" value="deny" formnovalidate') &&
+    !page1.text.includes("approve-dots") && !page1.text.includes("approve-duet"));
   check("consent page has no scripts and posts only here and to the client",
     csp.includes("default-src 'none'") && csp.includes("form-action 'self' https://client.example.com") && csp.includes("frame-ancestors 'none'"), csp);
-  check("approval without Access is refused", (await answer(page1, "approve", {})).status === 401);
+  check("approval without Access is refused", (await answer(page1, "board", {})).status === 401);
+  check("approval without a role is refused", (await answer(page1, "")).status === 400);
 
-  r = await answer(page1, "approve");
+  // The refused attempt did not use the consent: the same page still approves.
+  r = await answer(page1, "board");
   const back = new URL(r.headers.get("location") ?? "about:blank");
   check("approval returns a code to the client",
     r.status === 302 && back.origin + back.pathname === redirectUri && back.searchParams.get("state") === "s1" &&
     back.searchParams.get("iss") === base && (back.searchParams.get("code") ?? "").length > 0, String(back));
-  check("the consent form works once", (await answer(page1, "approve")).status === 400);
+  check("the consent form works once", (await answer(page1, "board")).status === 400);
 
   const tokenRequest = (params) => fetch(`${base}/oauth/token`, { method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(params) });
@@ -386,7 +395,7 @@ async function main() {
     client_id: client.client_id, resource };
   check("a code without its PKCE verifier gets no token", (await tokenRequest(grant)).status === 400);
   page1 = await consent("s2");
-  r = await answer(page1, "approve");
+  r = await answer(page1, "board");
   const code2 = new URL(r.headers.get("location") ?? "about:blank").searchParams.get("code");
   r = await tokenRequest({ ...grant, code: code2, code_verifier: verifier });
   const tokens = await r.json();
@@ -406,13 +415,13 @@ async function main() {
   check("a replayed code revokes the tokens it gave",
     (await mcpRaw(tokens.access_token, { jsonrpc: "2.0", id: 1, method: "ping", params: {} })).status === 401);
 
-  async function newGrant(decision = "approve") {
-    const auth = await answer(await consent("confirmation"), decision);
+  async function newGrant(role = "board") {
+    const auth = await answer(await consent("confirmation"), role);
     const value = new URL(auth.headers.get("location")).searchParams.get("code");
     return (await tokenRequest({ ...grant, code: value, code_verifier: verifier })).json();
   }
   const ordinaryGrant = await newGrant();
-  const dotsGrant = await newGrant("approve-dots");
+  const dotsGrant = await newGrant("dots");
   const dotsRefresh = await (await tokenRequest({ grant_type: "refresh_token", refresh_token: dotsGrant.refresh_token, client_id: client.client_id, resource })).json();
   const dotsToken = dotsRefresh.access_token;
   const dotsTools = (await rpc(dotsToken, "tools/list")).body.result?.tools.map(t => t.name) ?? [];
@@ -432,7 +441,7 @@ async function main() {
     code(await call(betaGrant.access_token, "iris_confirmation_status", consentRequest)) === "NOT_FOUND");
   // Claude and Claude Duet share one connection: the Duet role keeps the
   // whole board, writes as "duet", and replaces the ordinary grant.
-  const duetGrant = await newGrant("approve-duet");
+  const duetGrant = await newGrant("duet");
   const duetToken = duetGrant.access_token;
   const duetTools = (await rpc(duetToken, "tools/list")).body.result?.tools.map(t => t.name) ?? [];
   check("the Duet grant keeps the whole board and can take its own work",
