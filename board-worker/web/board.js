@@ -13,6 +13,7 @@ import { mountConfirmations } from './confirmations.js';
   const identityWait = h => h?.identity_reply_via
     ? h.to + ' が依頼元の本人確認待ち。持ち主が' + (h.identity_reply_via === 'slack' ? ' Slack ' : '担当との会話') + 'で返信してください。' : '';
   const workMark = (item) => {
+    if (item.routine) return '繰り返し';
     if (item.handoff && item.handoff.state === 'requested' && item.handoff.to === 'hold') return '任せた・保留中';
     if (identityWait(item.handoff)) return '本人確認待ち';
     if (item.handoff?.requester_declined_at) return '受付条件により見送り';
@@ -343,6 +344,39 @@ import { mountConfirmations } from './confirmations.js';
     row.append(status);
     return row;
   }
+  // 繰り返す仕事: weekdays and a time in Japan time (the board's routine.ts).
+  // Each due time puts that day's run under the card and hands it over.
+  const dayNames = ['日', '月', '火', '水', '木', '金', '土'];
+  const dayOrder = [1, 2, 3, 4, 5, 6, 0];
+  const slotTime = new Intl.DateTimeFormat('ja-JP', { timeZone: 'Asia/Tokyo', month: 'numeric', day: 'numeric', weekday: 'short', hour: 'numeric', minute: '2-digit' });
+  function repeatDays(days) {
+    if (days.length === 7) return '毎日';
+    if (days.length === 5 && [1, 2, 3, 4, 5].every((d) => days.includes(d))) return '平日';
+    return '毎週 ' + dayOrder.filter((d) => days.includes(d)).map((d) => dayNames[d]).join('・');
+  }
+  function routineLine(item) {
+    const r = item.routine;
+    const parts = ['繰り返し：' + repeatDays(r.days) + ' ' + r.time.replace(/^0/, '') + '（日本時間）', '行き先 ' + targetLabel(r.to)];
+    if (r.ended) parts.push('畳んだので終わりました');
+    else if (r.paused) parts.push('止めています');
+    else if (Number.isFinite(r.next_at)) parts.push((r.next_at <= Date.now() ? 'まもなく作ります：' : '次の回 ') + slotTime.format(r.next_at));
+    return el('p', 'board-wait', parts.join(' ／ '));
+  }
+  function routineControl(item) {
+    const row = el('div', 'board-order');
+    const status = el('span', 'board-write-status');
+    status.setAttribute('role', 'status');
+    const paused = item.routine.paused;
+    const button = el('button', 'quiet', paused ? '再開する' : '止める');
+    button.type = 'button';
+    button.setAttribute('aria-label', '「' + short(item.title) + '」の繰り返しを' + (paused ? '次の回から再開する' : '止める'));
+    button.addEventListener('click', async () => {
+      const done = await write({ op: 'routine', item_id: item.item_id, paused: !paused }, status, button);
+      if (done) load(true);
+    });
+    row.append(button, el('span', 'board-write-note', paused ? '再開すると、止めていた間の回は作らず、次の回から作ります。' : 'やめるときは、このカードを畳みます。'), status);
+    return row;
+  }
   function addControl(project, peers) {
     const box = el('div', 'board-add');
     box.append(el('h3', null, '仕事を積む'));
@@ -395,8 +429,46 @@ import { mountConfirmations } from './confirmations.js';
     title.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.isComposing) send(false); });
     const how = el('div', 'board-write-row');
     how.append(el('span', 'board-write-note', '行き先'), to, ask, talk, button);
+    // 繰り返す: the same title, 入れる先 and 行き先, reserved for weekdays at one time.
+    const repeat = el('details', 'board-repeat');
+    repeat.append(el('summary', null, '繰り返す（曜日と時刻）'));
+    const dayBox = el('div', 'board-repeat-days');
+    const dayInputs = dayOrder.map((d) => {
+      const label = el('label');
+      const input = el('input');
+      input.type = 'checkbox';
+      input.value = String(d);
+      label.append(input, el('span', null, dayNames[d]));
+      dayBox.append(label);
+      return input;
+    });
+    const time = el('input');
+    time.type = 'time';
+    time.value = '09:00';
+    time.setAttribute('aria-label', '繰り返す時刻（日本時間）');
+    const reserve = el('button', 'quiet', '繰り返しで積む');
+    reserve.type = 'button';
+    reserve.setAttribute('aria-label', '選んだ曜日のこの時刻ごとに、この仕事を積んで行き先へ任せる');
+    reserve.addEventListener('click', async () => {
+      const text = title.value.trim();
+      const days = dayInputs.filter((input) => input.checked).map((input) => Number(input.value));
+      if (!text) { status.textContent = '題名を入れてください。'; return; }
+      if (!days.length) { status.textContent = '曜日を 1 つ以上選んでください。'; return; }
+      if (!/^\d{2}:\d{2}$/.test(time.value)) { status.textContent = '時刻を入れてください。'; return; }
+      const now = new Date();
+      const day = String(now.getFullYear()) + String(now.getMonth() + 1).padStart(2, '0') + String(now.getDate()).padStart(2, '0');
+      const body = { op: 'add', project, title: text, day, repeat: { days, time: time.value } };
+      if (select.value) body.parent_id = select.value;
+      if (to.value) body.to = to.value;
+      const added = await write(body, status, reserve);
+      if (added) load(true);
+    });
+    const slotRow = el('div', 'board-write-row');
+    slotRow.append(el('span', 'board-write-note', '時刻（日本時間）'), time, reserve);
+    repeat.append(dayBox, slotRow, el('p', 'board-hint',
+      '選んだ曜日のこの時刻ごとに、その回の仕事をこのカードの下に積んで、上の「行き先」へ任せます。前の回が終わっていない日は作りません。止める・再開はできたカードから、やめるときはカードを畳みます。'));
     row.append(title, select);
-    box.append(row, how, status);
+    box.append(row, how, repeat, status);
     return box;
   }
   // The owner's order for おまかせ (the board's own data: the Rust board has
@@ -628,8 +700,9 @@ import { mountConfirmations } from './confirmations.js';
     if ($('board-pause').querySelector('details[open]')) return true;
     const host = $('board-projects');
     if (host.contains(document.activeElement) && ['INPUT', 'SELECT'].includes(document.activeElement.tagName)) return true;
-    if (host.querySelector('details.board-write[open]')) return true;
-    return [...host.querySelectorAll('.board-add input')].some((input) => input.value !== '');
+    if (host.querySelector('details.board-write[open], details.board-repeat[open]')) return true;
+    // Only typed titles: the 繰り返す time and weekday boxes always carry a value.
+    return [...host.querySelectorAll('.board-add input[type="text"]')].some((input) => input.value !== '');
   }
   // What the taker said it ran with (#46 Q8): name and the commit's first 7 characters.
   function versionsLine(versions) {
@@ -709,6 +782,10 @@ import { mountConfirmations } from './confirmations.js';
     meta.append(el('span', null, '更新：' + when(item.updated_at) + ' / ' + item.updated_by));
     if (item.source_ref) { const s = el('span', null, '原本：'); s.append(sourceNode(item.source_ref)); meta.append(s); }
     box.append(meta);
+    if (item.routine) {
+      box.append(routineLine(item));
+      if (canWrite && !item.routine.ended) box.append(routineControl(item));
+    }
     const h = item.handoff;
     if (identityWait(h)) box.append(el('p', 'board-wait', identityWait(h)));
     else if (h?.state === 'requested' && !h.requester_declined_at) {

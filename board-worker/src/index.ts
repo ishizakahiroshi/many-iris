@@ -326,6 +326,12 @@ export class BoardStore extends DurableObject<Env> {
     this.pokeWatchers();
     return result;
   }
+  /** The cron's pass over 繰り返す仕事 (Store.runRoutines): runs that are due are made as the owner reserved them. */
+  async runRoutines(): Promise<Record<string, unknown>> {
+    const result = guarded(() => this.store.runRoutines(OWNER_ACTOR, newBacklogId));
+    this.pokeWatchers();
+    return result;
+  }
   /** The dispatcher's reads and marks (see the scheduled handler). */
   async pendingHandoffs(): Promise<Record<string, unknown>> {
     return guarded(() => this.store.pendingHandoffs());
@@ -889,6 +895,8 @@ export default {
 
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     if (env.PUSH_VAPID_JWK) ctx.waitUntil(boardStub(env).drainPush());
-    ctx.waitUntil(runDispatcher(dispatcherDeps(env)));
+    // Due 繰り返す仕事 first, so a run handed to the board's choice is routed in
+    // this same tick. A failed routine pass must not hold the dispatcher back.
+    ctx.waitUntil(boardStub(env).runRoutines().catch(() => null).then(() => runDispatcher(dispatcherDeps(env))));
   },
 } satisfies ExportedHandler<Env>;

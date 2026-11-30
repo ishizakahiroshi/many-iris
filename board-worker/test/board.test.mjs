@@ -1414,6 +1414,29 @@ check("the chat page is served", chatPage.status === 200 && (await chatPage.text
 
   await testInteractiveClaims(ownerPost, target.item_id);
   await checkImprovements({ base, asOwner, reviewKey, check });
+  await testRoutines(ownerPost, jar);
+}
+
+// 繰り返す仕事 on the real Worker: the page reserves a piece of work for weekdays
+// at a time (Japan time). A run is made only for a slot after the reservation,
+// so the cron right after reserving makes none (test/routine.test.mjs makes runs
+// with a chosen clock).
+async function testRoutines(ownerPost, jar) {
+  const reserved = await (await ownerPost({ op: "add", project: "demo", title: "毎週の更新調査", repeat: { days: [1], time: "09:00" }, to: "vps-claude" })).json();
+  const id = reserved.item?.item_id;
+  check("the owner reserves a repeated piece of work",
+    reserved.ok === true && reserved.item?.state === "in_progress" && reserved.routine?.to === "vps-claude" && reserved.routine?.next_at > Date.now(), JSON.stringify(reserved));
+  const card = async () => (await (await fetch(`${base}/api/board`, { headers: jar })).json()).items.find((i) => i.item_id === id);
+  const shown = (await card())?.routine;
+  check("the page shows the routine on its card", JSON.stringify(shown?.days) === "[1]" && shown?.time === "09:00" && shown?.paused === false, JSON.stringify(shown));
+  check("a repeat needs at least one weekday",
+    (await ownerPost({ op: "add", project: "demo", title: "x", repeat: { days: [], time: "09:00" } })).status === 400);
+  check("the cron runs with a routine on the board", (await fetch(`${base}/__scheduled?cron=*/10+*+*+*+*`)).ok);
+  await new Promise((r) => setTimeout(r, 1000));
+  check("no run is made right after reserving", !(await call(K.alpha, "board_list", { since_seq: 999999 })).items.some((i) => i.parent_id === id));
+  check("the owner stops the routine", (await ownerPost({ op: "routine", item_id: id, paused: true })).ok &&
+    (await card())?.routine?.paused === true && (await card())?.routine?.next_at === null);
+  check("the owner resumes it", (await ownerPost({ op: "routine", item_id: id, paused: false })).ok && (await card())?.routine?.paused === false);
 }
 
 async function testInteractiveClaims(ownerPost, outsideItemId) {

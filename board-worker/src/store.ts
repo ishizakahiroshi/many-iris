@@ -21,6 +21,7 @@ import {
 import {
   STATUS_ONLY_COMPLETION, STATUS_ONLY_PROGRESS, statusOnlyActors, type StatusOnlyEntry,
 } from "./status-only";
+import { latestSlot, nextSlot, parseRepeat, repeatView, slotDay, slotLabel, type Repeat } from "./routine";
 
 export interface Limits {
   items: number;
@@ -164,6 +165,23 @@ const CHAT_SCHEMA = [
   )`,
   `CREATE INDEX IF NOT EXISTS chat_attachments_item ON chat_attachments(item_id, seq)`,
 ];
+/** 繰り返す仕事 (routine.ts): one row per reserved piece of work, keyed by its
+ * card. Only the owner's page writes the reservation. Each due slot makes one
+ * run under the card and hands it over (Store.runRoutines); `last_slot` is the
+ * slot last made or skipped, so a slot is never made twice. A slot before
+ * `active_since` (when the routine was made or resumed) is never made. The
+ * routine ends when its card is folded (done or stopped). */
+const ROUTINE_SCHEMA = `CREATE TABLE IF NOT EXISTS routines(
+  item_id TEXT PRIMARY KEY REFERENCES board_items(item_id),
+  days INTEGER NOT NULL,
+  minute INTEGER NOT NULL,
+  target TEXT,
+  paused INTEGER NOT NULL DEFAULT 0,
+  active_since INTEGER NOT NULL,
+  last_slot INTEGER,
+  last_run TEXT,
+  updated_at INTEGER NOT NULL
+)`;
 /** The longest message in a conversation (characters). */
 export const CHAT_TEXT_MAX = 20000;
 /** Who can be talked to: the server's workers (owner decision 2026-11-21). */
@@ -224,6 +242,26 @@ function rowItem(r: Row, prefix = ""): Item {
   };
 }
 
+/** A routine's latest slot when it is due and not spent yet (see ROUTINE_SCHEMA), else null. */
+function dueSlot(r: Row, repeat: Repeat, now: number): number | null {
+  const slot = latestSlot(repeat, now);
+  if (slot === null || slot < num(r.active_since) || (r.last_slot !== null && slot <= num(r.last_slot))) return null;
+  return slot;
+}
+/** A routines row (joined with its card's state as item_state) as the page shows it.
+ * `next_at`: the slot the next cron pass makes — a due one first — or null while
+ * the routine is stopped or has ended (its card folded). */
+function routineOf(r: Row, now: number): Record<string, unknown> {
+  const repeat: Repeat = { days: num(r.days), minute: num(r.minute) };
+  const ended = r.item_state === "done" || r.item_state === "stopped";
+  const paused = num(r.paused) === 1;
+  return {
+    ...repeatView(repeat), to: strOrNull(r.target), paused, ended,
+    next_at: paused || ended ? null : dueSlot(r, repeat, now) ?? nextSlot(repeat, Math.max(now, num(r.active_since) - 1)),
+    last_run: strOrNull(r.last_run),
+  };
+}
+
 export class Store {
   /** project -> its status-only takers (#50). From the Worker's environment, never from a request. */
   private statusOnlyMap: Map<string, Set<string>>;
@@ -255,6 +293,7 @@ export class Store {
     }
     for (const statement of SCHEMA) this.sql.exec(statement);
     for (const statement of CHAT_SCHEMA) this.sql.exec(statement);
+    this.sql.exec(ROUTINE_SCHEMA);
     try { this.sql.exec("SELECT context_confirmed FROM chat_messages LIMIT 0"); } catch {
       this.sql.exec("ALTER TABLE chat_messages ADD COLUMN context_confirmed INTEGER NOT NULL DEFAULT 0");
     }
@@ -318,7 +357,7 @@ export class Store {
     // each look read the whole item table (issue #38).
     this.sql.exec("CREATE INDEX IF NOT EXISTS board_items_handoff ON board_items(handoff_state)");
     this.initCounts();
-    // The snapshot covers items, events and the chat summary. Presence and
+    // The snapshot covers items, events, the chat summary and the routines. Presence and
     // owner settings are cheap live fields, independent of this revision.
     this.sql.exec("CREATE TABLE IF NOT EXISTS page_revision(id INTEGER PRIMARY KEY CHECK(id=1), epoch TEXT NOT NULL, version INTEGER NOT NULL)");
     this.sql.exec("INSERT OR IGNORE INTO page_revision VALUES(1,lower(hex(randomblob(16))),0)");
@@ -326,6 +365,7 @@ export class Store {
       ["board_items", ["INSERT", "UPDATE"]],
       ["board_events", ["INSERT"]],
       ["chat_messages", ["INSERT", "UPDATE", "DELETE"]],
+      ["routines", ["INSERT", "UPDATE", "DELETE"]],
     ] as const) {
       for (const op of operations) this.sql.exec(`CREATE TRIGGER IF NOT EXISTS page_${table}_${op} AFTER ${op} ON ${table}
         BEGIN UPDATE page_revision SET version=version+1 WHERE id=1; END`);
@@ -1908,11 +1948,16 @@ export class Store {
       notes.set(str(r.item_id), { seq: num(r.seq), at: num(r.at), actor: str(r.actor), kind: str(r.kind), text: str(r.text), ref: strOrNull(r.ref) });
     }
     const chats = this.chatSummary();
+    const routines = new Map<string, Record<string, unknown>>();
+    for (const r of this.sql.exec("SELECT r.*,i.state AS item_state FROM routines r JOIN board_items i ON i.item_id=r.item_id").toArray() as Row[])
+      routines.set(str(r.item_id), routineOf(r, now));
     const items = pageItems.map((item) => {
       const note = notes.get(item.item_id);
       const withNote = note ? { ...item, last_note: note } : item;
       const chat = chats.get(item.item_id);
-      return chat ? { ...withNote, chat } : withNote;
+      const withChat = chat ? { ...withNote, chat } : withNote;
+      const routine = routines.get(item.item_id);
+      return routine ? { ...withChat, routine } : withChat;
     });
     return { ...data, items, ...live };
   }
@@ -2149,10 +2194,15 @@ export class Store {
       });
     }
     if (op === "add") {
-      onlyKeys(obj, ["op", "project", "title", "parent_id", "day", "new_repository"]);
+      onlyKeys(obj, ["op", "project", "title", "parent_id", "day", "new_repository", "repeat", "to"]);
       const project = requiredStr(obj, "project");
       const title = requiredStr(obj, "title");
       const parentId = optionalStr(obj, "parent_id");
+      // 繰り返す (routine.ts): {repeat: {days, time}, to?} makes the card a
+      // reservation; each due slot puts a run under it (runRoutines).
+      const repeat = has(obj, "repeat") ? parseRepeat(obj.repeat) : null;
+      if (repeat === null && has(obj, "to")) throw invalid("to goes with repeat; a single piece of work is handed over with hand");
+      if (repeat !== null && has(obj, "new_repository")) throw invalid("A repeat is made in a project on the board");
       // The owner's chat can start work in a repository not yet on the board.
       // Ordinary board additions still refer to an existing project.
       const newRepository = obj.new_repository === true;
@@ -2169,7 +2219,43 @@ export class Store {
       const day = optionalStr(obj, "day");
       const args: Record<string, unknown> = { item_id: newId(day), project, kind: "task", title, state: "planned", expected_revision: 0 };
       if (parentId !== null) args.parent_id = parentId;
-      return this.upsertItem(actor, args);
+      if (repeat === null) return this.upsertItem(actor, args);
+      const to = handoffTarget(obj);
+      this.checkScope(project, to);
+      // The card of a running routine is in progress; folding it (close) ends the routine.
+      return this.tx(() => {
+        const made = this.upsertItem(actor, { ...args, state: "in_progress" });
+        const now = Date.now();
+        this.sql.exec(
+          "INSERT INTO routines(item_id,days,minute,target,paused,active_since,last_slot,last_run,updated_at) VALUES(?,?,?,?,0,?,NULL,NULL,?)",
+          made.item.item_id, repeat.days, repeat.minute, to, now, now,
+        );
+        const view = repeatView(repeat);
+        this.insertEvent(made.item.item_id, now, actor, "note",
+          `routine: weekdays ${view.days.join(",")} at ${view.time} Japan time, handed ${to === null ? "to the board's choice" : `to ${to}`}`, null);
+        return { ...made, routine: this.routineView(made.item.item_id, now) };
+      });
+    }
+    if (op === "routine") {
+      // {op:"routine", item_id, paused}: 止める / 再開する a 繰り返す仕事.
+      // Resuming starts from the next slot: slots missed while stopped are not made.
+      onlyKeys(obj, ["op", "item_id", "paused"]);
+      const itemId = requiredStr(obj, "item_id");
+      if (typeof obj.paused !== "boolean") throw invalid("paused must be true or false");
+      const paused = obj.paused;
+      return this.tx(() => {
+        const rows = this.sql.exec("SELECT paused FROM routines WHERE item_id=?", itemId).toArray() as Row[];
+        const item = this.loadItem(itemId);
+        if (!rows.length || item === null) throw new BoardError("NOT_FOUND", "No such routine");
+        if (item.state === "done" || item.state === "stopped")
+          throw new BoardError("FORBIDDEN", "The routine's card is folded: the routine has ended");
+        const now = Date.now();
+        if ((num(rows[0].paused) === 1) === paused) return { ok: true, changed: false, routine: this.routineView(itemId, now) };
+        if (paused) this.sql.exec("UPDATE routines SET paused=1,updated_at=? WHERE item_id=?", now, itemId);
+        else this.sql.exec("UPDATE routines SET paused=0,active_since=?,updated_at=? WHERE item_id=?", now, now, itemId);
+        this.insertEvent(itemId, now, actor, "note", paused ? "routine paused" : "routine resumed from its next slot", null);
+        return { ok: true, changed: true, routine: this.routineView(itemId, now) };
+      });
     }
     if (op === "attach") {
       onlyKeys(obj, ["op", "item_id", "parent_id", "expected_revision"]);
@@ -2220,7 +2306,82 @@ export class Store {
         throw new BoardError("FORBIDDEN", "Only work (kind task) can be closed from the page");
       return this.closeItem(actor, closeArgs);
     }
-    throw invalid("op must be add, attach, move, hand, continue, route, take_back, order, chat_send, pause, scope, mark_unknown, release, resume or close");
+    throw invalid("op must be add, attach, move, hand, continue, route, take_back, order, chat_send, pause, scope, routine, mark_unknown, release, resume or close");
+  }
+
+  /** One routine as the page shows it (see routineOf), or null. */
+  private routineView(itemId: string, now: number): Record<string, unknown> | null {
+    const rows = this.sql.exec(
+      "SELECT r.*,i.state AS item_state FROM routines r JOIN board_items i ON i.item_id=r.item_id WHERE r.item_id=?", itemId,
+    ).toArray() as Row[];
+    return rows.length ? routineOf(rows[0], now) : null;
+  }
+
+  /**
+   * The cron's pass over 繰り返す仕事: for each running routine whose latest
+   * slot is due and not spent yet, make that one run — never a backlog of
+   * missed slots. The run is a piece of work under the routine's card, handed
+   * over at once as the owner's page does for "continue", because the owner
+   * reserved it on the page: `actor` is the page's writer name, so takers that
+   * only run the owner's requests take it. A due slot is skipped, with a note
+   * on the card, while everything is stopped (全部止める) or while the
+   * previous run is still open.
+   */
+  runRoutines(actor: string, newId: (day: string | null, prefix?: string) => string, now = Date.now()): Record<string, unknown> {
+    const rows = this.sql.exec(
+      `SELECT r.*,i.state AS item_state FROM routines r JOIN board_items i ON i.item_id=r.item_id
+       WHERE r.paused=0 AND i.state NOT IN ('done','stopped')`,
+    ).toArray() as Row[];
+    let made = 0;
+    let skipped = 0;
+    for (const r of rows) {
+      const slot = dueSlot(r, { days: num(r.days), minute: num(r.minute) }, now);
+      if (slot === null) continue;
+      if (this.runRoutineSlot(actor, str(r.item_id), slot, now, newId)) made++;
+      else skipped++;
+    }
+    return { ok: true, made, skipped };
+  }
+
+  /** Makes (true) or skips (false) one due slot of one routine. Either way the slot is spent. */
+  private runRoutineSlot(actor: string, itemId: string, slot: number, now: number, newId: (day: string | null, prefix?: string) => string): boolean {
+    const label = slotLabel(slot);
+    const spend = (text: string, run: string | null) => {
+      this.sql.exec("UPDATE routines SET last_slot=?,last_run=COALESCE(?,last_run),updated_at=? WHERE item_id=?", slot, run, now, itemId);
+      this.insertEvent(itemId, now, actor, "note", text, null);
+    };
+    try {
+      return this.tx(() => {
+        const parent = this.loadItem(itemId) as Item;
+        const r = this.sql.exec("SELECT target,last_run FROM routines WHERE item_id=?", itemId).one() as Row;
+        if (this.pauseState().paused) {
+          spend(`routine run ${label} not made: everything is stopped (全部止める)`, null);
+          return false;
+        }
+        const previous = r.last_run === null ? null : this.loadHandoff(str(r.last_run));
+        if (previous !== null && ["requested", "accepted", "unknown"].includes(String(previous.state))) {
+          spend(`routine run ${label} not made: the previous run ${String(previous.request_id)} is still open`, null);
+          return false;
+        }
+        const suffix = `（${label} の回）`;
+        const title = [...parent.title].slice(0, 200 - [...suffix].length).join("") + suffix;
+        const day = slotDay(slot);
+        const run = this.upsertItem(actor, {
+          item_id: newId(day), project: parent.project, kind: "task", title, state: "planned", parent_id: itemId, expected_revision: 0,
+        }).item;
+        const to = strOrNull(r.target);
+        this.handOver(actor, run, day, to, newId);
+        spend(`routine run ${label}: ${run.item_id} ${handedText(String(this.loadHandoff(run.item_id)?.request_id), to)}`, run.item_id);
+        return true;
+      });
+    } catch (e) {
+      // Refused (the board is full, the project became 手元だけ for this
+      // destination, ...): the slot is spent with the reason, so the next
+      // tick does not try the same slot again.
+      if (!(e instanceof BoardError)) throw e;
+      this.tx(() => spend(`routine run ${label} not made: ${e.code}`, null));
+      return false;
+    }
   }
 
   /** All items of the project (or of every project), each with its latest

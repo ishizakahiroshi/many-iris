@@ -32,6 +32,12 @@
 .board-write-row input,.board-write-row select{font:inherit;font-size:.85rem;padding:7px 9px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);min-width:0;max-width:100%}
 .board-write-row input{flex:1 1 260px}
 .board-write-row select{flex:0 1 300px}
+.board-repeat{margin-top:6px}
+.board-repeat>summary{cursor:pointer;font-size:.85rem;min-height:44px;display:flex;align-items:center}
+.board-repeat-days{display:flex;flex-wrap:wrap;gap:6px}
+.board-repeat-days label{display:inline-flex;align-items:center;gap:4px;min-height:44px;padding:0 10px;border:1px solid var(--line);border-radius:8px;font-size:.85rem}
+.board-repeat .board-write-row input[type="time"]{flex:0 0 auto}
+.board-repeat .board-hint{margin:6px 0 0}
 .board-write-status{font-size:.78rem;color:var(--warn);flex-basis:100%}
 .board-write-status:empty{display:none}
 .board-order{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px}
