@@ -30,7 +30,7 @@
   let chatTimer = null;
   let busy = false;
   let chosenPartner = null; // the partner the owner picked in the open conversation (kept across the 8-second refresh)
-  let pending = [];       // attachments uploaded for the next message: {id, name, bytes, chars}
+  let pending = [];       // attachments uploaded for the next message: {id, itemId, name, bytes, chars}
   let uploading = 0;
   // The new chat has no conversation yet, so its attachments wait here (not uploaded)
   // until the work is made and handed over: {key, name, text, bytes, chars}.
@@ -262,7 +262,11 @@
       else $('chat-state').textContent = response.status === 401 ? 'ログインが切れています。このページを開き直してください。' : '会話を読めませんでした。';
     } catch {
       $('chat-state').textContent = '接続できません。通信を確かめてください。';
-    } finally { busy = false; }
+    } finally {
+      busy = false;
+      // The owner moved to another conversation while this one loaded: load that one now.
+      if (id !== current) refreshConversation();
+    }
   }
 
   // --- which view: the hash names the open conversation
@@ -286,6 +290,12 @@
       renderList();
       if (!touch.matches) $('chat-start-text').focus();
       return;
+    }
+    if (id !== current) {
+      // Until the new conversation is read, nothing is sent with the last one's partner and state.
+      shown = null;
+      $('chat-text').disabled = true;
+      $('chat-send').disabled = true;
     }
     current = id;
     $('chat-start').hidden = true;
@@ -383,18 +393,20 @@
     list.hidden = !pending.length;
     freshId = null;
   }
-  const takeBack = (id) => fetch('/api/board/attachment?item_id=' + encodeURIComponent(current) + '&id=' + encodeURIComponent(id), { method: 'DELETE' }).catch(() => {});
+  // Takes an unsent attachment back from the conversation it was stored on.
+  const takeBack = (itemId, id) => fetch('/api/board/attachment?item_id=' + encodeURIComponent(itemId) + '&id=' + encodeURIComponent(id), { method: 'DELETE' }).catch(() => {});
   function dropPending(id) {
-    for (const a of pending) if (a.id === id) forget(a);
+    const dropped = pending.filter((a) => a.id === id);
+    for (const a of dropped) forget(a);
     pending = pending.filter((a) => a.id !== id);
     renderPending();
-    if (current) takeBack(id);
+    for (const a of dropped) takeBack(a.itemId, a.id);
   }
   // Unsent attachments of the conversation being left are taken back (best effort).
   function discardPending() {
     const left = pending;
     pending = [];
-    for (const a of left) { forget(a); if (current) takeBack(a.id); }
+    for (const a of left) { forget(a); takeBack(a.itemId, a.id); }
     renderPending();
   }
   // Stores one attachment on a conversation. {ok, attachment} or {ok:false, text}.
@@ -422,18 +434,26 @@
     uploading += 1;
     $('chat-send').disabled = true;
     status.textContent = '添付を保管しています…';
+    const itemId = current;
     try {
-      const stored = await upload(current, file);
+      const stored = await upload(itemId, file);
       if (!stored.ok) { status.textContent = stored.text; forget(file); return false; }
       const a = stored.attachment;
-      pending.push({ id: a.id, name: a.name, bytes: a.bytes, chars: a.chars, type: file.type, thumb: file.thumb });
+      if (itemId !== current) {
+        // The owner moved to another conversation while it was stored: it belongs
+        // to the one left, so it is taken back there and the rest are not stored.
+        takeBack(itemId, a.id);
+        forget(file);
+        return false;
+      }
+      pending.push({ id: a.id, itemId, name: a.name, bytes: a.bytes, chars: a.chars, type: file.type, thumb: file.thumb });
       freshId = a.id;
       renderPending();
       status.textContent = '';
       return true;
     } finally {
       uploading -= 1;
-      if (!uploading) $('chat-send').disabled = Boolean(shown && shown.open);
+      if (!uploading) $('chat-send').disabled = !shown || Boolean(shown.open);
     }
   }
 
@@ -619,6 +639,7 @@
       const status = $('chat-status');
       const body = text.value.trim();
       if (uploading) { status.textContent = '添付を保管しています。少し待ってください。'; return; }
+      if (current && !shown) { status.textContent = '会話を読み込んでいます。少し待ってください。'; return; }
       if (!current || (!body && !pending.length)) { status.textContent = '書いてから送ってください。'; return; }
       const reconfirm = !$('chat-reconfirm').hidden;
       if (reconfirm && (!body || !$('chat-context-confirmed').checked)) {

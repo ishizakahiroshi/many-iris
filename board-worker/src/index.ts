@@ -17,7 +17,7 @@ import { ExternalTokenError, OAuthProvider, type OAuthHelpers } from "@cloudflar
 import boardHtml from "../web/board.html";
 import chatHtml from "../web/chat.html";
 import { accessUser, type AccessResult } from "./access";
-import { ATTACHMENT_MAX_BYTES, IMAGE_MAX_BYTES, attachmentKey, cleanName, isImageType, parseText, sliceChars, sniffImage, toBase64 } from "./attachments";
+import { ATTACHMENT_MAX_BYTES, ATTACHMENT_UNSENT_MS, IMAGE_MAX_BYTES, attachmentKey, cleanName, isImageType, parseText, sliceChars, sniffImage, toBase64 } from "./attachments";
 import { DISPATCH_ACTOR, parseTrustedRequesters, runDispatcher, spawnDevinSession, type DispatchDeps } from "./dispatch.ts";
 import { ConfirmationInbox } from "./confirmations";
 import { authenticate } from "./keys";
@@ -48,6 +48,8 @@ export interface Env {
   BOARD_LIMIT_EVENTS?: string;
   /** Test-only override of the handoff lease, in milliseconds. */
   BOARD_LEASE_MS?: string;
+  /** Test-only override of how long an unsent attachment keeps its place, in milliseconds. */
+  BOARD_UNSENT_ATTACHMENT_MS?: string;
   /** Devin API key for the scheduled dispatcher (wrangler secret put DEVIN_API_KEY). */
   DEVIN_API_KEY?: string;
   /** Override of the sessions endpoint (defaults to https://api.devin.ai/v1/sessions).
@@ -75,6 +77,7 @@ function limitsFrom(env: Env): Limits {
     items: pick(env.BOARD_LIMIT_ITEMS, DEFAULT_LIMITS.items),
     events: pick(env.BOARD_LIMIT_EVENTS, DEFAULT_LIMITS.events),
     leaseMs: pick(env.BOARD_LEASE_MS, HANDOFF_LEASE_MS),
+    unsentAttachmentMs: pick(env.BOARD_UNSENT_ATTACHMENT_MS, ATTACHMENT_UNSENT_MS),
   };
 }
 

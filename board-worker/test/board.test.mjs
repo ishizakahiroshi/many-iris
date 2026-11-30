@@ -117,14 +117,16 @@ async function call(token, tool, args) {
 }
 const code = (res) => res?.error?.code ?? res?.rpcError?.code ?? "OK";
 
-function writeTestEnv({ items = 32, events = null } = {}) {
+function writeTestEnv({ items = 32, events = null, unsentMs = null } = {}) {
   // BOARD_LIMIT_ITEMS is a shared budget: every section that adds an item spends
   // it. Raise it together with the limit checks near the end of this file.
   // The last section restarts with room for a few more items and a small
-  // event limit (BOARD_LIMIT_EVENTS).
+  // event limit (BOARD_LIMIT_EVENTS). BOARD_UNSENT_ATTACHMENT_MS shortens how
+  // long an unsent attachment keeps its place (the restart section only).
   writeFileSync(join(temp, "test.env"),
     `BOARD_WRITERS='${JSON.stringify(writers)}'\nACCESS_TEAM_DOMAIN=${team}\nACCESS_AUD=${AUD}\nBOARD_OWNERS=other@example.com, ${OWNER.toUpperCase()}\nBOARD_LIMIT_ITEMS=${items}\nBOARD_LEASE_MS=2000\nBOARD_PUBLIC_ORIGIN=${base}\n` +
-    (events === null ? "" : `BOARD_LIMIT_EVENTS=${events}\n`));
+    (events === null ? "" : `BOARD_LIMIT_EVENTS=${events}\n`) +
+    (unsentMs === null ? "" : `BOARD_UNSENT_ATTACHMENT_MS=${unsentMs}\n`));
 }
 async function main() {
   mkdirSync(temp, { recursive: true });
@@ -1165,7 +1167,7 @@ check("the chat page is served", chatPage.status === 200 && (await chatPage.text
   await call(K.alpha, "iris_request_confirmation", { ...pausePrompt, ...ageRef });
   stop();
   writers.writers.find(w => w.actor === "muse").policy = "restricted";
-  writeTestEnv();
+  writeTestEnv({ unsentMs: 1000 });
   await new Promise((r) => setTimeout(r, 1500));
   ageTestConfirmations(temp, [ageRef.request_id, pauseRef.request_id]);
   await start();
@@ -1179,6 +1181,10 @@ check("the chat page is served", chatPage.status === 200 && (await chatPage.text
     `${JSON.stringify(before)} -> ${JSON.stringify(list.counts)}`);
   const afterRestart = list.items.map((i) => i.item_id);
   check("the order of the pile survives a restart", afterRestart.indexOf("late1") < afterRestart.indexOf("d3"));
+  // The ten unsent attachments above were never sent; once they are older than
+  // the unsent window they no longer hold the conversation's places.
+  const lateUpload = await upload(unsentWork, "late.txt", "x", { ...asOwner(), origin: base });
+  check("unsent attachments past their window free the conversation's places", lateUpload.status === 200, String(lateUpload.status));
 
   // Go past both limits: 100 recent events on the board and 500 compact
   // events per history request. The page's watermark bounds both reads.

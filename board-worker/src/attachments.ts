@@ -16,6 +16,8 @@ export const ATTACHMENT_TOTAL_BYTES = 20 * 1024 * 1024;
 export const ATTACHMENT_MAX_COUNT = 20;
 /** Uploaded but not yet sent (the owner can drop them again). */
 export const ATTACHMENT_MAX_UNSENT = 10;
+/** An upload not sent within this long is forgotten (the page that held it was closed); the R2 lifecycle removes its body. */
+export const ATTACHMENT_UNSENT_MS = 24 * 60 * 60 * 1000;
 /** At most this many attachments on one message. */
 export const ATTACHMENT_PER_MESSAGE = 5;
 /** Kept this long (the R2 lifecycle rule deletes the objects; reads are refused after it too). */

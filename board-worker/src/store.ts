@@ -9,7 +9,7 @@ import {
 } from "./rules";
 import {
   ATTACHMENT_MAX_BYTES, ATTACHMENT_MAX_COUNT, ATTACHMENT_MAX_UNSENT, ATTACHMENT_PER_MESSAGE, ATTACHMENT_TOTAL_BYTES,
-  ATTACHMENT_TTL_MS, IMAGE_MAX_BYTES, READ_MAX_CHARS, isImageType, markerText, validAttachmentId,
+  ATTACHMENT_TTL_MS, ATTACHMENT_UNSENT_MS, IMAGE_MAX_BYTES, READ_MAX_CHARS, isImageType, markerText, validAttachmentId,
 } from "./attachments";
 import { deriveLifecycle, type LifecycleInput } from "./lifecycle";
 import { DISPATCH_DEDUPE_MS, DISPATCH_MAX_PER_REQUEST } from "./dispatch";
@@ -24,6 +24,8 @@ export interface Limits {
   events: number;
   /** Test-only override of the handoff lease (resume.ts HANDOFF_LEASE_MS). */
   leaseMs?: number;
+  /** Test-only override of how long an unsent attachment keeps its place (attachments.ts ATTACHMENT_UNSENT_MS). */
+  unsentAttachmentMs?: number;
 }
 export const DEFAULT_LIMITS: Limits = { items: MAX_ITEMS, events: MAX_EVENTS };
 
@@ -678,13 +680,16 @@ export class Store {
       const item = this.loadItem(itemId);
       if (item === null) throw new BoardError("NOT_FOUND", "No such item");
       if (item.kind !== "task") throw new BoardError("FORBIDDEN", "Only work (kind task) has a conversation");
+      // An upload left unsent past its window (the page that held it was closed
+      // or reloaded, so nobody can send or drop it any more) gives its place back.
+      const at = Date.now();
+      this.sql.exec("DELETE FROM chat_attachments WHERE item_id=? AND seq IS NULL AND at<?", itemId, at - (this.limits.unsentAttachmentMs ?? ATTACHMENT_UNSENT_MS));
       const sums = this.sql.exec(
         "SELECT COUNT(*) AS n, COALESCE(SUM(bytes),0) AS b, COALESCE(SUM(CASE WHEN seq IS NULL THEN 1 ELSE 0 END),0) AS u FROM chat_attachments WHERE item_id=?", itemId,
       ).one() as Row;
       if (num(sums.n) >= ATTACHMENT_MAX_COUNT) throw new BoardError("BOARD_EVENT_LIMIT", "This conversation holds as many attachments as it may");
       if (num(sums.b) + bytes > ATTACHMENT_TOTAL_BYTES) throw new BoardError("BOARD_EVENT_LIMIT", "The attachments of this conversation are full");
       if (num(sums.u) >= ATTACHMENT_MAX_UNSENT) throw new BoardError("BOARD_EVENT_LIMIT", "Too many attachments wait to be sent");
-      const at = Date.now();
       this.sql.exec("INSERT INTO chat_attachments(att_id,item_id,seq,at,name,bytes,chars,head,mime) VALUES(?,?,NULL,?,?,?,?,?,?)", id, itemId, at, name, bytes, chars, head, mime);
       return { ok: true, attachment: { id, name, bytes, chars, head, mime, at } };
     });
