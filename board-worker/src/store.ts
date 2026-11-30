@@ -167,21 +167,34 @@ const CHAT_SCHEMA = [
 ];
 /** 繰り返す仕事 (routine.ts): one row per reserved piece of work, keyed by its
  * card. Only the owner's page writes the reservation. Each due slot makes one
- * run under the card and hands it over (Store.runRoutines); `last_slot` is the
- * slot last made or skipped, so a slot is never made twice. A slot before
- * `active_since` (when the routine was made or resumed) is never made. The
- * routine ends when its card is folded (done or stopped). */
+ * run under the card and hands it over as the owner (Store.runRoutines);
+ * `last_slot` is the slot last made or skipped, so a slot is never made twice.
+ * A slot before `active_since` (when the routine was made or resumed) is never
+ * made.
+ *
+ * Any writer key may edit a card, so the card is not the reservation: `title`
+ * and `project` are the owner's, kept when the routine is made, and every run
+ * is built from them. Otherwise a writer could rename the card and have its
+ * words handed over as the owner's request (takers run only those unattended).
+ * Folding the card (done or stopped, by anyone) sets `ended` for good
+ * (ROUTINE_END), so reopening the card does not restart the routine. */
 const ROUTINE_SCHEMA = `CREATE TABLE IF NOT EXISTS routines(
   item_id TEXT PRIMARY KEY REFERENCES board_items(item_id),
+  project TEXT NOT NULL,
+  title TEXT NOT NULL,
   days INTEGER NOT NULL,
   minute INTEGER NOT NULL,
   target TEXT,
   paused INTEGER NOT NULL DEFAULT 0,
+  ended INTEGER NOT NULL DEFAULT 0,
   active_since INTEGER NOT NULL,
   last_slot INTEGER,
   last_run TEXT,
   updated_at INTEGER NOT NULL
 )`;
+const ROUTINE_END = `CREATE TRIGGER IF NOT EXISTS routine_end AFTER UPDATE OF state ON board_items
+  WHEN NEW.state IN ('done','stopped')
+  BEGIN UPDATE routines SET ended=1 WHERE item_id=NEW.item_id AND ended=0; END`;
 /** The longest message in a conversation (characters). */
 export const CHAT_TEXT_MAX = 20000;
 /** Who can be talked to: the server's workers (owner decision 2026-11-21). */
@@ -253,10 +266,10 @@ function dueSlot(r: Row, repeat: Repeat, now: number): number | null {
  * the routine is stopped or has ended (its card folded). */
 function routineOf(r: Row, now: number): Record<string, unknown> {
   const repeat: Repeat = { days: num(r.days), minute: num(r.minute) };
-  const ended = r.item_state === "done" || r.item_state === "stopped";
+  const ended = num(r.ended) === 1 || r.item_state === "done" || r.item_state === "stopped";
   const paused = num(r.paused) === 1;
   return {
-    ...repeatView(repeat), to: strOrNull(r.target), paused, ended,
+    title: str(r.title), ...repeatView(repeat), to: strOrNull(r.target), paused, ended,
     next_at: paused || ended ? null : dueSlot(r, repeat, now) ?? nextSlot(repeat, Math.max(now, num(r.active_since) - 1)),
     last_run: strOrNull(r.last_run),
   };
@@ -294,6 +307,7 @@ export class Store {
     for (const statement of SCHEMA) this.sql.exec(statement);
     for (const statement of CHAT_SCHEMA) this.sql.exec(statement);
     this.sql.exec(ROUTINE_SCHEMA);
+    this.sql.exec(ROUTINE_END);
     try { this.sql.exec("SELECT context_confirmed FROM chat_messages LIMIT 0"); } catch {
       this.sql.exec("ALTER TABLE chat_messages ADD COLUMN context_confirmed INTEGER NOT NULL DEFAULT 0");
     }
@@ -2227,8 +2241,8 @@ export class Store {
         const made = this.upsertItem(actor, { ...args, state: "in_progress" });
         const now = Date.now();
         this.sql.exec(
-          "INSERT INTO routines(item_id,days,minute,target,paused,active_since,last_slot,last_run,updated_at) VALUES(?,?,?,?,0,?,NULL,NULL,?)",
-          made.item.item_id, repeat.days, repeat.minute, to, now, now,
+          "INSERT INTO routines(item_id,project,title,days,minute,target,paused,ended,active_since,last_slot,last_run,updated_at) VALUES(?,?,?,?,?,?,0,0,?,NULL,NULL,?)",
+          made.item.item_id, made.item.project, made.item.title, repeat.days, repeat.minute, to, now, now,
         );
         const view = repeatView(repeat);
         this.insertEvent(made.item.item_id, now, actor, "note",
@@ -2244,11 +2258,11 @@ export class Store {
       if (typeof obj.paused !== "boolean") throw invalid("paused must be true or false");
       const paused = obj.paused;
       return this.tx(() => {
-        const rows = this.sql.exec("SELECT paused FROM routines WHERE item_id=?", itemId).toArray() as Row[];
+        const rows = this.sql.exec("SELECT paused,ended FROM routines WHERE item_id=?", itemId).toArray() as Row[];
         const item = this.loadItem(itemId);
         if (!rows.length || item === null) throw new BoardError("NOT_FOUND", "No such routine");
-        if (item.state === "done" || item.state === "stopped")
-          throw new BoardError("FORBIDDEN", "The routine's card is folded: the routine has ended");
+        if (num(rows[0].ended) === 1 || item.state === "done" || item.state === "stopped")
+          throw new BoardError("FORBIDDEN", "The routine's card was folded: the routine has ended");
         const now = Date.now();
         if ((num(rows[0].paused) === 1) === paused) return { ok: true, changed: false, routine: this.routineView(itemId, now) };
         if (paused) this.sql.exec("UPDATE routines SET paused=1,updated_at=? WHERE item_id=?", now, itemId);
@@ -2330,7 +2344,7 @@ export class Store {
   runRoutines(actor: string, newId: (day: string | null, prefix?: string) => string, now = Date.now()): Record<string, unknown> {
     const rows = this.sql.exec(
       `SELECT r.*,i.state AS item_state FROM routines r JOIN board_items i ON i.item_id=r.item_id
-       WHERE r.paused=0 AND i.state NOT IN ('done','stopped')`,
+       WHERE r.paused=0 AND r.ended=0 AND i.state NOT IN ('done','stopped')`,
     ).toArray() as Row[];
     let made = 0;
     let skipped = 0;
@@ -2352,8 +2366,8 @@ export class Store {
     };
     try {
       return this.tx(() => {
-        const parent = this.loadItem(itemId) as Item;
-        const r = this.sql.exec("SELECT target,last_run FROM routines WHERE item_id=?", itemId).one() as Row;
+        // The owner's reservation, never the card's current words (see ROUTINE_SCHEMA).
+        const r = this.sql.exec("SELECT project,title,target,last_run FROM routines WHERE item_id=?", itemId).one() as Row;
         if (this.pauseState().paused) {
           spend(`routine run ${label} not made: everything is stopped (全部止める)`, null);
           return false;
@@ -2364,10 +2378,10 @@ export class Store {
           return false;
         }
         const suffix = `（${label} の回）`;
-        const title = [...parent.title].slice(0, 200 - [...suffix].length).join("") + suffix;
+        const title = [...str(r.title)].slice(0, 200 - [...suffix].length).join("") + suffix;
         const day = slotDay(slot);
         const run = this.upsertItem(actor, {
-          item_id: newId(day), project: parent.project, kind: "task", title, state: "planned", parent_id: itemId, expected_revision: 0,
+          item_id: newId(day), project: str(r.project), kind: "task", title, state: "planned", parent_id: itemId, expected_revision: 0,
         }).item;
         const to = strOrNull(r.target);
         this.handOver(actor, run, day, to, newId);

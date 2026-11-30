@@ -357,6 +357,8 @@ import { mountConfirmations } from './confirmations.js';
   function routineLine(item) {
     const r = item.routine;
     const parts = ['繰り返し：' + repeatDays(r.days) + ' ' + r.time.replace(/^0/, '') + '（日本時間）', '行き先 ' + targetLabel(r.to)];
+    // Runs are made from the title as reserved, even if the card was renamed since.
+    if (r.title && r.title !== item.title) parts.push('回の題名は予約したときの「' + r.title + '」');
     if (r.ended) parts.push('畳んだので終わりました');
     else if (r.paused) parts.push('止めています');
     else if (Number.isFinite(r.next_at)) parts.push((r.next_at <= Date.now() ? 'まもなく作ります：' : '次の回 ') + slotTime.format(r.next_at));

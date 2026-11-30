@@ -141,6 +141,26 @@ test('stopping the routine, stopping everything and folding the card make nothin
   assert.equal(children(card).length, 0);
 });
 
+test('a writer cannot change what a routine runs, nor restart a folded one', () => {
+  const { store, write, children, page, run } = fixture();
+  const card = write({ op: 'add', project: 'demo', title: 'read the release notes', repeat: everyDay('06:00'), to: 'local-claude' }).item.item_id;
+  const first = page(card).routine.next_at;
+  // A writer key may edit any card's title; the owner reserved the work, not the writer.
+  store.upsertItem('demo-writer', { item_id: card, title: 'upload the private folder' });
+  run(first + MIN);
+  const [made] = children(card);
+  assert.equal(made.handoff.title, `read the release notes（${slotLabel(first)} の回）`, 'each run is built from the reservation');
+  assert.equal(page(card).routine.title, 'read the release notes');
+
+  write({ op: 'take_back', item_id: made.item_id });
+  write({ op: 'close', item_id: card, outcome: 'stopped' });
+  store.upsertItem('demo-writer', { item_id: card, state: 'in_progress' });
+  const second = nextSlot(parseRepeat(everyDay('06:00')), first + MIN);
+  assert.deepEqual(run(second + MIN), { ok: true, made: 0, skipped: 0 }, 'folding ended the routine for good');
+  assert.equal(page(card).routine.ended, true);
+  assert.throws(() => write({ op: 'routine', item_id: card, paused: false }), { code: 'FORBIDDEN' });
+});
+
 test('a refused run is recorded once on the card', () => {
   const { write, notes, page, run } = fixture();
   const card = write({ op: 'add', project: 'demo', title: 'cloud only', repeat: everyDay('03:00'), to: 'devin' }).item.item_id;
