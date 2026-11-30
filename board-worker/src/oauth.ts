@@ -1,4 +1,4 @@
-// OAuth sign-in for MCP clients that cannot send a writer key (ChatGPT).
+// OAuth sign-in for MCP clients that cannot send a writer key (ChatGPT, Claude).
 //
 // The library (@cloudflare/workers-oauth-provider) owns discovery, client
 // registration (CIMD and DCR), the token endpoint, PKCE and token storage. This
@@ -88,6 +88,8 @@ ${loopback}
 <input type="hidden" name="handle" value="${escape(handle)}">
 <p>dots 専用の接続では、dots 宛ての仕事を受け取り、その結果を返せます。</p>
 <p><button name="decision" value="approve-dots">dots の担当として許可する</button></p>
+<p>Claude・Duet 用の接続では、看板全体を読み書きでき、Claude Duet 宛ての仕事も受け取れます。Claude と Claude Duet はつないだアプリが共通なので、どちらからの操作も「duet」として記録されます。</p>
+<p><button name="decision" value="approve-duet">Claude・Duet の担当として許可する</button></p>
 <p>通常の接続では、看板全体を読み書きできます。操作は「${escape(actor)}」として記録されます。</p>
 <p><button name="decision" value="approve">看板全体への接続を許可する</button> <button name="decision" value="deny">許可しない</button></p>
 </form>
@@ -144,7 +146,7 @@ export async function authorize(request: Request, env: AuthorizeEnv): Promise<Re
     const form = await request.formData();
     const handle = String(form.get("handle") ?? "");
     const decision = form.get("decision");
-    if (decision !== "approve" && decision !== "approve-dots") {
+    if (decision !== "approve" && decision !== "approve-dots" && decision !== "approve-duet") {
       const denied = await oauth.denyConsent(request, handle);
       return redirect(denied.redirectTo, denied.headers);
     }
@@ -153,12 +155,17 @@ export async function authorize(request: Request, env: AuthorizeEnv): Promise<Re
     // Only this owner's explicit consent can select the worker role. Client
     // names and request parameters cannot assign a handoff identity.
     const restricted = decision === "approve-dots";
-    const actor = restricted ? "dots" : actorFor(details);
+    // Claude Duet keeps the whole board (it also watches the board for the
+    // owner) and takes work handed to "duet".
+    const actor = restricted ? "dots" : decision === "approve-duet" ? "duet" : actorFor(details);
     const ownerId = encodeURIComponent(who.email);
     const { redirectTo } = await oauth.completeAuthorization({
       request: approved.request,
       // Reconnecting one role replaces its previous grant for this client
       // without revoking the owner's other connection to the same resource.
+      // The Duet role shares the ordinary connection's place: Claude and
+      // Claude Duet use one connection, so reconnecting it as Duet replaces
+      // the ordinary grant instead of leaving that one behind.
       userId: restricted ? "dots@" + ownerId : ownerId,
       metadata: { actor },
       scope: [SCOPE],

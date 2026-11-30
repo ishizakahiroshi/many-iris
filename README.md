@@ -47,7 +47,7 @@
 
 ### 任せた作業の振り分け
 
-任せた作業には、行き先が付きます。行き先は「道具 × 動く場所」で 10 個です：`vps-claude`（VPS の claude -p）・`local-claude`（手元 PC の claude -p）・`devin`（Devin、クラウド。看板がセッションを起こす）・`vps-devin`（Devin、VPS）・`local-devin`（Devin、手元 PC）・`muse`（Muse）・`grokbot`（GrokBot）・`dots`（dots）・`owner`（自分）・`hold`（保留）。Devin を動く場所で分けたのは 2026-11-21 の作者の判断です（VPS に入れた Devin を看板から呼べるようにするため）。
+任せた作業には、行き先が付きます。行き先は「道具 × 動く場所」で、主なものは次のとおりです：`vps-claude`（VPS の claude -p）・`local-claude`（手元 PC の claude -p）・`devin`（Devin、クラウド。看板がセッションを起こす）・`vps-devin`（Devin、VPS）・`local-devin`（Devin、手元 PC）・`muse`（Muse）・`grokbot`（GrokBot）・`dots`（dots）・`duet`（Claude Duet）・`owner`（自分）・`hold`（保留）。Devin を動く場所で分けたのは 2026-11-21 の作者の判断です（VPS に入れた Devin を看板から呼べるようにするため）。
 
 - 行き先を付けた依頼は、その名前の書き手（鍵の `actor`）だけが受けられます。`owner` と `hold` は誰も受けられず、行き先が付け直されるか、取り下げられるのを待ちます。違う相手が拾う事故を、仕組みで起こさないためです。
 - 行き先は、持ち主が画面の「行き先を変える」で、書き手が `board_route_handoff` で付け直せます（2026-11-14 の作者の判断。画面を開かずに AI へ頼めるようにするため）。書き手は、保留の作業を自分宛てに付け替えて受けることもできます。誰が付け替えたかは、出来事に「routed … to …」として書き手の名前つきで残ります。
@@ -65,6 +65,16 @@
 3. dots は `item_id` と `request_id` で受け付け、返された `generation` を使って同じ依頼に結果を返します。長い作業では `board_heartbeat_handoff` で実行を更新します。看板で受付と完了、結果の本文を確認できます。
 
 この経路は HTTPS と MCP で完結します。依頼を置いても dots が見に来るまでは受付待ちです。定期巡回は、利用するクライアントで別途設定・確認します。
+
+### Claude Duet が MCP で依頼を受け取る
+
+Claude と Claude Duet は、Claude のアカウントにつないだアプリ（コネクタ）が共通です。看板の接続も 1 つで両方から使います。
+
+1. Claude のコネクタの設定で、自分の看板の `https://board.example.com/board/mcp` をカスタムコネクタとして登録します（登録済みなら接続し直します）。OAuth の本人確認後に「Claude・Duet の担当として許可する」を選びます。看板全体を読み書きできる点は通常の接続と同じで、Claude と Duet のどちらからの操作も `duet` として記録されます。同じ app の通常の接続は、この許可で置き換わります。
+2. 看板で予定の仕事を選び、行き先を「Claude Duet」にして「任せる」を押します。Duet が MCP の `board_my_work` を呼ぶと、その担当分を取得できます。
+3. Duet は dots と同じく `item_id` と `request_id` で受け付け、返された `generation` を使って同じ依頼に結果を返します。
+
+依頼を置いても、Duet が看板を見に来るまでは受付待ちです。定期的に見に来させる設定は Duet の側で行います。
 
 ### 自分の Cloudflare に置く
 

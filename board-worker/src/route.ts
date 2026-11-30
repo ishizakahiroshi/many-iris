@@ -19,7 +19,7 @@ export const INTERACTIVE_TARGETS = ["local-codex-chat", "local-claude-chat", "lo
 export const isInteractiveTarget = (value: unknown): boolean => INTERACTIVE_TARGETS.some(name => name === value);
 
 export const HANDOFF_TARGETS = [
-  "devin", "vps-claude", "local-claude", "vps-devin", "local-devin", "muse", MUSE_MAIN, ...MUSE_SIBLINGS, "grokbot", "dots", "owner", "hold",
+  "devin", "vps-claude", "local-claude", "vps-devin", "local-devin", "muse", MUSE_MAIN, ...MUSE_SIBLINGS, "grokbot", "dots", "duet", "owner", "hold",
   ...INTERACTIVE_TARGETS,
 ] as const;
 export type HandoffTarget = (typeof HANDOFF_TARGETS)[number];

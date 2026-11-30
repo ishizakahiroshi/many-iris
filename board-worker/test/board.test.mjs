@@ -368,6 +368,7 @@ async function main() {
   check("consent page escapes the client's name", page1.text.includes("Test &#60;App&#62;") && !page1.text.includes("Test <App>"));
   check("consent page names the actor", page1.text.includes("oauth-test-app"));
   check("the owner can consent specifically to the dots role", page1.text.includes('name="decision" value="approve-dots"'));
+  check("the owner can consent specifically to the Claude Duet role", page1.text.includes('name="decision" value="approve-duet"'));
   check("consent page has no scripts and posts only here and to the client",
     csp.includes("default-src 'none'") && csp.includes("form-action 'self' https://client.example.com") && csp.includes("frame-ancestors 'none'"), csp);
   check("approval without Access is refused", (await answer(page1, "approve", {})).status === 401);
@@ -429,6 +430,19 @@ async function main() {
   const betaGrant = await newGrant();
   check("separate OAuth consent with same actor cannot read its predecessor",
     code(await call(betaGrant.access_token, "iris_confirmation_status", consentRequest)) === "NOT_FOUND");
+  // Claude and Claude Duet share one connection: the Duet role keeps the
+  // whole board, writes as "duet", and replaces the ordinary grant.
+  const duetGrant = await newGrant("approve-duet");
+  const duetToken = duetGrant.access_token;
+  const duetTools = (await rpc(duetToken, "tools/list")).body.result?.tools.map(t => t.name) ?? [];
+  check("the Duet grant keeps the whole board and can take its own work",
+    ["board_list", "board_upsert_item", "board_my_work", "board_accept_handoff", "board_complete_handoff"].every(t => duetTools.includes(t)) &&
+    (await call(duetToken, "board_list", {})).ok === true, JSON.stringify(duetTools));
+  const duetNote = await call(duetToken, "board_add_event", { item_id: "p1", kind: "note", text: "from Claude Duet" });
+  check("the Duet grant writes as duet", duetNote.ok === true && duetNote.event?.actor === "duet", JSON.stringify(duetNote));
+  check("consenting as Duet replaces this client's ordinary grant",
+    (await mcpRaw(betaGrant.access_token, { jsonrpc: "2.0", id: ++rpcId, method: "ping", params: {} })).status === 401);
+  check("consenting as Duet keeps this client's dots grant", Array.isArray((await call(dotsToken, "board_my_work", {})).items));
 
   page1 = await consent("s3");
   r = await answer(page1, "deny");
@@ -840,7 +854,7 @@ async function main() {
   let route = await routeOf();
   check("the page shows the default order until the owner sets one", route?.order?.join(",") === "vps-claude,local-claude,devin" && route?.set_by_owner === false, JSON.stringify(route));
   check("the page lists every destination that can be in the order, with tool and place apart",
-    ["devin", "vps-claude", "local-claude", "vps-devin", "local-devin", "muse", "grokbot", "dots"].every((t) => route?.targets?.some((x) => x.target === t)) &&
+    ["devin", "vps-claude", "local-claude", "vps-devin", "local-devin", "muse", "grokbot", "dots", "duet"].every((t) => route?.targets?.some((x) => x.target === t)) &&
     !route?.targets?.some((x) => x.target === "owner" || x.target === "hold"), JSON.stringify(route?.targets));
   check("without a Devin key, Devin in the cloud is not picking up", route?.targets?.find((x) => x.target === "devin")?.alive === false);
   for (const bad of [{ op: "order" }, { op: "order", order: ["owner"] }, { op: "order", order: ["devin", "devin"] }, { op: "order", order: ["someone"] }, { op: "order", order: "devin" }, { op: "order", order: [], extra: 1 }])
@@ -1249,6 +1263,22 @@ check("the chat page is served", chatPage.status === 200 && (await chatPage.text
     dotsItem?.handoff?.request_id === dotsRequest.request_id && dotsItem.handoff.state === "completed" &&
     dotsItem.last_note?.actor === "dots" && dotsItem.last_note.text === "15 / 3 = 5");
   check("dots has no outstanding work after completion", (await call(dotsToken, "board_my_work", {})).items?.length === 0);
+  await call(K.alpha, "board_upsert_item", { item_id: "stop1", state: "planned" });
+  check("the owner can assign directly to Claude Duet", (await ownerCode({ op: "hand", item_id: "stop1", to: "duet" })) === "200 OK");
+  const duetWork = await call(duetToken, "board_my_work", {});
+  const duetOwn = duetWork.items?.find(item => item.item_id === "stop1");
+  check("Claude Duet sees its own assignment", duetOwn?.handoff?.to === "duet", JSON.stringify(duetWork.items?.map(i => i.item_id)));
+  const duetRequest = { item_id: "stop1", request_id: duetOwn?.handoff?.request_id };
+  check("another writer cannot accept Claude Duet's assignment", code(await call(K.alpha, "board_accept_handoff", duetRequest)) === "FORBIDDEN");
+  const duetAccept = await call(duetToken, "board_accept_handoff", duetRequest);
+  check("the MCP grant accepts as duet", duetAccept.handoff?.accepted_by === "duet", JSON.stringify(duetAccept));
+  const duetResult = await call(duetToken, "board_complete_handoff",
+    { ...duetRequest, generation: duetAccept.handoff?.generation, outcome: "done", text: "Synthetic Duet result" });
+  const duetPage = await (await fetch(`${base}/api/board`, { headers: jar })).json();
+  const duetItem = duetPage.items.find(item => item.item_id === "stop1");
+  check("the owner sees Claude Duet's result on the original request", duetResult.ok === true &&
+    duetItem?.handoff?.request_id === duetRequest.request_id && duetItem.handoff.state === "completed" &&
+    duetItem.last_note?.actor === "duet" && duetItem.last_note.text === "Synthetic Duet result");
 
   // --- status-only reporting (#50): the "quiet" project runs as muse and
   // reports the fixed status words only. The receiving side refuses free

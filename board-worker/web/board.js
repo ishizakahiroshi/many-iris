@@ -231,7 +231,7 @@ import { mountConfirmations } from './confirmations.js';
     ['devin', 'Devin（クラウド）'], ['vps-devin', 'Devin（VPS）'], ['local-devin', 'Devin（手元 PC）'],
     ['muse', 'MuseBot'], ['muse-main', 'MuseMain'], ['muse-dev', 'MuseDev'], ['muse-invest', 'MuseInvest'],
     ['muse-deal', 'MuseDeal'], ['muse-ne', 'MuseNe'],
-    ['grokbot', 'GrokBot'], ['dots', 'dots'], ['owner', '自分'], ['hold', '保留'],
+    ['grokbot', 'GrokBot'], ['dots', 'dots'], ['duet', 'Claude Duet'], ['owner', '自分'], ['hold', '保留'],
   ];
   const targetLabel = (to) => (targets.find(([value]) => value === (to || '')) || [null, to])[1];
   // Where おまかせ sent a request, read off the dispatcher's event on it.
