@@ -140,7 +140,7 @@ function writeTestEnv(handoff = null, leaseMs = 2000) {
     `IRIS_REVIEW_KEY_HASH=${sha(reviewKey)}\n` +
     `BOARD_MUSE_SIBLINGS='${JSON.stringify(siblingWriters)}'\n` +
     `BOARD_MUSE_MAIN='${JSON.stringify(personalWriters)}'\n` +
-    `BOARD_INTERACTIVE_CLAIM='${JSON.stringify(interactiveRegistry)}'\nBOARD_CONFIGURED_HANDOFF='${JSON.stringify(handoff)}'\nBOARD_WRITERS='${JSON.stringify(writers)}'\nBOARD_STATUS_ONLY='${JSON.stringify(statusOnly)}'\nBOARD_POLL_INTERVALS='{"muse":600}'\nACCESS_TEAM_DOMAIN=${team}\nACCESS_AUD=${AUD}\nBOARD_OWNERS=other@example.com, ${OWNER.toUpperCase()}\nBOARD_LIMIT_ITEMS=${handoff ? 48 : 36}\nBOARD_LEASE_MS=${leaseMs}\nBOARD_PUBLIC_ORIGIN=${base}\n`);
+    `BOARD_INTERACTIVE_CLAIM='${JSON.stringify(interactiveRegistry)}'\nBOARD_CONFIGURED_HANDOFF='${JSON.stringify(handoff)}'\nBOARD_WRITERS='${JSON.stringify(writers)}'\nBOARD_STATUS_ONLY='${JSON.stringify(statusOnly)}'\nBOARD_POLL_INTERVALS='{"muse":600}'\nBOARD_CI_OWNER=ishizakahiroshi\nACCESS_TEAM_DOMAIN=${team}\nACCESS_AUD=${AUD}\nBOARD_OWNERS=other@example.com, ${OWNER.toUpperCase()}\nBOARD_LIMIT_ITEMS=${handoff ? 48 : 36}\nBOARD_LEASE_MS=${leaseMs}\nBOARD_PUBLIC_ORIGIN=${base}\n`);
 }
 // Native client acceptance is opt-in. Both MCP registrations point at this local Worker.
 async function testNativeCodex() {
@@ -1424,6 +1424,30 @@ check("the chat page is served", chatPage.status === 200 && (await chatPage.text
   await testInteractiveClaims(ownerPost, target.item_id);
   await checkImprovements({ base, asOwner, reviewKey, check });
   await testRoutines(ownerPost, jar);
+  await testCiFailures(ownerPost);
+}
+
+// 自動テストが落ちたら on the real Worker: the page reserves the routine, and the
+// VPS patrol (the reviewer key) asks which repositories to watch and reports a
+// failed run. test/ci-failure.test.mjs covers the cases with a chosen clock.
+async function testCiFailures(ownerPost) {
+  const service = { "content-type": "application/json", "x-iris-review": "1", authorization: "Bearer " + reviewKey };
+  const patrol = (value, headers = service) => fetch(`${base}/board/mcp`, { method: "POST", headers, body: JSON.stringify(value) });
+  const reserved = await (await ownerPost({ op: "add", project: "demo", title: "テストが落ちた原因を直す", on: "ci_failure", to: "vps-claude" })).json();
+  const id = reserved.item?.item_id;
+  check("the owner reserves work for failed test runs",
+    reserved.ok === true && reserved.routine?.on === "ci_failure" && reserved.routine?.repo === "ishizakahiroshi/demo", JSON.stringify(reserved));
+  const repos = await (await patrol({ op: "ci_repos" })).json();
+  check("the patrol learns which repositories to watch", repos.ok === true && repos.repos?.includes("ishizakahiroshi/demo"), JSON.stringify(repos));
+  const failure = { op: "ci_failure", repo: "ishizakahiroshi/demo", run_id: 4242, attempt: 1, url: "https://github.com/ishizakahiroshi/demo/actions/runs/4242", at: Date.now() };
+  check("a writer key cannot report a failed run", (await patrol(failure, { ...service, authorization: `Bearer ${K.alpha}` })).status === 401);
+  check("a report whose page is not the run's is refused", (await patrol({ ...failure, run_id: 4243 })).status === 400);
+  const reported = await (await patrol(failure)).json();
+  check("a reported failure makes one run", reported.ok === true && reported.made === 1, JSON.stringify(reported));
+  check("the same failure is answered once", (await (await patrol(failure)).json()).made === 0);
+  const run = (await call(K.alpha, "board_list", { since_seq: 999999 })).items.find((i) => i.parent_id === id);
+  check("the run is handed over as the owner with the run's page",
+    run?.handoff?.requested_by === "page:owner" && run?.handoff?.to === "vps-claude" && run?.source_ref === failure.url, JSON.stringify(run));
 }
 
 // 繰り返す仕事 on the real Worker: the page reserves a piece of work for weekdays

@@ -37,8 +37,8 @@ def board(op, **values):
         raise RuntimeError("Board refused request")
     return result
 
-def gh(path):
-    return request("https://api.github.com/repos/"+REPO+path)
+def gh(path, repo=None):
+    return request("https://api.github.com/repos/"+(repo or REPO)+path)
 
 def utc_now():
     return dt.datetime.now(dt.timezone.utc)
@@ -240,6 +240,66 @@ def discover(db):
     put(db,"issue-since-v3",until)
     return count
 
+# 自動テストが落ちたら (plan_iris-routine-bot C3). The board names the repositories
+# of the owner's routines; the patrol reports only a run's identity, and the
+# board alone decides whether that makes work (Store.ciFailure in board-worker).
+CI_REPO = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9._-]{1,100}")
+CI_REPOS_MAX = 20
+CI_FAILED = ("failure", "timed_out")
+# Runs of the owner's own code on the branch. A run started by an issue, a comment or a
+# pull request can carry other people's words in its log, and the taker reads that log.
+CI_EVENTS = ("push", "schedule", "workflow_dispatch")
+CI_KEEP_SECONDS = 31*86400
+
+def default_branch(db, repo):
+    """The repository's default branch, read from GitHub at most once a day (unauthenticated reads are limited)."""
+    key = "ci-branch:"+repo
+    cached = get(db,key)
+    now = int(utc_now().timestamp())
+    if cached and now-cached["at"] < 86400:
+        return cached["branch"]
+    branch = gh("",repo)["default_branch"]
+    put(db,key,{"branch":branch,"at":now})
+    return branch
+
+def ci_failures(db):
+    """Reports each workflow whose newest run on the default branch finished failing, once per run and attempt.
+    A workflow whose newest run is still running waits for it. Only runs of a push, the schedule or a manual
+    start in the repository itself count (CI_EVENTS). Returns how many pieces of work the board made."""
+    now = int(utc_now().timestamp())
+    db.execute("DELETE FROM state WHERE key LIKE 'ci-sent:%' AND CAST(value AS INTEGER)<?",(now-CI_KEEP_SECONDS,))
+    db.commit()
+    answer = board("ci_repos")
+    if answer.get("paused"):
+        return 0
+    made = 0
+    for repo in answer.get("repos",[])[:CI_REPOS_MAX]:
+        if not isinstance(repo,str) or not CI_REPO.fullmatch(repo):
+            raise ValueError("Invalid repository")
+        branch = default_branch(db,repo)
+        runs = gh("/actions/runs?"+urlencode(dict(branch=branch,per_page=30)),repo).get("workflow_runs",[])
+        newest = {}
+        for run in runs:
+            own = str((run.get("head_repository") or {}).get("full_name","")).lower()==repo.lower()
+            if run.get("head_branch")==branch and own and run.get("event") in CI_EVENTS:
+                newest.setdefault(run.get("workflow_id"),run)
+        for run in newest.values():
+            if run.get("status")!="completed" or run.get("conclusion") not in CI_FAILED:
+                continue
+            run_id, attempt = int(run["id"]), int(run.get("run_attempt") or 1)
+            sent = "ci-sent:%s:%d:%d" % (repo.lower(),run_id,attempt)
+            if get(db,sent):
+                continue
+            finished = dt.datetime.fromisoformat(run["updated_at"].replace("Z","+00:00"))
+            receipt = board("ci_failure",repo=repo,run_id=run_id,attempt=attempt,
+                            url="https://github.com/%s/actions/runs/%d" % (repo,run_id),at=int(finished.timestamp()*1000))
+            # Everything stopped on the board: nothing was recorded, so report it again later.
+            if receipt.get("paused"):
+                return made
+            put(db,sent,now)
+            made += int(receipt.get("made",0))
+    return made
+
 def source_facts(item):
     source=item["source"]
     if not source or item["id"].startswith("git-"):
@@ -373,6 +433,13 @@ def main():
             if changes: scope+=" ／ 日中のIssue・PR更新 "+str(changes)+"件"
         except (ValueError,KeyError,OSError,RuntimeError) as exc:
             errors.append("日中収集 "+diagnostic(exc))
+    if args.nightly or (args.scheduled and now.timestamp()-(get(db,"ci-checked") or 0)>=900):
+        try:
+            made=ci_failures(db)
+            put(db,"ci-checked",int(now.timestamp()))
+            if made: scope+=" ／ テスト失敗から任せた仕事 "+str(made)+"件"
+        except (ValueError,KeyError,TypeError,OSError,RuntimeError) as exc:
+            errors.append("テスト失敗の確認 "+diagnostic(exc))
     count=0
     for item in pending["items"]:
         try:

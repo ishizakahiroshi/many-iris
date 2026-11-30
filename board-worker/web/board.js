@@ -13,7 +13,7 @@ import { mountConfirmations } from './confirmations.js';
   const identityWait = h => h?.identity_reply_via
     ? h.to + ' が依頼元の本人確認待ち。持ち主が' + (h.identity_reply_via === 'slack' ? ' Slack ' : '担当との会話') + 'で返信してください。' : '';
   const workMark = (item) => {
-    if (item.routine) return '繰り返し';
+    if (item.routine) return item.routine.on === 'ci_failure' ? '落ちたら任せる' : '繰り返し';
     if (item.handoff && item.handoff.state === 'requested' && item.handoff.to === 'hold') return '任せた・保留中';
     if (identityWait(item.handoff)) return '本人確認待ち';
     if (item.handoff?.requester_declined_at) return '受付条件により見送り';
@@ -354,13 +354,18 @@ import { mountConfirmations } from './confirmations.js';
     if (days.length === 5 && [1, 2, 3, 4, 5].every((d) => days.includes(d))) return '平日';
     return '毎週 ' + dayOrder.filter((d) => days.includes(d)).map((d) => dayNames[d]).join('・');
   }
+  // 自動テストが落ちたら: a routine made by failed test runs instead of a time (the board's Store.ciFailure).
+  const onFailure = (r) => r.on === 'ci_failure';
   function routineLine(item) {
     const r = item.routine;
-    const parts = ['繰り返し：' + repeatDays(r.days) + ' ' + r.time.replace(/^0/, '') + '（日本時間）', '行き先 ' + targetLabel(r.to)];
+    const parts = onFailure(r)
+      ? ['自動テストが落ちたら：GitHub の ' + r.repo + '（既定のブランチ）', '行き先 ' + targetLabel(r.to)]
+      : ['繰り返し：' + repeatDays(r.days) + ' ' + r.time.replace(/^0/, '') + '（日本時間）', '行き先 ' + targetLabel(r.to)];
     // Runs are made from the title as reserved, even if the card was renamed since.
     if (r.title && r.title !== item.title) parts.push('回の題名は予約したときの「' + r.title + '」');
     if (r.ended) parts.push('畳んだので終わりました');
     else if (r.paused) parts.push('止めています');
+    else if (onFailure(r)) parts.push('落ちたら、その回を作ります');
     else if (Number.isFinite(r.next_at)) parts.push((r.next_at <= Date.now() ? 'まもなく作ります：' : '次の回 ') + slotTime.format(r.next_at));
     return el('p', 'board-wait', parts.join(' ／ '));
   }
@@ -369,14 +374,19 @@ import { mountConfirmations } from './confirmations.js';
     const status = el('span', 'board-write-status');
     status.setAttribute('role', 'status');
     const paused = item.routine.paused;
+    const event = onFailure(item.routine);
     const button = el('button', 'quiet', paused ? '再開する' : '止める');
     button.type = 'button';
-    button.setAttribute('aria-label', '「' + short(item.title) + '」の繰り返しを' + (paused ? '次の回から再開する' : '止める'));
+    button.setAttribute('aria-label', '「' + short(item.title) + '」の' + (event ? '自動テストの見張り' : '繰り返し') + 'を' +
+      (paused ? (event ? '次に落ちたときから再開する' : '次の回から再開する') : '止める'));
     button.addEventListener('click', async () => {
       const done = await write({ op: 'routine', item_id: item.item_id, paused: !paused }, status, button);
       if (done) load(true);
     });
-    row.append(button, el('span', 'board-write-note', paused ? '再開すると、止めていた間の回は作らず、次の回から作ります。' : 'やめるときは、このカードを畳みます。'), status);
+    const note = !paused ? 'やめるときは、このカードを畳みます。' : event
+      ? '再開すると、止めていた間に落ちた分は作らず、次に落ちたときから作ります。'
+      : '再開すると、止めていた間の回は作らず、次の回から作ります。';
+    row.append(button, el('span', 'board-write-note', note), status);
     return row;
   }
   function addControl(project, peers) {
@@ -470,7 +480,35 @@ import { mountConfirmations } from './confirmations.js';
     repeat.append(dayBox, slotRow, el('p', 'board-hint',
       '選んだ曜日のこの時刻ごとに、その回の仕事をこのカードの下に積んで、上の「行き先」へ任せます。前の回が終わっていない日は作りません。止める・再開はできたカードから、やめるときはカードを畳みます。'));
     row.append(title, select);
-    box.append(row, how, repeat, status);
+    box.append(row, how, repeat);
+    // 自動テストが落ちたら: the same title, 入れる先 and 行き先, made each time the
+    // project's repository on GitHub fails its tests. Offered only when the board
+    // knows whose repositories these are and the project is named like one.
+    const ciOwner = lastData && typeof lastData.ci_owner === 'string' ? lastData.ci_owner : '';
+    if (ciOwner && /^[A-Za-z0-9._-]{1,100}$/.test(project)) {
+      const watch = el('details', 'board-repeat');
+      watch.append(el('summary', null, '自動テストが落ちたら任せる'));
+      const reserveWatch = el('button', 'quiet', '落ちたら任せるで積む');
+      reserveWatch.type = 'button';
+      reserveWatch.setAttribute('aria-label', '自動テストが落ちるたびに、この仕事を積んで行き先へ任せる');
+      reserveWatch.addEventListener('click', async () => {
+        const text = title.value.trim();
+        if (!text) { status.textContent = '題名を入れてください。'; return; }
+        const now = new Date();
+        const day = String(now.getFullYear()) + String(now.getMonth() + 1).padStart(2, '0') + String(now.getDate()).padStart(2, '0');
+        const body = { op: 'add', project, title: text, day, on: 'ci_failure' };
+        if (select.value) body.parent_id = select.value;
+        if (to.value) body.to = to.value;
+        const added = await write(body, status, reserveWatch);
+        if (added) load(true);
+      });
+      const watchRow = el('div', 'board-write-row');
+      watchRow.append(el('span', 'board-write-note', 'GitHub の ' + ciOwner + '/' + project), reserveWatch);
+      watch.append(watchRow, el('p', 'board-hint',
+        'このリポジトリの既定のブランチで自動テストが落ちるたびに、その回の仕事をこのカードの下に積んで、上の「行き先」へ任せます。回の仕事には落ちた実行のページが付きます。前の回が終わっていないあいだは作りません。落ちたかどうかは VPS の巡回が 15 分ごとに確かめます。止める・再開はできたカードから、やめるときはカードを畳みます。'));
+      box.append(watch);
+    }
+    box.append(status);
     return box;
   }
   // The owner's order for おまかせ (the board's own data: the Rust board has

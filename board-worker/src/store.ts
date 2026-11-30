@@ -177,7 +177,13 @@ const CHAT_SCHEMA = [
  * is built from them. Otherwise a writer could rename the card and have its
  * words handed over as the owner's request (takers run only those unattended).
  * Folding the card (done or stopped, by anyone) sets `ended` for good
- * (ROUTINE_END), so reopening the card does not restart the routine. */
+ * (ROUTINE_END), so reopening the card does not restart the routine.
+ *
+ * `event` NULL is a reservation by weekdays and time. `event` 'ci_failure'
+ * (plan_iris-routine-bot C3) is made by an event instead: a failed GitHub
+ * Actions run on the default branch of `repo` (the configured GitHub owner and
+ * the project's name, fixed when made), reported by the VPS patrol
+ * (Store.ciFailure). Its days and minute are 0 and unused. */
 const ROUTINE_SCHEMA = `CREATE TABLE IF NOT EXISTS routines(
   item_id TEXT PRIMARY KEY REFERENCES board_items(item_id),
   project TEXT NOT NULL,
@@ -190,8 +196,29 @@ const ROUTINE_SCHEMA = `CREATE TABLE IF NOT EXISTS routines(
   active_since INTEGER NOT NULL,
   last_slot INTEGER,
   last_run TEXT,
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  event TEXT,
+  repo TEXT
 )`;
+/** Each event a routine answered, once: run id and attempt for a CI failure. */
+const ROUTINE_EVENTS = `CREATE TABLE IF NOT EXISTS routine_events(
+  item_id TEXT NOT NULL REFERENCES board_items(item_id),
+  event_key TEXT NOT NULL,
+  outcome TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  PRIMARY KEY(item_id, event_key)
+)`;
+/** A routine's previous run is open while its request is in one of these states: no next run is made. */
+const OPEN_HANDOFF = ["requested", "accepted", "unknown"];
+/** At most this many repositories are watched for failed test runs (Store.ciRepos). */
+export const CI_REPOS_MAX = 20;
+/** A failed test run is answered only within this long after it finished; its record is kept as long. */
+const CI_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+/** How far ahead of the board's clock a reported finish time may be (the VPS clock may run fast). */
+const CI_SKEW_MS = 10 * 60 * 1000;
+/** A GitHub owner (user or organization) name. */
+export const GITHUB_OWNER = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
+const GITHUB_REPO_NAME = /^[A-Za-z0-9._-]{1,100}$/;
 const ROUTINE_END = `CREATE TRIGGER IF NOT EXISTS routine_end AFTER UPDATE OF state ON board_items
   WHEN NEW.state IN ('done','stopped')
   BEGIN UPDATE routines SET ended=1 WHERE item_id=NEW.item_id AND ended=0; END`;
@@ -268,10 +295,11 @@ function routineOf(r: Row, now: number): Record<string, unknown> {
   const repeat: Repeat = { days: num(r.days), minute: num(r.minute) };
   const ended = num(r.ended) === 1 || r.item_state === "done" || r.item_state === "stopped";
   const paused = num(r.paused) === 1;
+  const common = { title: str(r.title), to: strOrNull(r.target), paused, ended, last_run: strOrNull(r.last_run) };
+  if (r.event === "ci_failure") return { ...common, on: "ci_failure", repo: strOrNull(r.repo), next_at: null };
   return {
-    title: str(r.title), ...repeatView(repeat), to: strOrNull(r.target), paused, ended,
+    ...common, ...repeatView(repeat),
     next_at: paused || ended ? null : dueSlot(r, repeat, now) ?? nextSlot(repeat, Math.max(now, num(r.active_since) - 1)),
-    last_run: strOrNull(r.last_run),
   };
 }
 
@@ -285,6 +313,8 @@ export class Store {
     statusOnlyEntries: StatusOnlyEntry[] = [],
     private pollCadences = new Map<string, number>(),
     private onOwnerWait?: (kind: string, seq: number, item: string) => void,
+    /** The GitHub owner whose repositories "自動テストが落ちたら" routines watch (BOARD_CI_OWNER), or null: none can be made. */
+    private ciOwner: string | null = null,
   ) {
     this.statusOnlyMap = statusOnlyActors(statusOnlyEntries);
   }
@@ -307,6 +337,11 @@ export class Store {
     for (const statement of SCHEMA) this.sql.exec(statement);
     for (const statement of CHAT_SCHEMA) this.sql.exec(statement);
     this.sql.exec(ROUTINE_SCHEMA);
+    // Routines made before events existed (2026-12-01) get the two columns here.
+    for (const column of ["event", "repo"]) {
+      try { this.sql.exec(`SELECT ${column} FROM routines LIMIT 0`); } catch { this.sql.exec(`ALTER TABLE routines ADD COLUMN ${column} TEXT`); }
+    }
+    this.sql.exec(ROUTINE_EVENTS);
     this.sql.exec(ROUTINE_END);
     try { this.sql.exec("SELECT context_confirmed FROM chat_messages LIMIT 0"); } catch {
       this.sql.exec("ALTER TABLE chat_messages ADD COLUMN context_confirmed INTEGER NOT NULL DEFAULT 0");
@@ -1937,8 +1972,9 @@ export class Store {
       return [JSON.stringify([actor, str(r.project)]),
         this.projectPoll(actor, readings.length ? Math.max(...readings) : null, now)];
     }));
+    // ci_owner: whose repositories 自動テストが落ちたら watches (null: the page does not offer it).
     const live = { revision, history_epoch: epoch, generated_at: now, can_write: true, poll_by_queue,
-      route: this.routeView(route, devinReady, now), paused: this.pauseState(), scopes: route.scopes };
+      route: this.routeView(route, devinReady, now), paused: this.pauseState(), scopes: route.scopes, ci_owner: this.ciOwner };
     if (since === revision) return { ok: true, unchanged: true, ...live };
     const data = this.list(null, 0, PAGE_EVENT_LIMIT, true);
     // A run reports its result as a note and then closes the item, so the
@@ -2208,15 +2244,27 @@ export class Store {
       });
     }
     if (op === "add") {
-      onlyKeys(obj, ["op", "project", "title", "parent_id", "day", "new_repository", "repeat", "to"]);
+      onlyKeys(obj, ["op", "project", "title", "parent_id", "day", "new_repository", "repeat", "on", "to"]);
       const project = requiredStr(obj, "project");
       const title = requiredStr(obj, "title");
       const parentId = optionalStr(obj, "parent_id");
       // 繰り返す (routine.ts): {repeat: {days, time}, to?} makes the card a
       // reservation; each due slot puts a run under it (runRoutines).
+      // 自動テストが落ちたら: {on: "ci_failure", to?} instead puts a run under
+      // it for each failure the VPS patrol reports (ciFailure).
       const repeat = has(obj, "repeat") ? parseRepeat(obj.repeat) : null;
-      if (repeat === null && has(obj, "to")) throw invalid("to goes with repeat; a single piece of work is handed over with hand");
-      if (repeat !== null && has(obj, "new_repository")) throw invalid("A repeat is made in a project on the board");
+      const onFailure = has(obj, "on");
+      if (onFailure && obj.on !== "ci_failure") throw invalid("on must be ci_failure");
+      if (onFailure && repeat !== null) throw invalid("A routine is made by a repeat or by an event, not both");
+      const reserved = repeat !== null || onFailure;
+      if (!reserved && has(obj, "to")) throw invalid("to goes with repeat or on; a single piece of work is handed over with hand");
+      if (reserved && has(obj, "new_repository")) throw invalid("A routine is made in a project on the board");
+      let repo: string | null = null;
+      if (onFailure) {
+        if (this.ciOwner === null) throw new BoardError("FORBIDDEN", "No GitHub owner is set for test failures (BOARD_CI_OWNER)");
+        if (!GITHUB_REPO_NAME.test(project)) throw invalid("The project's name is not a GitHub repository name");
+        repo = `${this.ciOwner}/${project}`;
+      }
       // The owner's chat can start work in a repository not yet on the board.
       // Ordinary board additions still refer to an existing project.
       const newRepository = obj.new_repository === true;
@@ -2233,7 +2281,7 @@ export class Store {
       const day = optionalStr(obj, "day");
       const args: Record<string, unknown> = { item_id: newId(day), project, kind: "task", title, state: "planned", expected_revision: 0 };
       if (parentId !== null) args.parent_id = parentId;
-      if (repeat === null) return this.upsertItem(actor, args);
+      if (!reserved) return this.upsertItem(actor, args);
       const to = handoffTarget(obj);
       this.checkScope(project, to);
       // The card of a running routine is in progress; folding it (close) ends the routine.
@@ -2241,12 +2289,14 @@ export class Store {
         const made = this.upsertItem(actor, { ...args, state: "in_progress" });
         const now = Date.now();
         this.sql.exec(
-          "INSERT INTO routines(item_id,project,title,days,minute,target,paused,ended,active_since,last_slot,last_run,updated_at) VALUES(?,?,?,?,?,?,0,0,?,NULL,NULL,?)",
-          made.item.item_id, made.item.project, made.item.title, repeat.days, repeat.minute, to, now, now,
+          "INSERT INTO routines(item_id,project,title,days,minute,target,paused,ended,active_since,last_slot,last_run,updated_at,event,repo) VALUES(?,?,?,?,?,?,0,0,?,NULL,NULL,?,?,?)",
+          made.item.item_id, made.item.project, made.item.title, repeat?.days ?? 0, repeat?.minute ?? 0, to, now, now,
+          onFailure ? "ci_failure" : null, repo,
         );
-        const view = repeatView(repeat);
+        const view = repeat === null ? null : repeatView(repeat);
+        const when = view === null ? `on each failed test run of ${repo}` : `weekdays ${view.days.join(",")} at ${view.time} Japan time`;
         this.insertEvent(made.item.item_id, now, actor, "note",
-          `routine: weekdays ${view.days.join(",")} at ${view.time} Japan time, handed ${to === null ? "to the board's choice" : `to ${to}`}`, null);
+          `routine: ${when}, handed ${to === null ? "to the board's choice" : `to ${to}`}`, null);
         return { ...made, routine: this.routineView(made.item.item_id, now) };
       });
     }
@@ -2258,7 +2308,7 @@ export class Store {
       if (typeof obj.paused !== "boolean") throw invalid("paused must be true or false");
       const paused = obj.paused;
       return this.tx(() => {
-        const rows = this.sql.exec("SELECT paused,ended FROM routines WHERE item_id=?", itemId).toArray() as Row[];
+        const rows = this.sql.exec("SELECT paused,ended,event FROM routines WHERE item_id=?", itemId).toArray() as Row[];
         const item = this.loadItem(itemId);
         if (!rows.length || item === null) throw new BoardError("NOT_FOUND", "No such routine");
         if (num(rows[0].ended) === 1 || item.state === "done" || item.state === "stopped")
@@ -2267,7 +2317,8 @@ export class Store {
         if ((num(rows[0].paused) === 1) === paused) return { ok: true, changed: false, routine: this.routineView(itemId, now) };
         if (paused) this.sql.exec("UPDATE routines SET paused=1,updated_at=? WHERE item_id=?", now, itemId);
         else this.sql.exec("UPDATE routines SET paused=0,active_since=?,updated_at=? WHERE item_id=?", now, now, itemId);
-        this.insertEvent(itemId, now, actor, "note", paused ? "routine paused" : "routine resumed from its next slot", null);
+        const resumed = rows[0].event === "ci_failure" ? "routine resumed from the next failed test run" : "routine resumed from its next slot";
+        this.insertEvent(itemId, now, actor, "note", paused ? "routine paused" : resumed, null);
         return { ok: true, changed: true, routine: this.routineView(itemId, now) };
       });
     }
@@ -2344,7 +2395,7 @@ export class Store {
   runRoutines(actor: string, newId: (day: string | null, prefix?: string) => string, now = Date.now()): Record<string, unknown> {
     const rows = this.sql.exec(
       `SELECT r.*,i.state AS item_state FROM routines r JOIN board_items i ON i.item_id=r.item_id
-       WHERE r.paused=0 AND r.ended=0 AND i.state NOT IN ('done','stopped')`,
+       WHERE r.event IS NULL AND r.paused=0 AND r.ended=0 AND i.state NOT IN ('done','stopped')`,
     ).toArray() as Row[];
     let made = 0;
     let skipped = 0;
@@ -2373,7 +2424,7 @@ export class Store {
           return false;
         }
         const previous = r.last_run === null ? null : this.loadHandoff(str(r.last_run));
-        if (previous !== null && ["requested", "accepted", "unknown"].includes(String(previous.state))) {
+        if (previous !== null && OPEN_HANDOFF.includes(String(previous.state))) {
           spend(`routine run ${label} not made: the previous run ${String(previous.request_id)} is still open`, null);
           return false;
         }
@@ -2395,6 +2446,113 @@ export class Store {
       if (!(e instanceof BoardError)) throw e;
       this.tx(() => spend(`routine run ${label} not made: ${e.code}`, null));
       return false;
+    }
+  }
+
+  /** The repositories the VPS patrol looks at for failed test runs: those of
+   * the running 自動テストが落ちたら routines, lowercase, at most CI_REPOS_MAX. */
+  ciRepos(): Record<string, unknown> {
+    const rows = this.sql.exec(
+      `SELECT DISTINCT lower(r.repo) AS repo FROM routines r JOIN board_items i ON i.item_id=r.item_id
+       WHERE r.event='ci_failure' AND r.paused=0 AND r.ended=0 AND i.state NOT IN ('done','stopped') ORDER BY 1 LIMIT ?`,
+      CI_REPOS_MAX,
+    ).toArray() as Row[];
+    return { ok: true, paused: this.pauseState().paused, repos: rows.map((r) => str(r.repo)) };
+  }
+
+  /**
+   * 自動テストが落ちたら (plan_iris-routine-bot C3): the VPS patrol reports a
+   * failed GitHub Actions run on the default branch of a repository from
+   * ciRepos. Each running routine of that repository answers it once
+   * (routine_events): a run under the routine's card, handed over as the
+   * owner as runRoutines does — the owner reserved it on the page.
+   *
+   * The report carries only the run's identity: repository, run id, attempt,
+   * the run's page and when it finished. The words handed over are the
+   * owner's (the routine's title, see ROUTINE_SCHEMA) and the run's page,
+   * which must be exactly the run's address on GitHub, so the reporter cannot
+   * put words of its own into an owner's request.
+   *
+   * Not made, with a note on the routine's card: the previous run is still
+   * open (one note per open run), or the board refused (full, 手元だけ for the
+   * destination, ...). A failure from before the routine was made or resumed
+   * is passed over. While everything is stopped (全部止める) nothing is
+   * recorded, so the patrol reports the failure again after the owner resumes.
+   */
+  ciFailure(actor: string, input: unknown, newId: (day: string | null, prefix?: string) => string, now = Date.now()): Record<string, unknown> {
+    const obj = asObject(input);
+    onlyKeys(obj, ["op", "repo", "run_id", "attempt", "url", "at"]);
+    const repo = requiredStr(obj, "repo");
+    const parts = repo.split("/");
+    if (parts.length !== 2 || !GITHUB_OWNER.test(parts[0]) || !GITHUB_REPO_NAME.test(parts[1])) throw invalid("repo must be owner/name on GitHub");
+    const runId = obj.run_id;
+    if (typeof runId !== "number" || !Number.isSafeInteger(runId) || runId <= 0) throw invalid("run_id must be a positive whole number");
+    const attempt = obj.attempt;
+    if (typeof attempt !== "number" || !Number.isSafeInteger(attempt) || attempt < 1 || attempt > 100) throw invalid("attempt must be 1 to 100");
+    const url = requiredStr(obj, "url");
+    if (url !== `https://github.com/${repo}/actions/runs/${runId}`) throw invalid("url must be the run's page on GitHub");
+    const at = obj.at;
+    if (typeof at !== "number" || !Number.isSafeInteger(at) || at <= 0 || at > now + CI_SKEW_MS) throw invalid("at must be when the run finished");
+    if (this.pauseState().paused) return { ok: true, paused: true, made: 0 };
+    // An older failure is never answered, so no record needs to be kept longer.
+    if (at < now - CI_WINDOW_MS) return { ok: true, paused: false, made: 0 };
+    this.tx(() => this.sql.exec("DELETE FROM routine_events WHERE at<?", now - CI_WINDOW_MS));
+    const routines = this.sql.exec(
+      `SELECT r.item_id FROM routines r JOIN board_items i ON i.item_id=r.item_id
+       WHERE r.event='ci_failure' AND lower(r.repo)=lower(?) AND r.paused=0 AND r.ended=0 AND i.state NOT IN ('done','stopped')
+       ORDER BY r.item_id`,
+      repo,
+    ).toArray() as Row[];
+    const failure = { key: `${runId}:${attempt}`, runId, url, at };
+    let made = 0;
+    for (const r of routines) if (this.ciFailureFor(actor, str(r.item_id), failure, now, newId) === "made") made++;
+    return { ok: true, paused: false, made };
+  }
+
+  /** One routine's answer to one reported failure (see ciFailure): made, open, before, seen or refused. */
+  private ciFailureFor(
+    actor: string, itemId: string, failure: { key: string; runId: number; url: string; at: number }, now: number,
+    newId: (day: string | null, prefix?: string) => string,
+  ): string {
+    const answer = (outcome: string, note: string | null, run: string | null = null) => {
+      this.sql.exec("INSERT INTO routine_events(item_id,event_key,outcome,at) VALUES(?,?,?,?)", itemId, failure.key, outcome, now);
+      this.sql.exec("UPDATE routines SET last_run=COALESCE(?,last_run),updated_at=? WHERE item_id=?", run, now, itemId);
+      if (note !== null) this.insertEvent(itemId, now, actor, "note", note, null);
+      return outcome;
+    };
+    try {
+      return this.tx(() => {
+        if (this.sql.exec("SELECT 1 FROM routine_events WHERE item_id=? AND event_key=?", itemId, failure.key).toArray().length) return "seen";
+        // The owner's reservation, never the card's current words (see ROUTINE_SCHEMA).
+        const r = this.sql.exec("SELECT project,title,target,last_run,active_since FROM routines WHERE item_id=?", itemId).one() as Row;
+        if (failure.at < num(r.active_since)) return answer("before", null);
+        const previous = r.last_run === null ? null : this.loadHandoff(str(r.last_run));
+        if (previous !== null && OPEN_HANDOFF.includes(String(previous.state))) {
+          // One note while the same run is open: later failures only add to the
+          // record. Rows are compared in the order they were written (rowid), not by
+          // time, so two answers in the same millisecond still count in order.
+          const made = this.sql.exec("SELECT MAX(rowid) AS n FROM routine_events WHERE item_id=? AND outcome='made'", itemId).one() as Row;
+          const noted = this.sql.exec(
+            "SELECT 1 FROM routine_events WHERE item_id=? AND outcome='open' AND rowid>? LIMIT 1", itemId, made.n === null ? 0 : num(made.n),
+          ).toArray().length > 0;
+          return answer("open", noted ? null : `failed test run ${failure.url} not handed over: the previous run ${String(previous.request_id)} is still open`);
+        }
+        const suffix = `（自動テスト ${failure.runId} の失敗）`;
+        const title = [...str(r.title)].slice(0, 200 - [...suffix].length).join("") + suffix;
+        const day = slotDay(now);
+        const run = this.upsertItem(actor, {
+          item_id: newId(day), project: str(r.project), kind: "task", title, source_ref: failure.url,
+          state: "planned", parent_id: itemId, expected_revision: 0,
+        }).item;
+        const to = strOrNull(r.target);
+        this.handOver(actor, run, day, to, newId);
+        return answer("made", `failed test run ${failure.url}: ${run.item_id} ${handedText(String(this.loadHandoff(run.item_id)?.request_id), to)}`, run.item_id);
+      });
+    } catch (e) {
+      // Refused (the board is full, the project became 手元だけ for this
+      // destination, ...): answered with the reason, so the failure is not tried again.
+      if (!(e instanceof BoardError)) throw e;
+      return this.tx(() => answer("refused", `failed test run ${failure.url} not handed over: ${e.code}`));
     }
   }
 

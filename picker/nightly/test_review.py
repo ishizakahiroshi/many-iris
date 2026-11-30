@@ -85,6 +85,59 @@ class NightlyTests(unittest.TestCase):
             review.review(self.db,{**public,"public_trial":1})
             self.assertEqual(model.call_count,1)
 
+    def ci_fixture(self, receipts):
+        repo="owner/demo"
+        def run(id, workflow, **values):
+            return {"id":id,"run_attempt":1,"workflow_id":workflow,"head_branch":"main","event":"push","status":"completed",
+                    "conclusion":"failure","head_repository":{"full_name":"Owner/Demo"},"updated_at":"2026-12-01T00:20:00Z",**values}
+        runs={"workflow_runs":[
+            run(30,1,status="in_progress",conclusion=None),  # the newest run of workflow 1 is still running
+            run(29,1),                                        # so its older failure waits
+            run(28,2,run_attempt=2),                          # workflow 2's newest run failed: reported
+            run(27,2,conclusion="success"),
+            run(26,3,event="pull_request"),                   # a pull request's run is not the branch's
+            run(22,7,event="issue_comment"),                  # nor one started by someone's comment
+            run(25,4,head_repository={"full_name":"fork/demo"}),
+            run(24,5,event="schedule",conclusion="success"),
+            run(23,6,head_branch="feature"),
+        ]}
+        def gh(path, repo=None):
+            self.assertEqual(repo,"owner/demo")
+            return {"default_branch":"main"} if path=="" else runs
+        sent=[]
+        def board(op, **values):
+            if op=="ci_repos": return {"ok":True,"paused":False,"repos":[repo]}
+            self.assertEqual(op,"ci_failure")
+            sent.append(values)
+            return receipts.pop(0)
+        return gh, board, sent
+
+    def test_ci_failure_reports_the_newest_failed_run_of_each_workflow_once(self):
+        gh, board, sent = self.ci_fixture([{"ok":True,"paused":False,"made":1}])
+        with patch.object(review,"gh",side_effect=gh) as read, patch.object(review,"board",side_effect=board):
+            self.assertEqual(review.ci_failures(self.db),1)
+            at=int(review.dt.datetime(2026,12,1,0,20,tzinfo=review.dt.timezone.utc).timestamp()*1000)
+            self.assertEqual(sent,[{"repo":"owner/demo","run_id":28,"attempt":2,"url":"https://github.com/owner/demo/actions/runs/28","at":at}])
+            self.assertEqual(review.ci_failures(self.db),0)
+            self.assertEqual(len(sent),1,"each run and attempt is reported once")
+            self.assertEqual(read.call_count,3,"the default branch is read once a day")
+
+    def test_ci_failure_is_reported_again_after_the_board_resumes(self):
+        gh, board, sent = self.ci_fixture([{"ok":True,"paused":True,"made":0},{"ok":True,"paused":False,"made":1}])
+        with patch.object(review,"gh",side_effect=gh), patch.object(review,"board",side_effect=board):
+            self.assertEqual(review.ci_failures(self.db),0)
+            self.assertEqual(review.ci_failures(self.db),1)
+            self.assertEqual([values["run_id"] for values in sent],[28,28])
+
+    def test_ci_failure_reads_nothing_while_stopped_and_refuses_a_strange_repository(self):
+        with patch.object(review,"gh") as read, patch.object(review,"board",return_value={"ok":True,"paused":True,"repos":["owner/demo"]}):
+            self.assertEqual(review.ci_failures(self.db),0)
+            read.assert_not_called()
+        for repo in ("owner/demo/extra","-owner/demo","owner","../demo"):
+            with self.subTest(repo=repo), patch.object(review,"gh") as read, patch.object(review,"board",return_value={"ok":True,"paused":False,"repos":[repo]}):
+                with self.assertRaises(ValueError): review.ci_failures(self.db)
+                read.assert_not_called()
+
     def test_overlap_is_per_commit_and_ci_failure_changes_recommendation(self):
         self.assertEqual(review.detect_overlaps([("abc",["x","x"]),("def",["x"])]),[("x",["abc","def"])])
         self.assertIn("やる",review.machine_result({"id":"git-a","body":"終点のCI：test=failure"},""))

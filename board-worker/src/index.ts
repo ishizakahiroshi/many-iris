@@ -34,7 +34,7 @@ import { parseStatusOnly } from "./status-only";
 import { pollIntervals } from "./poll";
 import { invalid, validActor, validItemId } from "./rules";
 import { configuredHandoff } from "./configured-handoff";
-import { DEFAULT_LIMITS, Store, guarded, type Limits } from "./store";
+import { DEFAULT_LIMITS, GITHUB_OWNER, Store, guarded, type Limits } from "./store";
 import { HANDOFF_LEASE_MS } from "./resume";
 
 export interface Env {
@@ -65,6 +65,9 @@ export interface Env {
   BOARD_STATUS_ONLY?: string;
   /** Optional actor → interval in seconds for explicitly labeled estimates. */
   BOARD_POLL_INTERVALS?: string;
+  /** The GitHub owner of the repositories "自動テストが落ちたら" routines watch:
+   * a project's repository is <owner>/<project>. Unset or not an owner name: none can be made. */
+  BOARD_CI_OWNER?: string;
   /** Cloudflare Access settings for the people who read the page (see access.ts). */
   ACCESS_TEAM_DOMAIN?: string;
   ACCESS_AUD?: string;
@@ -117,11 +120,12 @@ export class BoardStore extends DurableObject<Env> {
     if (!policies) throw new Error("Invalid BOARD_STATUS_ONLY configuration");
     const origin = publicOrigin(env.BOARD_PUBLIC_ORIGIN);
     this.push = new OwnerPush(ctx.storage, origin ?? "");
+    const ciOwner = env.BOARD_CI_OWNER?.trim() ?? "";
     this.store = new Store(ctx.storage, limitsFrom(env), origin, policies, pollIntervals(env.BOARD_POLL_INTERVALS), (kind, seq, item) => {
       if (!origin?.startsWith("https://") || !this.pushEnabled()) return;
       this.push.enqueue({ id: kind + ":" + seq, body: "Irisの会話で返信を待っています。", url: conversationURL(origin, item) });
       this.pushPending = true;
-    });
+    }, GITHUB_OWNER.test(ciOwner) ? ciOwner : null);
     this.inbox = new ConfirmationInbox(ctx.storage);
     this.improvements = new Improvements(ctx.storage, this.store, newBacklogId);
     ctx.blockConcurrencyWhile(async () => {
@@ -273,6 +277,14 @@ export class BoardStore extends DurableObject<Env> {
     return guarded(() => this.inbox.list());
   }
   async review(agent: boolean, args: unknown) {
+    // The patrol's failed test runs (Store.ciFailure): work is made only under a routine the owner reserved.
+    const op = args !== null && typeof args === "object" ? (args as Record<string, unknown>).op : undefined;
+    if (agent && op === "ci_repos") return guarded(() => this.store.ciRepos());
+    if (agent && op === "ci_failure") {
+      const result = guarded(() => this.store.ciFailure(OWNER_ACTOR, args, newBacklogId));
+      if (result.ok && Number(result.made) > 0) this.pokeWatchers();
+      return result;
+    }
     const result=guarded(() => this.improvements.run(agent,args));
     if (result.ok && result.queued===true) this.pokeWatchers();
     return result;
@@ -872,8 +884,10 @@ export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const origin = publicOrigin(env.BOARD_PUBLIC_ORIGIN);
     if (origin === null) return failure(503, "CONFIG", "The board's public origin is not set up");
-    // The VPS can only consume explicitly submitted improvement inputs and return text.
-    // It has no board writer key and cannot dispatch work or perform owner actions.
+    // The VPS consumes explicitly submitted improvement inputs and returns text.
+    // It has no board writer key. The only work it can cause is what the owner
+    // granted on the page: the 48-hour review trial (pair) and the failed test
+    // runs of a repository under a routine the owner reserved (Store.ciFailure).
     if (new URL(request.url).pathname === MCP_PATH && request.headers.get("x-iris-review") === "1") {
       if (request.method !== "POST" || foreignOrigin(request,new URL(request.url))) return failure(403,"FORBIDDEN","Unsupported request");
       const auth = /^Bearer ([a-f0-9]{64})$/.exec(request.headers.get("authorization") ?? "");

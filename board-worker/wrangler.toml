@@ -20,6 +20,8 @@ command = "node scripts/sync-web.mjs"
 # Display estimate for the existing ten-minute MuseDev poll.
 BOARD_POLL_INTERVALS = '{"muse-dev":600}'
 BOARD_PUBLIC_ORIGIN = "https://iris.ishizakahiroshi.com"
+# 自動テストが落ちたら: a project's repository is <this owner>/<project> (public, read by the VPS patrol).
+BOARD_CI_OWNER = "ishizakahiroshi"
 
 # OAuth clients, grants and tokens (tokens and codes stored only as hashes).
 [[kv_namespaces]]
