@@ -15,6 +15,10 @@ import { fileURLToPath } from "node:url";
 
 const scanner = process.env.SECRETS_SCAN_SCRIPT ?? join(dirname(fileURLToPath(import.meta.url)), "secrets-scan.mjs");
 const repo = join(process.env.SECRETS_SCAN_TEST_TEMP ?? tmpdir(), `secrets-scan-test-${Date.now()}`);
+// Watchlist roots for the KB_ROOT / FAMILY_ROOT checks: one that is never made,
+// and one made empty (no CSV in it). Both sit next to the repository.
+const missingRoot = `${repo}-missing-root`;
+const emptyRoot = `${repo}-empty-root`;
 // An RFC1918 address, made here so the file itself has none.
 const leak = ["192", "168", "0", "77"].join(".");
 const body = Array.from({ length: 20 }, (_, i) => `line ${i + 1} of a synthetic note`).join("\n") + "\n";
@@ -27,8 +31,8 @@ function check(name, condition, detail = "") {
 }
 
 const git = (...args) => execFileSync("git", ["-c", "core.autocrlf=false", ...args], { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-function scan(cwd = repo) {
-  const env = { ...process.env, KB_ROOT: "", FAMILY_ROOT: "" };
+function scan(cwd = repo, roots = {}) {
+  const env = { ...process.env, KB_ROOT: "", FAMILY_ROOT: "", ...roots };
   const r = spawnSync(process.execPath, [scanner, "--staged", "--block"], { cwd, env, encoding: "utf8" });
   return r.status;
 }
@@ -97,10 +101,22 @@ try {
     return scan(join(repo, "sub")) === 1;
   })());
   git("reset", "-q", "--hard");
+
+  // KB_ROOT / FAMILY_ROOT: unset runs the structural patterns only (as above);
+  // set but missing must stop the commit (exit 2) instead of skipping the names.
+  mkdirSync(emptyRoot, { recursive: true });
+  appendFileSync(join(repo, "c.txt"), "a clean line\n");
+  git("add", "c.txt");
+  check("KB_ROOT set to a folder that is not there stops with exit 2", scan(repo, { KB_ROOT: missingRoot }) === 2);
+  check("FAMILY_ROOT set to a folder that is not there stops with exit 2", scan(repo, { FAMILY_ROOT: missingRoot }) === 2);
+  check("FAMILY_ROOT set to a folder without people.csv stops with exit 2", scan(repo, { FAMILY_ROOT: emptyRoot }) === 2);
+  check("KB_ROOT set to a folder that is there lets a clean change pass", scan(repo, { KB_ROOT: emptyRoot }) === 0);
+  git("reset", "-q", "--hard");
 } catch (e) {
   failures.push(`crashed: ${e.stack ?? e}`);
 } finally {
   rmSync(repo, { recursive: true, force: true });
+  rmSync(emptyRoot, { recursive: true, force: true });
 }
 
 console.log(`passed ${passed}, failed ${failures.length}`);
