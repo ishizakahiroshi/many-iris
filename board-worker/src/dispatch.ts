@@ -55,7 +55,9 @@ export interface BoardCalls {
   confirmDispatch(claimId: number, sessionId: string | null): Promise<Result>;
   markDispatchUnknown(claimId: number): Promise<Result>;
   refuseDispatch(claimId: number): Promise<Result>;
-  run(tool: string, actor: string, args: Record<string, unknown>): Promise<Result>;
+  /** The dispatcher's note on an item about a start (written in its name).
+   * Not a writer's free-form event: it still lands near the event limit. */
+  dispatchNote(itemId: string, text: string, ref: string | null): Promise<Result>;
   /** The owner's order and when each writer last came to the board. */
   routeOrder(): Promise<Result>;
   routeHandoff(actor: string, itemId: string, request: string, to: string, text: string, toSetBy: string): Promise<Result>;
@@ -239,11 +241,11 @@ export async function runDispatcher(deps: DispatchDeps): Promise<void> {
       // person to check. The attempt counts toward the caps (a key that stays
       // wrong stops at DISPATCH_MAX_PER_REQUEST), and a later tick may try again.
       await deps.board.refuseDispatch(claim.claim_id);
-      await deps.board.run("board_add_event", DISPATCH_ACTOR, {
-        item_id: item.item_id,
-        kind: "note",
-        text: `dispatch of ${request} to devin was refused (HTTP ${session.refused}): no session was started. A later tick tries again, at most ${DISPATCH_MAX_PER_REQUEST} times per request`,
-      });
+      await deps.board.dispatchNote(
+        String(item.item_id),
+        `dispatch of ${request} to devin was refused (HTTP ${session.refused}): no session was started. A later tick tries again, at most ${DISPATCH_MAX_PER_REQUEST} times per request`,
+        null,
+      );
       continue;
     }
     if (session === null) {
@@ -251,20 +253,19 @@ export async function runDispatcher(deps: DispatchDeps): Promise<void> {
       // Marking the claim unknown is the whole response: no automatic
       // retry, ever. A person settles it with board_resolve_dispatch.
       await deps.board.markDispatchUnknown(claim.claim_id);
-      await deps.board.run("board_add_event", DISPATCH_ACTOR, {
-        item_id: item.item_id,
-        kind: "note",
-        text: `dispatch of ${request} to devin is unknown: the start's answer was lost, so it will not be retried automatically. Check the Devin side, then settle it with board_resolve_dispatch`,
-      });
+      await deps.board.dispatchNote(
+        String(item.item_id),
+        `dispatch of ${request} to devin is unknown: the start's answer was lost, so it will not be retried automatically. Check the Devin side, then settle it with board_resolve_dispatch`,
+        null,
+      );
       continue;
     }
     await deps.board.confirmDispatch(claim.claim_id, session.session_id ?? null);
-    await deps.board.run("board_add_event", DISPATCH_ACTOR, {
-      item_id: item.item_id,
-      kind: "note",
-      text: `dispatched ${request} to devin session ${session.session_id ?? "unknown"}`,
-      // board_add_event takes no null ref; the field is simply left out.
-      ...(typeof session.url === "string" ? { ref: session.url } : {}),
-    });
+    await deps.board.dispatchNote(
+      String(item.item_id),
+      `dispatched ${request} to devin session ${session.session_id ?? "unknown"}`,
+      // A link that is not an https URL the board takes is left out (store.ts dispatchNote).
+      typeof session.url === "string" ? session.url : null,
+    );
   }
 }

@@ -42,7 +42,10 @@ check("owner and hold in a stored order are passed over", chooseByOrder(["owner"
 // dedupes. claimDispatch's body runs without awaiting, like the real one's
 // single transaction, so two ticks racing in these tests interleave the
 // same way they would against the Durable Object.
-function fakeBoard(items, { dispatched = 0, order = ["vps-claude", "local-claude", "devin"], seen = {}, orderOk = true } = {}) {
+// `nearlyFull`: the board's events are in their last part (store.ts
+// EVENT_RESERVE_SHARE), where a writer's board_add_event is refused but the
+// dispatcher's own records still land (store.ts dispatchNote).
+function fakeBoard(items, { dispatched = 0, order = ["vps-claude", "local-claude", "devin"], seen = {}, orderOk = true, nearlyFull = false } = {}) {
   const log = { routed: [], dispatched: [], events: [], claims: [], orderReads: 0 };
   const rows = [];
   for (let i = 0; i < dispatched; i++) rows.push({ request: "REQ-seed", at: Date.now(), status: "started", id: rows.length + 1 });
@@ -93,7 +96,12 @@ function fakeBoard(items, { dispatched = 0, order = ["vps-claude", "local-claude
       row.status = resolution === "retry" ? "resolved" : "started";
       return { ok: true, changed: true };
     },
-    async run(tool, actor, args) { log.events.push(args.text); return { ok: true }; },
+    async run(tool, actor, args) {
+      if (tool === "board_add_event" && nearlyFull) return { ok: false, error: { code: "BOARD_EVENT_LIMIT" } };
+      log.events.push(args.text);
+      return { ok: true };
+    },
+    async dispatchNote(itemId, text, ref) { log.events.push(text); log.noteRefs = [...(log.noteRefs ?? []), ref]; return { ok: true }; },
     async routeOrder() { log.orderReads++; return orderOk ? { ok: true, order, seen } : { ok: false }; },
     async routeHandoff(actor, itemId, request, to, text, toSetBy) { log.routed.push({ itemId, to, text, toSetBy, actor }); return { ok: true, changed: true }; },
   };
@@ -311,6 +319,19 @@ const startDevin = async () => { devinStarts++; return { session_id: `s${devinSt
   check("the board is told the start was refused, with the status", log.events.some((t) => t.includes("REQ-refused") && t.includes("refused (HTTP 401)") && !t.includes("unknown")), JSON.stringify(log.events));
   for (let i = 0; i < DISPATCH_MAX_PER_REQUEST + 2; i++) await runDispatcher({ board, startDevin: refusing });
   check("refused starts stop at the per-request cap", starts === DISPATCH_MAX_PER_REQUEST && log.dispatched.length === 0, `starts=${starts}`);
+}
+{
+  // In the last part of the event limit a writer's free-form event is
+  // refused; the dispatcher's own records of a start are not free-form and
+  // still land on the item.
+  const { board, log } = fakeBoard([item("full-ok", "devin"), item("full-lost", "devin"), item("full-no", "devin")], { nearlyFull: true });
+  const answers = { "REQ-full-ok": { session_id: "s-full", url: "https://app.devin.ai/sessions/full" }, "REQ-full-lost": null, "REQ-full-no": { refused: 403 } };
+  await runDispatcher({ board, startDevin: async (prompt) => answers[/request_id: (REQ-[0-9A-Za-z-]+)/.exec(prompt)?.[1]] ?? null });
+  check("near the event limit, the dispatcher still records a start, a lost start and a refusal",
+    log.events.some((t) => t.includes("dispatched REQ-full-ok")) &&
+    log.events.some((t) => t.includes("REQ-full-lost") && t.includes("unknown")) &&
+    log.events.some((t) => t.includes("REQ-full-no") && t.includes("refused (HTTP 403)")), JSON.stringify(log.events));
+  check("the recorded start keeps the session's link", (log.noteRefs ?? []).includes("https://app.devin.ai/sessions/full"), JSON.stringify(log.noteRefs));
 }
 
 // --- what a Devin answer means (spawnDevinSession), with a stand-in fetch

@@ -493,6 +493,21 @@ export class Store {
     });
   }
 
+  /** The dispatcher's own note on an item about a start it made (started,
+   * refused or unknown). It is the board's record of a hand-off, not a
+   * writer's free-form event, so it may use the last part of the event limit
+   * (insertEvent). Reached only from the scheduled dispatcher, never from a
+   * tool. */
+  dispatchNote(actor: string, itemId: string, text: string, ref: string | null): Record<string, unknown> {
+    if (!validLine(text, 2000, true)) throw invalid("text must be 1 to 2000 characters");
+    const reference = ref !== null && validHttpsUrl(ref) ? ref : null;
+    return this.tx(() => {
+      if (this.loadItem(itemId) === null) throw new BoardError("NOT_FOUND", "No such item");
+      const seq = this.insertEvent(itemId, Date.now(), actor, "note", text, reference);
+      return { ok: true, seq };
+    });
+  }
+
   /**
    * The `board_resolve_dispatch` tool: a person settles a dispatch whose
    * outcome was unknown, after looking at the Devin side themselves.

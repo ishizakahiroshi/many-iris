@@ -234,6 +234,9 @@ export class BoardStore extends DurableObject<Env> {
   async refuseDispatch(claimId: number): Promise<Record<string, unknown>> {
     return guarded(() => this.store.refuseDispatch(claimId));
   }
+  async dispatchNote(itemId: string, text: string, ref: string | null): Promise<Record<string, unknown>> {
+    return guarded(() => this.store.dispatchNote(DISPATCH_ACTOR, itemId, text, ref));
+  }
   async routeOrder(): Promise<Record<string, unknown>> {
     return guarded(() => this.store.routeOrder());
   }
