@@ -1464,9 +1464,12 @@ export class Store {
     // rejoins the fenced world, so it gets the next generation here and the
     // caller learns it from the answer. Its plain writes were the only ones
     // it could make until now; from here on it is fenced like any run.
+    // The owner resuming from the page is not a report from the run: only the
+    // lease is extended, and the last report stays as it was (lifecycle.ts
+    // reads a report after the accept as "running").
     this.sql.exec(
-      "UPDATE board_items SET handoff_state='accepted',handoff_heartbeat_at=?,handoff_lease_until=?,handoff_generation=COALESCE(handoff_generation,?) WHERE item_id=?",
-      now, now + this.leaseMs, nextGeneration(this.loadGeneration(itemId)), itemId,
+      "UPDATE board_items SET handoff_state='accepted',handoff_heartbeat_at=CASE WHEN ? THEN handoff_heartbeat_at ELSE ? END,handoff_lease_until=?,handoff_generation=COALESCE(handoff_generation,?) WHERE item_id=?",
+      byOwner ? 1 : 0, now, now + this.leaseMs, nextGeneration(this.loadGeneration(itemId)), itemId,
     );
     this.insertEvent(itemId, now, actor, "note", `resumed ${request}: the same run was confirmed still working`, null);
   }

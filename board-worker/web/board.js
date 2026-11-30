@@ -339,7 +339,14 @@ import { mountConfirmations } from './confirmations.js';
     talk.setAttribute('aria-label', '積んで任せ、そのまま会話を開く');
     const status = el('span', 'board-write-status');
     status.setAttribute('role', 'status');
+    // One add at a time: a second Enter (or a held-down key) before the answer adds nothing.
+    let sending = false;
     const send = async (andHand, andTalk) => {
+      if (sending) return;
+      sending = true;
+      try { await sendOnce(andHand, andTalk); } finally { sending = false; }
+    };
+    const sendOnce = async (andHand, andTalk) => {
       const text = title.value.trim();
       if (!text) { status.textContent = '題名を入れてください。'; return; }
       const now = new Date();
@@ -363,7 +370,7 @@ import { mountConfirmations } from './confirmations.js';
     button.addEventListener('click', () => send(false));
     ask.addEventListener('click', () => send(true));
     talk.addEventListener('click', () => send(true, true));
-    title.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.isComposing) send(false); });
+    title.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.isComposing && !event.repeat) send(false); });
     const how = el('div', 'board-write-row');
     how.append(el('span', 'board-write-note', '行き先'), to, ask, talk, button);
     row.append(title, select);

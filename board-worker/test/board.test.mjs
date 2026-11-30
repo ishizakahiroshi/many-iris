@@ -1231,6 +1231,19 @@ check("the chat page is served", chatPage.status === 200 && (await chatPage.text
   check("taken back, the work may move to another project", (await ownerCode2({ op: "take_back", item_id: "lock2" })) === "200 OK" &&
     code(await call(K.alpha, "board_upsert_item", { item_id: "lock2", project: "elsewhere" })) === "OK");
 
+  // The owner's resume from the page is not a report from the run.
+  await task("resume1");
+  await ownerCode2({ op: "hand", item_id: "resume1", to: "vps-claude" });
+  const resumeRequest = (await handoffOf("resume1"))?.request_id;
+  check("vps-claude takes resume1", (await call(K.vps, "board_accept_handoff", { item_id: "resume1", request_id: resumeRequest })).ok === true);
+  await new Promise((r) => setTimeout(r, 2300));
+  check("the owner marks the silent run unknown and resumes it from the page",
+    (await ownerCode2({ op: "mark_unknown", item_id: "resume1", request_id: resumeRequest })) === "200 OK" &&
+    (await ownerCode2({ op: "resume", item_id: "resume1", request_id: resumeRequest })) === "200 OK");
+  const resumedStatus = await call(K.alpha, "board_request_status", { item_id: "resume1" });
+  check("a run the owner resumed reports accepted, not running, until the run itself reports",
+    resumedStatus.lifecycle?.stage === "accepted", JSON.stringify(resumedStatus.lifecycle?.stage));
+
   // A continuation that cannot be handed over leaves no item behind.
   check("a session's item in a 手元だけ project", (await call(K.alpha, "board_upsert_item",
     { item_id: "session/90", project: "lockproj", kind: "task", title: "synthetic session", state: "in_progress" })).ok === true &&
