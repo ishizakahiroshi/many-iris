@@ -583,11 +583,12 @@ import { mountConfirmations } from './confirmations.js';
     box.append(list, status);
     host.append(box);
   }
-  // --- 話す: a conversation with the server's AI workers about one piece of
-  // work. Messages go to the board (op chat_send); the worker on the server
-  // takes the turn within a minute, continues from the whole conversation and
-  // answers. The page asks the board again every few seconds while open.
-  const chatTargets = [['vps-claude', 'VPS の claude -p'], ['vps-devin', 'Devin（VPS）']];
+  // --- 話す: a conversation with the AI workers about one piece of work.
+  // Messages go to the board (op chat_send); a worker on the server takes the
+  // turn within a minute, Claude Duet when it next looks at the board (every
+  // few hours); either continues from the whole conversation and answers. The
+  // page asks the board again every few seconds while open.
+  const chatTargets = [['vps-claude', 'VPS の claude -p'], ['vps-devin', 'Devin（VPS）'], ['duet', 'Claude Duet']];
   const isTalker = (who) => chatTargets.some(([t]) => t === who);
   function canTalk(item) {
     if (item.kind !== 'task') return false;
@@ -599,7 +600,7 @@ import { mountConfirmations } from './confirmations.js';
     const row = el('div', 'board-order');
     const button = el('button', 'quiet board-talk', '話す');
     button.type = 'button';
-    button.setAttribute('aria-label', '「' + short(item.title) + '」について VPS の AI と話す');
+    button.setAttribute('aria-label', '「' + short(item.title) + '」について AI と話す');
     // The Worker board has the chat page (/chat); the Rust board opens the conversation on this page.
     button.addEventListener('click', () => { if (lastData && lastData.route) location.href = '/chat#' + encodeURIComponent(item.item_id); else openChat(item.item_id); });
     row.append(button);
@@ -686,7 +687,9 @@ import { mountConfirmations } from './confirmations.js';
     if (!entries.length) list.append(el('p', 'empty', 'まだやり取りがありません。'));
     const state = $('board-chat-state');
     const open = data.open;
-    if (open && open.status === 'waiting') state.textContent = '送りました。' + talkerLabel(open.to) + ' が 1 分以内に拾います。';
+    if (open && open.status === 'waiting') state.textContent = '送りました。' + (open.to === 'duet'
+      ? 'Claude Duet が次に Iris を見に来たとき（数時間おき）に拾います。急ぐときは Duet のチャンネルで「Iris を見て」と頼んでください。'
+      : talkerLabel(open.to) + ' が 1 分以内に拾います。');
     else if (open && open.status === 'taken') state.textContent = talkerLabel(open.to) + ' が受けました。考えています（' + Math.max(1, Math.round((Date.now() - open.at) / 60000)) + ' 分）。';
     else if (identityWait(data.handoff)) state.textContent = identityWait(data.handoff);
     else if (data.handoff?.requester_declined_at) state.textContent = '担当が受付条件により見送りました。取り下げて、許可された依頼元から任せ直してください。';

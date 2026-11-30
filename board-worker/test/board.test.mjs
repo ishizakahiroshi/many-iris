@@ -945,7 +945,12 @@ check("a chat can start in a named repository before it has any cards", firstRep
 check("a repository path is not a project name", (await ownerCode({ op: "add", project: "../other", title: "x", new_repository: true })) === "400 INVALID");
 check("repository intake preserves status-only policy across letter case", (await ownerCode({ op: "add", project: "Quiet", title: "x", new_repository: true })) === "403 FORBIDDEN");
 const chatPage = await fetch(`${base}/chat`, { headers: jar });
-check("the chat page is served", chatPage.status === 200 && (await chatPage.text()).includes('src="/chat.js"'));
+const chatPageHtml = await chatPage.text();
+check("the chat page is served", chatPage.status === 200 && chatPageHtml.includes('src="/chat.js"'));
+// A missing element stops the whole page's setup (the partner's answer timing added one).
+const chatScriptIds = [...new Set([...(await (await fetch(`${base}/chat.js`, { headers: jar })).text()).matchAll(/\$\('([a-z0-9-]+)'\)/g)].map((m) => m[1]))];
+check("every element the chat page's script looks up is on the page", chatScriptIds.length > 30 && chatScriptIds.every((id) => chatPageHtml.includes(`id="${id}"`)),
+  JSON.stringify(chatScriptIds.filter((id) => !chatPageHtml.includes(`id="${id}"`))));
   check("the owner can switch partners", (await ownerCode({ op: "chat_send", item_id: orderWork, text: "Devin でも見て", to: "vps-devin" })) === "200 OK" &&
     (await chatOf(orderWork)).body.open?.to === "vps-devin");
   check("a worker cannot take a turn for the other worker", code(await call(K.vps, "board_chat_take", { item_id: orderWork, seq: (await chatOf(orderWork)).body.open.seq })) === "FORBIDDEN");
@@ -1288,6 +1293,47 @@ check("the chat page is served", chatPage.status === 200 && (await chatPage.text
   check("the owner sees Claude Duet's result on the original request", duetResult.ok === true &&
     duetItem?.handoff?.request_id === duetRequest.request_id && duetItem.handoff.state === "completed" &&
     duetItem.last_note?.actor === "duet" && duetItem.last_note.text === "Synthetic Duet result");
+
+  // --- Claude Duet as a conversation partner (owner decision 2026-12-01). The
+  // fixture is at its item limit here, so the conversation is about stop1,
+  // the work Claude Duet has just finished.
+  let duetChat = await chatOf("stop1");
+  check("a conversation about Claude Duet's work goes to Duet and shows its report",
+    duetChat.body.partner === "duet" && duetChat.body.targets?.includes("duet") &&
+      duetChat.body.notes?.some((n) => n.actor === "duet" && n.text === "Synthetic Duet result"),
+    JSON.stringify({ partner: duetChat.body.partner, targets: duetChat.body.targets }));
+  const pageScripts = await Promise.all(["/chat.js", "/board.js"].map(async (path) => (await fetch(`${base}${path}`, { headers: jar })).text()));
+  check("both pages offer every partner the board accepts",
+    Array.isArray(duetChat.body.targets) && duetChat.body.targets.every((t) => pageScripts.every((js) => js.includes(`['${t}', `))));
+  check("the owner talks to Claude Duet", (await ownerCode({ op: "chat_send", item_id: "stop1", text: "Duet に続きを聞きたい" })) === "200 OK" &&
+    (await chatOf("stop1")).body.open?.to === "duet");
+  check("Claude Duet's own work counts the waiting turn", (await call(duetToken, "board_my_work", {})).chat_turns === 1);
+  const duetTurn = (await call(duetToken, "board_chat_pending", {})).turns?.find((t) => t.item_id === "stop1");
+  check("Claude Duet sees the turn waiting for it", typeof duetTurn?.seq === "number", JSON.stringify(duetTurn));
+  check("a server worker neither sees nor takes Claude Duet's turn",
+    !(await call(K.vps, "board_chat_pending", {})).turns?.some((t) => t.item_id === "stop1") &&
+      code(await call(K.vps, "board_chat_take", { item_id: "stop1", seq: duetTurn?.seq })) === "FORBIDDEN");
+  const duetTaken = await call(duetToken, "board_chat_take", { item_id: "stop1", seq: duetTurn?.seq });
+  check("Claude Duet takes the turn and gets the conversation so far, its own report included",
+    duetTaken.turn?.text === "Duet に続きを聞きたい" && duetTaken.transcript?.some((e) => e.actor === "duet" && e.text === "Synthetic Duet result"),
+    JSON.stringify(duetTaken).slice(0, 400));
+  check("Claude Duet answers as duet", (await call(duetToken, "board_chat_reply", { item_id: "stop1", seq: duetTurn?.seq, text: "Synthetic Duet answer" })).ok === true);
+  duetChat = await chatOf("stop1");
+  check("the page shows Claude Duet's answer", duetChat.body.open === null && duetChat.body.messages?.at(-1)?.actor === "duet" &&
+    duetChat.body.messages.at(-1).text === "Synthetic Duet answer", JSON.stringify(duetChat.body.messages?.at(-1)));
+  check("Claude Duet cannot read an attachment of a conversation it was not talked to in",
+    code(await call(duetToken, "board_chat_attachment", { attachment_id: attId })) === "FORBIDDEN");
+  r = await upload("stop1", "duet.txt", "Duet に渡す合成の本文");
+  const duetAtt = (await r.json()).attachment?.id ?? "";
+  check("the owner sends Claude Duet an attachment", duetAtt !== "" &&
+    (await ownerCode({ op: "chat_send", item_id: "stop1", text: "これも見て", attachments: [duetAtt] })) === "200 OK");
+  const duetRead = await call(duetToken, "board_chat_attachment", { attachment_id: duetAtt });
+  check("Claude Duet reads an attachment of its own conversation", duetRead.ok === true && duetRead.text === "Duet に渡す合成の本文", JSON.stringify(duetRead).slice(0, 200));
+  check("Claude Duet still cannot read the other conversation's attachment",
+    code(await call(duetToken, "board_chat_attachment", { attachment_id: attId })) === "FORBIDDEN");
+  const duetTurn2 = (await call(duetToken, "board_chat_pending", {})).turns?.find((t) => t.item_id === "stop1");
+  await call(duetToken, "board_chat_take", { item_id: "stop1", seq: duetTurn2?.seq });
+  check("Claude Duet answers the turn with the attachment", (await call(duetToken, "board_chat_reply", { item_id: "stop1", seq: duetTurn2?.seq, text: "読みました" })).ok === true);
 
   // --- status-only reporting (#50): the "quiet" project runs as muse and
   // reports the fixed status words only. The receiving side refuses free

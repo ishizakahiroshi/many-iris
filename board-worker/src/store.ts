@@ -224,10 +224,13 @@ const ROUTINE_END = `CREATE TRIGGER IF NOT EXISTS routine_end AFTER UPDATE OF st
   BEGIN UPDATE routines SET ended=1 WHERE item_id=NEW.item_id AND ended=0; END`;
 /** The longest message in a conversation (characters). */
 export const CHAT_TEXT_MAX = 20000;
-/** Who can be talked to: the server's workers (owner decision 2026-11-21). */
-export /** The project of a chat started with no project (the chat page's 案件なし). */
-const CHAT_PROJECT = "chat";
-const CHAT_TARGETS = ["vps-claude", "vps-devin"] as const;
+/** The project of a chat started with no project (the chat page's 案件なし). */
+export const CHAT_PROJECT = "chat";
+/** The server's workers, on the owner's own server (owner decision 2026-11-21). */
+const SERVER_CHAT_TARGETS = ["vps-claude", "vps-devin"] as const;
+/** Who can be talked to: the server's workers and Claude Duet (owner decision 2026-12-01).
+ * Duet answers when it next looks at the board (every few hours), not within a minute. */
+const CHAT_TARGETS = [...SERVER_CHAT_TARGETS, "duet"] as const;
 const CHAT_WORKERS = [...CHAT_TARGETS, MUSE_DEV];
 const MUSE_CHAT_ID = /^chat-muse\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 /** A turn taken this long ago without an answer may be taken again by the same worker (its run died). */
@@ -237,6 +240,7 @@ const MAX_CHAT_MESSAGES = 100000;
 const CHAT_TRANSCRIPT_CHARS = 120000;
 const CHAT_RESULT_LINKS = 10;
 const isChatTarget = (v: unknown): v is string => typeof v === "string" && (CHAT_TARGETS as readonly string[]).includes(v);
+const isServerWorker = (v: unknown): boolean => typeof v === "string" && (SERVER_CHAT_TARGETS as readonly string[]).includes(v);
 
 /** writer_seen is written at most this often per writer, not on every call. */
 const SEEN_EVERY_MS = 30 * 1000;
@@ -782,12 +786,16 @@ export class Store {
     if (num(rows[0].at) < Date.now() - ATTACHMENT_TTL_MS) throw new BoardError("NOT_FOUND", "This attachment has expired");
     return { id, item_id: str(rows[0].item_id), name: str(rows[0].name), bytes: num(rows[0].bytes), chars: num(rows[0].chars), mime: strOrNull(rows[0].mime ?? null) };
   }
-  /** The `board_chat_attachment` tool's checks: only the server's workers read attachments. */
+  /** The `board_chat_attachment` tool's checks: only the conversation partners read attachments.
+   * Claude Duet runs outside the owner's machines, so it reads only the attachments of the
+   * conversations the owner talked to it in. */
   attachmentForWorker(actor: string, input: unknown): { meta: ReturnType<Store["attachmentMeta"]>; offset: number; limit: number } {
     const obj = asObject(input);
     onlyKeys(obj, ["attachment_id", "offset", "limit"]);
-    if (!isChatTarget(actor)) throw new BoardError("FORBIDDEN", "Only the server's workers read attachments");
+    if (!isChatTarget(actor)) throw new BoardError("FORBIDDEN", "Only the conversation partners read attachments");
     const meta = this.attachmentMeta(requiredStr(obj, "attachment_id"));
+    if (!isServerWorker(actor) && !this.talkedTo(meta.item_id, actor))
+      throw new BoardError("FORBIDDEN", `${actor} reads only the attachments of the conversations it was talked to in`);
     this.requireChatAllowed(this.loadItem(meta.item_id)?.project ?? null);
     const offset = has(obj, "offset") ? obj.offset : 0;
     const limit = has(obj, "limit") ? obj.limit : READ_MAX_CHARS;
@@ -795,7 +803,13 @@ export class Store {
     if (!nonNegativeInteger(limit) || (limit as number) < 1) throw invalid("limit must be a positive integer");
     return { meta, offset: offset as number, limit: Math.min(limit as number, READ_MAX_CHARS) };
   }
-  /** The item's notes written by the server's workers (its runs' progress and results), oldest first. */
+  /** Whether the owner sent this partner a message in the item's conversation. */
+  private talkedTo(itemId: string, partner: string): boolean {
+    return this.sql.exec(
+      "SELECT 1 FROM chat_messages WHERE item_id=? AND role='owner' AND to_target=? LIMIT 1", itemId, partner,
+    ).toArray().length > 0;
+  }
+  /** The item's notes written by the conversation partners and MuseDev (its runs' progress and results), oldest first. */
   private workerNotes(itemId: string): Record<string, unknown>[] {
     return (this.sql.exec(
       `SELECT seq,at,actor,text,ref FROM board_events WHERE item_id=? AND kind<>'state_change' AND actor IN (${CHAT_WORKERS.map(() => "?").join(",")}) ORDER BY seq`,
@@ -875,10 +889,11 @@ export class Store {
       const item = this.loadItem(itemId);
       if (item === null) throw new BoardError("NOT_FOUND", "No such item");
       if (item.kind !== "task") throw new BoardError("FORBIDDEN", "Only work (kind task) has a conversation");
-      // The conversation partners are the server's workers: a 手元だけ project's work does not go to the server.
+      // The conversation partners run outside the owner's PC (the server's workers, Claude Duet):
+      // a 手元だけ project's work does not leave it.
       this.requireChatAllowed(item.project);
       if (this.projectIsLocal(item.project))
-        throw new BoardError("FORBIDDEN", `Project ${item.project} is 手元だけ: its work is not talked over with the server's AI`);
+        throw new BoardError("FORBIDDEN", `Project ${item.project} is 手元だけ: its work is not talked over with an AI outside the PC`);
       const activeHandoff = this.loadHandoff(itemId);
       if (MUSE_CHAT_ID.test(itemId) && activeHandoff?.state !== "completed")
         throw new BoardError("HANDOFF_CONFLICT", "The linked request is not complete");
@@ -930,7 +945,7 @@ export class Store {
     const itemId = requiredStr(obj, "item_id");
     if (!nonNegativeInteger(obj.seq)) throw invalid("seq must be the turn's number");
     const seq = obj.seq as number;
-    if (!isChatTarget(actor)) throw new BoardError("FORBIDDEN", "Only the server's workers answer conversations");
+    if (!isChatTarget(actor)) throw new BoardError("FORBIDDEN", "Only the conversation partners answer conversations");
     return this.tx(() => {
       this.refuseWhilePaused();
       const rows = this.sql.exec(

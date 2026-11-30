@@ -211,7 +211,7 @@ export const TOOLS: Json[] = [
   ),
   tool(
     "board_chat_pending",
-    "For the server's workers (vps-claude, vps-devin): the conversation turns the owner sent to you that wait for an answer, oldest first. Each is an owner message on an item; take one with board_chat_take before working on it.",
+    "For the conversation partners (the server's workers vps-claude and vps-devin, and Claude Duet as duet): the conversation turns the owner sent to you that wait for an answer, oldest first. Each is an owner message on an item; take one with board_chat_take before working on it.",
     {},
     [],
   ),

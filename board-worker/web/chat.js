@@ -1,13 +1,19 @@
 'use strict';
 
-// The chat page (/chat): the conversations with the server's AI workers, laid
-// out like a chat app. A list of conversations on the left, the open one on the
-// right. Everything is the board's own data: a conversation is a piece of work
-// (kind task) and its messages (op chat_send, GET /api/board/chat). A new chat
-// puts its first line on the pile and hands it to the chosen partner at once.
+// The chat page (/chat): the conversations with the AI workers (the server's
+// workers and Claude Duet), laid out like a chat app. A list of conversations
+// on the left, the open one on the right. Everything is the board's own data: a
+// conversation is a piece of work (kind task) and its messages (op chat_send,
+// GET /api/board/chat). A new chat puts its first line on the pile and hands it
+// to the chosen partner at once.
 (() => {
   const $ = (id) => document.getElementById(id);
-  const partners = [['vps-claude', 'VPS の claude -p'], ['vps-devin', 'Devin（VPS）']];
+  const partners = [['vps-claude', 'VPS の claude -p'], ['vps-devin', 'Devin（VPS）'], ['duet', 'Claude Duet']];
+  // Claude Duet looks at the board on its own schedule (every few hours), so its
+  // answer does not come within minutes like the server's workers' answers.
+  const duet = 'duet';
+  const duetWhen = 'Claude Duet が次に Iris を見に来たとき（数時間おき）';
+  const duetHurry = '急ぐときは Duet のチャンネルで「Iris を見て」と頼んでください。';
   const museDev = 'muse-dev';
   const isMuseChat = (id) => typeof id === 'string' && id.startsWith('chat-muse/');
   const partnerLabel = (who) => who === museDev ? 'MuseDev' : (partners.find(([t]) => t === who) || [null, who])[1];
@@ -254,8 +260,9 @@
       wait = '受理後の実行状態が不明です。自動でやり直しません。';
     } else if (!h && linked) {
       wait = '現在の依頼はありません。取り下げられた依頼を自動で送り直しません。';
-    } else if (open && open.status === 'waiting') wait = partnerLabel(open.to) + ' が 1 分以内に拾います…';
+    } else if (open && open.status === 'waiting') wait = open.to === duet ? duetWhen + 'に拾います。' + duetHurry : partnerLabel(open.to) + ' が 1 分以内に拾います…';
     else if (open && open.status === 'taken') wait = partnerLabel(open.to) + ' が考えています（' + Math.max(1, Math.round((Date.now() - open.at) / 60000)) + ' 分）…';
+    else if (h?.state === 'requested' && h.to === duet) wait = duetWhen + 'に受け取ります。' + duetHurry;
     else if (data.handoff && ['requested', 'accepted'].includes(data.handoff.state)) wait = partnerLabel(data.handoff.accepted_by || data.handoff.to) + ' が作業しています。終わると、ここに結果が出ます…';
     if (data.messages?.at(-1)?.status === 'owner_reply_required') wait = 'あなたの返信を待っています。';
     if (wait) log.append(el('div', 'chat-typing', wait));
@@ -600,6 +607,14 @@
     });
     for (const id of ['chat-start-partner', 'chat-partner', 'chat-muse-replacement']) for (const [v, l] of partners) $(id).append(option(v, l));
     $('chat-start-partner').append(option(museDev, 'MuseDev'));
+    // When the answer comes depends on the partner: Duet only when it next looks.
+    const startTiming = () => {
+      $('chat-start-timing').textContent = $('chat-start-partner').value === duet
+        ? '返事は、' + duetWhen + 'に届きます。' + duetHurry
+        : '返事は 1〜数分で届きます。';
+    };
+    $('chat-start-partner').addEventListener('change', startTiming);
+    startTiming();
     $('chat-muse-reroute').addEventListener('submit', async (event) => {
       event.preventDefault();
       const button = $('chat-muse-reroute-button');
