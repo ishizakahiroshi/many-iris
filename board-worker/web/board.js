@@ -1105,6 +1105,8 @@ import { mountConfirmations } from './confirmations.js';
         ['paused', 'route', 'scopes', 'poll_by_queue'].every(key => JSON.stringify(previous[key]) === JSON.stringify(next[key]));
       if (clockOnly) updateConnection(next);
       else render(next);
+      // Also on a clock-only read: a run's lease expires without a new revision.
+      renderTurns(next);
       const through = next.next_since_seq;
       if (selectedView() !== 'cards' && history.cursor < through) {
         $('board-history-status').textContent = '実績の履歴を読み込み中…';
@@ -1126,7 +1128,65 @@ import { mountConfirmations } from './confirmations.js';
       if (reloadQueued) { reloadQueued = false; load(true); }
     }
   }
-  mountConfirmations();
+  // あなたの番: work that waits for the owner in every project (the project
+  // filter does not apply), the oldest wait first. Rows are read from the
+  // board's records each time, so a wait that is resolved is gone on the next
+  // read. The confirmations below them come from their own list.
+  let turnRows = null;
+  let turnShown = null;
+  let confirmationCount;
+  function ownerTurns(data) {
+    const now = Number(data.generated_at) || Date.now();
+    const chatOpen = canWrite && Boolean(data.route);
+    const turns = [];
+    for (const item of Array.isArray(data.items) ? data.items : []) {
+      const h = item.handoff;
+      const wait = item.chat?.owner_wait;
+      let turn = null;
+      if (wait?.kind === 'reply') turn = { kind: '返信待ち', at: wait.at, chat: true, todo: '担当があなたの返信を待っています。会話で返信してください。' };
+      else if (wait?.kind === 'context') turn = { kind: '判断待ち', at: wait.at, chat: true, todo: '会話の前半が担当に渡らないため、作業を始めていません。前の会話を確かめ、指示を書いて送り直してください。' };
+      else if (identityWait(h)) turn = { kind: '本人確認待ち', at: h.requested_at, chat: h.identity_reply_via !== 'slack', todo: identityWait(h) };
+      else if (h?.state === 'requested' && h.to === 'hold') turn = { kind: '保留', at: h.requested_at, todo: 'おまかせの順番の相手が、だれも拾いませんでした。カードで行き先を選んでください。' };
+      else if (h?.requester_declined_at) turn = { kind: '見送り', at: h.requester_declined_at, todo: '担当が受付条件により見送りました。カードで取り下げて、任せ直してください。' };
+      // Same rule as resume.ts leaseExpired, also between two revisions.
+      else if (h?.state === 'unknown' || (h?.state === 'accepted' && (h.lease_expired === true || (Number.isFinite(h.lease_until) && now > h.lease_until))))
+        turn = { kind: '状態不明', at: h.lease_until ?? h.heartbeat_at ?? h.requested_at, todo: '担当からの連絡が途絶えました。カードで、止まったか続いているかを選んでください。' };
+      else if (h?.state === 'accepted' && h.phase === '回答待ち') turn = { kind: '回答待ち', at: h.phase_at, todo: '担当が「回答待ち」を報告しています。担当の画面か会話で答えてください。' };
+      if (!turn) continue;
+      const at = Number(turn.at);
+      turns.push({ ...turn, chat: turn.chat === true && chatOpen, at: Number.isFinite(at) && at > 0 ? at : null,
+        item_id: item.item_id, project: item.project, title: item.title });
+    }
+    return turns.sort((a, b) => (a.at ?? Infinity) - (b.at ?? Infinity));
+  }
+  function turnRow(turn) {
+    const line = el('li', 'board-turn');
+    const copy = el('div');
+    copy.append(el('small', null, [turn.project, turn.kind, turn.at === null ? '時刻不明' : phaseTime.format(turn.at) + ' から'].join(' ／ ')),
+      el('h3', null, turn.title), el('p', null, turn.todo));
+    const open = el('a', 'board-turn-open', turn.chat ? '会話を開く' : 'カードを見る');
+    open.href = turn.chat ? '/chat#' + encodeURIComponent(turn.item_id) : '#';
+    open.setAttribute('aria-label', '「' + short(turn.title) + '」の' + (turn.chat ? '会話を開く' : 'カードを見る'));
+    if (!turn.chat) open.addEventListener('click', (event) => { event.preventDefault(); search(turn.item_id); });
+    line.append(copy, open);
+    return line;
+  }
+  function showTurnCount() {
+    if (turnRows === null) return;
+    const pending = confirmationCount ?? 0;
+    $('turn-count').textContent = (turnRows.length + pending) + '件';
+    $('turn-status').textContent = turnRows.length || pending || confirmationCount === null || confirmationCount === undefined ? '' : 'あなたの番はありません。';
+  }
+  function renderTurns(data) {
+    turnRows = ownerTurns(data);
+    const shown = JSON.stringify(turnRows);
+    if (shown !== turnShown) {
+      $('turn-list').replaceChildren(...turnRows.map(turnRow));
+      turnShown = shown;
+    }
+    showTurnCount();
+  }
+  mountConfirmations((count) => { confirmationCount = count; showTurnCount(); });
   $('board-refresh').addEventListener('click', () => load(true));
   document.addEventListener('visibilitychange', () => { if (!document.hidden) load(); });
   setInterval(() => { if (!document.hidden) load(); }, 60000);

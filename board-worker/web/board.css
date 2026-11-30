@@ -167,5 +167,6 @@ body.chat-open::before{content:"";position:fixed;inset:0;background:rgba(36,31,2
 .board-confirmations li p { white-space: pre-wrap; }
 .board-confirmations small { color: var(--soft); }
 .board-confirmations button { min-height: 44px; min-width: 54px; }
-#confirmation-status { margin: 5px 0 0; }
-#confirmation-status:empty { display: none; }
+.board-turn-open { display: inline-flex; align-items: center; min-height: 44px; padding: 0 12px; border: 1px solid var(--line); border-radius: 8px; white-space: nowrap; }
+#turn-status, #confirmation-status { margin: 5px 0 0; }
+#turn-status:empty, #confirmation-status:empty { display: none; }

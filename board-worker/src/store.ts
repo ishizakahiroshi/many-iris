@@ -743,12 +743,25 @@ export class Store {
       },
     };
   }
-  /** Per item: how many messages, whether a turn waits for an answer, and the newest message's time (cards and the chat list). */
-  chatSummary(): Map<string, { messages: number; open: boolean; last_at: number }> {
-    const out = new Map<string, { messages: number; open: boolean; last_at: number }>();
+  /** Per item: how many messages, whether a turn waits for an answer, and the newest message's time (cards and the chat list).
+   * `owner_wait` says that the conversation waits for the owner, with the same rules as the chat page:
+   * "reply" when the newest message asks for the owner's reply, "context" when the owner's newest
+   * message was held because earlier conversation would be omitted (one open turn per item, so a
+   * held newest owner message leaves no open turn). Absent when nothing waits for the owner. */
+  chatSummary(): Map<string, { messages: number; open: boolean; last_at: number; owner_wait?: { kind: "reply" | "context"; at: number } }> {
+    const out = new Map<string, { messages: number; open: boolean; last_at: number; owner_wait?: { kind: "reply" | "context"; at: number } }>();
     for (const r of this.sql.exec(
       "SELECT item_id,COUNT(*) AS n,SUM(CASE WHEN status IN ('waiting','taken') THEN 1 ELSE 0 END) AS o,MAX(at) AS last_at FROM chat_messages GROUP BY item_id",
     ).toArray() as Row[]) out.set(str(r.item_id), { messages: num(r.n), open: num(r.o) > 0, last_at: num(r.last_at) });
+    // Both statuses stay on old rows, so only the newest (owner) message counts.
+    for (const r of this.sql.exec(
+      `SELECT m.item_id,m.status,m.at FROM chat_messages m
+       WHERE m.status IN ('owner_reply_required','context_waiting')
+         AND m.seq=(SELECT MAX(seq) FROM chat_messages WHERE item_id=m.item_id AND (m.status='owner_reply_required' OR role='owner'))`,
+    ).toArray() as Row[]) {
+      const summary = out.get(str(r.item_id));
+      if (summary) summary.owner_wait = { kind: r.status === "owner_reply_required" ? "reply" : "context", at: num(r.at) };
+    }
     return out;
   }
   /** The owner sends a message (from the page only: ownerWrite). One open turn per item. */

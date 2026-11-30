@@ -1,8 +1,9 @@
 // Owner actions go only to the Access-protected route. Each control closes over
 // its opaque row ID, even when another client refreshes or answers first.
-export function mountConfirmations() {
+// `onCount` gets the number of pending confirmations, or null when the list
+// could not be read; the board adds it to the other turns waiting for the owner.
+export function mountConfirmations(onCount = () => {}) {
   const list = document.getElementById('confirmation-list');
-  const count = document.getElementById('confirmation-count');
   const status = document.getElementById('confirmation-status');
   let version = 0;
   let previous = null;
@@ -52,14 +53,14 @@ export function mountConfirmations() {
         list.replaceChildren(...data.items.map(row));
         previous = next;
       }
-      count.textContent = data.items.filter((item) => item.state === 'pending').length + '件';
-      status.textContent = data.items.length ? '' : '確認待ちはありません。';
+      status.textContent = '';
+      onCount(data.items.filter((item) => item.state === 'pending').length);
     } catch {
       if (current !== version) return;
       previous = null;
-      count.textContent = '—';
       list.replaceChildren();
       status.textContent = '確認待ちを取得できません。「読み直す」で再取得できます。';
+      onCount(null);
     }
   }
 
