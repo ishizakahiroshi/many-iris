@@ -1,4 +1,5 @@
 import { bindDictation, speak } from './voice-input.js';
+import { candidateLine } from './improvement-count.js';
 const el = id => document.getElementById(id);
 const make = (tag, text='') => Object.assign(document.createElement(tag), {textContent:text});
 const message = text => { el('message').textContent=text; };
@@ -79,7 +80,7 @@ async function refresh(){
   el('nights').replaceChildren(...(data.nights??[]).map(n=>make('li',n.detail)));
   const missing=items.filter(i=>i.choice==='やる' && i.closure?.kind==='missing');
   const frozen=items.filter(i=>i.choice==='凍結').length;
-  el('summary').textContent='全 '+items.length+' 件 ／ やる '+items.filter(i=>i.choice==='やる').length+' 件（引き継ぎ漏れの候補 '+missing.length+' 件） ／ 凍結 '+frozen+' 件 ／ 完了 '+items.filter(i=>i.choice==='完了').length+' 件';
+  el('summary').textContent='全 '+items.length+' 件 ／ やる '+items.filter(i=>i.choice==='やる').length+' 件 ／ '+candidateLine(data.check,missing.length)+' ／ 凍結 '+frozen+' 件 ／ 完了 '+items.filter(i=>i.choice==='完了').length+' 件';
   pairs=data.pairs??[];
   pilotUntil=data.pilotUntil??0;
   const enabled=pilotUntil>Date.now();

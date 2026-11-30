@@ -124,9 +124,13 @@ def collect(db):
 
 # Only promote explicit remaining work from a maintainer's closing discussion.
 REMAINS = re.compile(r"残(?:作業|課題|件|る(?:作業|運用確認|課題))|未対応|要対応|要実装|(?:引き継ぎ先|引継ぎ先|担当)(?:は|が)?未定|引き続き.{0,25}(?:必要|対応する)|still needs?|remains to be|remaining (?:work|task)|needs a follow[- ]?up", re.I)
-HANDOFF = re.compile(r"引き継|集約|取り込|移管|追います|からたどれ|継続|引き受け|対応先|tracked (?:in|by)|follow[- ]?up|superseded|replaced by|moved to", re.I)
+HANDOFF = re.compile(r"引き継|集約|取り込|移管|追います|からたどれ|継続|引き受け|対応先|(?:で|にて)対応(?:します|する|予定)|tracked (?:in|by)|follow[- ]?up|superseded|replaced by|moved to", re.I)
 NO_WORK = re.compile(r"残(?:作業|課題|件)(?:は|が|も)?[：:\s]*(?:なし|無し|ない|ありません|ゼロ|0件)|未対応(?:は|が)?(?:なし|ありません)|no (?:remaining work|follow[- ]?up)|nothing (?:remains|outstanding)", re.I)
 PROOF = re.compile(r"検証済|(?:検証|確認|実装|試行|照合|修正|反映)(?:しました|済み|した)|verified|implemented|tested", re.I)
+# A maintainer taking the remaining work back later; the newest such note decides.
+WITHDRAWN = re.compile(r"不要にな(?:りました|った)|取り下げ|やらないことに|no longer (?:needed|necessary)", re.I)
+# A link in parentheses given as a reference (参考・参照) is not where the work went.
+REFERENCE = re.compile(r"[（(][^（）()]*?(?:参考|参照|\bsee\b|\bcf\.)[^（）()]*[）)]", re.I)
 
 def closing_note(row):
     total = row.get("comments", 0)
@@ -146,7 +150,7 @@ def closing_note(row):
             if not re.fullmatch(re.escape(row["html_url"]) + r"#issuecomment-\d+",url):
                 continue
             body = re.sub(r"```[\s\S]*?(?:```|$)|`[^`\n]*`|(?m:^\s*>[^\n]*)", "", note["body"] or "")
-            if any(pattern.search(body) for pattern in (REMAINS,HANDOFF,NO_WORK,PROOF)):
+            if any(pattern.search(body) for pattern in (REMAINS,HANDOFF,NO_WORK,PROOF,WITHDRAWN)):
                 return body, url
     return "", row["html_url"]
 
@@ -158,7 +162,7 @@ def classify_closure(row, targets):
     for index, sentence in enumerate(statements):
         outstanding = bool(REMAINS.search(NO_WORK.sub("",sentence)))
         # A maintainer may explicitly defer work or confirm that it was finished.
-        if re.search(r"凍結|見送|不要|対応済|完了済|(?:でしたが|だったが).{0,25}(?:修正|解消|対応)しました|won.t (?:fix|do)|out of scope",sentence,re.I):
+        if re.search(r"凍結|見送|不要|取り下げ|対応済|完了済|(?:でしたが|だったが).{0,25}(?:修正|解消|対応)しました|won.t (?:fix|do)|out of scope|no longer (?:needed|necessary)",sentence,re.I):
             outstanding = False
         if not outstanding and not HANDOFF.search(sentence):
             continue
@@ -170,6 +174,7 @@ def classify_closure(row, targets):
                 break
         if outstanding and index+1<len(statements) and HANDOFF.search(statements[index+1]) and not REMAINS.search(statements[index+1]):
             sentence += " "+statements[index+1]
+        sentence = REFERENCE.sub(" ", sentence)
         base = "https://github.com/" + REPO + "/"
         sentence = re.sub(re.escape(base)+r"(?:issues|pull)/(\d+)\b", r" #\1 ", sentence)
         numbers = re.findall(r"(?<![\w/#.-])#([1-9][0-9]*)",sentence,flags=re.ASCII)
@@ -394,6 +399,11 @@ def review(db,item):
 def diagnostic(exc):
     return type(exc).__name__+(" HTTP "+str(exc.code) if isinstance(exc,urllib.error.HTTPError) else "")
 
+def check_failed():
+    """Tells the board this Issue・PR check did not finish: the morning count keeps its last finished time and number."""
+    try: board("checked",outcome="failed")
+    except (ValueError,KeyError,OSError,RuntimeError): pass
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--nightly",action="store_true")
@@ -414,9 +424,13 @@ def main():
     due=args.scheduled and now.hour>=2 and get(db,"night-date")!=now_day()
     errors=[]
     if args.nightly or due:
+        checked=False
         try:
             commits=collect(db)
             changes=discover(db)
+            # The morning count moves only here, when every Issue・PR was read (the minute status does not move it).
+            board("checked",outcome="ok")
+            checked=True
             scope=now_day()+" "+commits+" ／ Issue・PR更新 "+str(changes)+"件"
             board("night",day=now_day(),detail=scope[:490])
             put(db,"last-night",scope)
@@ -426,13 +440,16 @@ def main():
             put(db,"issue-checked",int(now.timestamp()))
         except (ValueError,KeyError,OSError,RuntimeError) as exc:
             errors.append("夜間収集 "+diagnostic(exc))
+            if not checked: check_failed()
     elif args.scheduled and (not get(db,"issue-since-v3") or now.timestamp()-(get(db,"issue-checked") or 0)>=900):
         try:
             changes=discover(db)
+            board("checked",outcome="ok")
             put(db,"issue-checked",int(now.timestamp()))
             if changes: scope+=" ／ 日中のIssue・PR更新 "+str(changes)+"件"
         except (ValueError,KeyError,OSError,RuntimeError) as exc:
             errors.append("日中収集 "+diagnostic(exc))
+            check_failed()
     if args.nightly or (args.scheduled and now.timestamp()-(get(db,"ci-checked") or 0)>=900):
         try:
             made=ci_failures(db)

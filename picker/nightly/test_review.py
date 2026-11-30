@@ -1,6 +1,9 @@
 import os
 import sqlite3
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 os.environ.setdefault("IRIS_REVIEW_REPO","example/test")
 os.environ.setdefault("IRIS_REVIEW_BOARD","https://example.test")
@@ -34,6 +37,10 @@ class NightlyTests(unittest.TestCase):
             ("残作業： なし。","done",[]),
             ("引き継ぎ先は未定です。","missing",[]),
             ("残作業は利用の機会があるまで凍結します。","done",[]),
+            # The wording of the 2026-11-28 recheck (docs/obsidian/report_skill_iris-nightly-review_2026-11-28.md).
+            ("残作業は再試行の検証です（参考資料は #5）。","missing",[]),
+            ("残作業は再試行の検証です（仕様書 https://example.org/manual 参照）。","missing",[]),
+            ("残作業は再試行の検証です。\n#5 で対応します。","done",[source+"5"]),
         ]
         for note,kind,links in cases:
             with self.subTest(note=note), patch.object(review,"closing_note",return_value=(note,source+"8")), patch.object(review,"gh",return_value=target) as gh:
@@ -50,6 +57,29 @@ class NightlyTests(unittest.TestCase):
         with patch.object(review,"gh",return_value=[note,{**note,"body":"> 残作業あり"},{**note,"author_association":"NONE","body":"未対応あり"}]):
             result=review.classify_closure(row,{})
             self.assertEqual((result["kind"],result["evidence"]),("frozen",note["html_url"]))
+
+    def test_withdrawn_remaining_work_is_not_a_candidate(self):
+        source="https://github.com/"+review.REPO+"/issues/8"
+        row={"number":8,"html_url":source,"closed_at":"2026-02-03T01:00:00Z","comments":2,"state_reason":"completed"}
+        stated={"body":"残作業は再試行の検証です。","author_association":"OWNER","html_url":source+"#issuecomment-1","created_at":"2026-02-03T00:50:00Z"}
+        withdrawn={**stated,"body":"この作業は不要になりました。","html_url":source+"#issuecomment-2","created_at":"2026-02-03T00:55:00Z"}
+        with patch.object(review,"gh",return_value=[stated,withdrawn]):
+            result=review.classify_closure(row,{})
+        self.assertEqual((result["kind"],result["evidence"],result["targets"]),("done",withdrawn["html_url"],[]))
+
+    def test_morning_count_moves_only_when_the_issue_check_finishes(self):
+        calls=[]
+        def board(op, **values):
+            calls.append((op,values.get("outcome")))
+            if op=="pending": return {"ok":True,"paused":False,"items":[]}
+            if op=="ci_repos": return {"ok":True,"paused":False,"repos":[]}
+            return {"ok":True}
+        with tempfile.TemporaryDirectory() as home, patch.object(review,"ROOT",Path(home)), \
+             patch.object(review.sqlite3,"connect",return_value=self.db), patch.object(review,"board",side_effect=board), \
+             patch.object(review,"collect",return_value="公開変更 0件"), patch.object(sys,"argv",["review.py","--scheduled"]):
+            with patch.object(review,"discover",return_value=0): review.main()
+            with patch.object(review,"discover",side_effect=RuntimeError()): review.main()
+        self.assertEqual([c for c in calls if c[0]=="checked"],[("checked","ok"),("checked","failed")])
 
     def test_closed_discovery_requires_receipt_before_advancing_cursor(self):
         row={"number":8,"html_url":"https://github.com/"+review.REPO+"/issues/8","state":"closed","state_reason":"completed","updated_at":"2026-02-02T02:00:00Z","title":"Accepted","body":""}

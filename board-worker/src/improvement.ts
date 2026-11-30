@@ -66,10 +66,26 @@ export class Improvements {
       }
       if (!agent && args.op === "list") {
         const status = sql.exec<{payload:string}>("SELECT payload FROM improvement_status WHERE slot=1").toArray()[0];
+        const checked = sql.exec<{payload:string}>("SELECT payload FROM improvement_status WHERE slot=2").toArray()[0];
         const grant=sql.exec<{expires:number}>("SELECT expires FROM improvement_pilot WHERE slot=1").toArray()[0];
         const pairs=this.pairReports();
         const releases=sql.exec("SELECT git,version,at FROM improvement_deployments ORDER BY seq DESC LIMIT 7").toArray();
-        return {ok:true, releases, pilotUntil:grant?.expires ?? 0, pairs, nights:sql.exec("SELECT day,detail FROM improvement_nights ORDER BY day DESC LIMIT 7").toArray(), items:sql.exec<{closure_json:string|null}>("SELECT i.*, c.payload AS closure_json FROM improvement_inputs i LEFT JOIN improvement_closures c ON c.id=i.id ORDER BY i.changed DESC,i.id").toArray().map(({closure_json,...item})=>({...item,closure:closure_json ? JSON.parse(closure_json) : null})), status:status ? JSON.parse(status.payload) : null};
+        return {ok:true, releases, pilotUntil:grant?.expires ?? 0, pairs, nights:sql.exec("SELECT day,detail FROM improvement_nights ORDER BY day DESC LIMIT 7").toArray(), items:sql.exec<{closure_json:string|null}>("SELECT i.*, c.payload AS closure_json FROM improvement_inputs i LEFT JOIN improvement_closures c ON c.id=i.id ORDER BY i.changed DESC,i.id").toArray().map(({closure_json,...item})=>({...item,closure:closure_json ? JSON.parse(closure_json) : null})), status:status ? JSON.parse(status.payload) : null, check:checked ? JSON.parse(checked.payload) : null};
+      }
+      // The morning count: when the VPS last read every Issue・PR to the end, and how many
+      // handoff candidates there were then. A failed check keeps both and only adds when it failed,
+      // so a half-done import never shows as a fresh number. The minute status (slot 1) is separate.
+      if (agent && args.op === "checked") {
+        if (args.outcome!=="ok" && args.outcome!=="failed") throw invalid("Invalid check outcome");
+        const stored = sql.exec<{payload:string}>("SELECT payload FROM improvement_status WHERE slot=2").toArray()[0];
+        const last = stored ? JSON.parse(stored.payload) as {at:number,count:number,failedAt:number} : {at:0,count:0,failedAt:0};
+        let next = {...last, failedAt:now};
+        if (args.outcome==="ok") {
+          const actionable = sql.exec<{payload:string}>("SELECT c.payload FROM improvement_inputs i JOIN improvement_closures c ON c.id=i.id WHERE i.choice='やる'").toArray();
+          next = {at:now, count:actionable.filter(row=>(JSON.parse(row.payload) as Closure).kind==="missing").length, failedAt:0};
+        }
+        sql.exec("INSERT OR REPLACE INTO improvement_status VALUES(2,?)",JSON.stringify(next));
+        return {ok:true};
       }
       if (agent && args.op === "pending") {
         const models = natural(args.models ?? 0);

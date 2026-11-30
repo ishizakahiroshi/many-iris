@@ -5,6 +5,8 @@ export async function checkImprovements({base, asOwner, reviewKey, check}) {
   const post = (path, headers, value) => fetch(base+path, {method:"POST", headers:{"content-type":"application/json",...headers},body:JSON.stringify(value)});
   const run = async (path, headers, value) => (await post(path,headers,value)).json();
   const source = {id:"memo-"+crypto.randomUUID(), rev:0,title:"Check a draft",body:"Version one",source:"",op:"submit"};
+  const checkOf = async () => (await (await fetch(base+api,{headers:owner})).json()).check;
+  check("candidate count has no check before the VPS first reads every Issue and PR", (await checkOf())===null);
   const auto = {id:"memo-"+crypto.randomUUID(),op:"discover",rev:0,title:"PR #1",body:"initial",source:"https://github.com/example/test/pull/1"};
   check("new GitHub snapshot imports once", (await run(mcp,service,auto)).rev===1 && (await run(mcp,service,auto)).rev===1);
   check("new GitHub evidence revises same record", (await run(mcp,service,{...auto,body:"merged"})).rev===2);
@@ -28,6 +30,13 @@ export async function checkImprovements({base, asOwner, reviewKey, check}) {
   await run(mcp,service,orphan);
   const missing=await list();
   check("explicit missing destination becomes actionable",missing.choice==="やる" && !!(await run(api,owner,{op:"card",id:flow.id,rev:missing.rev})).id);
+  check("a finished check records its time and the candidates then", (await run(mcp,service,{op:"checked",outcome:"ok"})).ok && (await checkOf()).count===1 && (await checkOf()).failedAt===0 && (await checkOf()).at>0);
+  const finished=await checkOf();
+  await run(mcp,service,{op:"checked",outcome:"failed"});
+  const failed=await checkOf();
+  check("a failed check keeps the last finished time and count", failed.at===finished.at && failed.count===1 && failed.failedAt>=finished.at);
+  check("a check outcome must be ok or failed", !(await post(mcp,service,{op:"checked",outcome:"maybe"})).ok);
+  check("the owner's page cannot record a check", !(await post(api,owner,{op:"checked",outcome:"ok"})).ok);
   await run(mcp,service,{...flow,body:"reopened",state:"open",updatedAt:"2026-11-27T07:00:00Z"});
   await run(mcp,service,orphan);
   const reopened=await list();

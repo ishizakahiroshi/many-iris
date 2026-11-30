@@ -47,3 +47,7 @@ jobs:
       - name: Picker tests
         working-directory: picker
         run: npm test
+
+      # The VPS patrol's judgement of closed Issues and PRs (picker/nightly, standard library only).
+      - name: Nightly review tests
+        run: python3 -m unittest discover -s picker/nightly
