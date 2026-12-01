@@ -97,6 +97,32 @@ class NightlyTests(unittest.TestCase):
         self.assertEqual(review.get(self.db,"staged"),staged)
         self.assertIsNone(review.get(self.db,"head"))
 
+    def test_nightly_batch_ends_at_the_branch_head_across_merged_branches(self):
+        # 2026-12-01: two commits on branches merged later (7659e323, f9bf3a3e) were each the eighth of
+        # the other's comparison, so a checkpoint at the eighth commit went back and forth every minute.
+        start, head = "1"*40, "9"*40
+        listed = [{"sha":str(n)*40,"commit":{"message":"change "+str(n)}} for n in range(2,9)] + [{"sha":"a"*40,"commit":{"message":"older branch"}}]
+        def gh(path, repo=None):
+            if path=="": return {"default_branch":"main"}
+            if path=="/commits/main": return {"sha":head}
+            if path.startswith("/compare/"):
+                self.assertEqual(path,"/compare/"+start+"..."+head+"?per_page=8")
+                return {"status":"ahead","total_commits":12,"commits":listed}
+            if path.startswith("/commits/"): return {"files":[{"filename":"README.md"}]}
+            if path.startswith("/actions/runs"): return {"workflow_runs":[]}
+            raise AssertionError(path)
+        sent=[]
+        def board(op, **values):
+            sent.append((op,values))
+            return {"ok":True,"rev":1}
+        review.put(self.db,"head",start)
+        with patch.object(review,"gh",side_effect=gh), patch.object(review,"board",side_effect=board):
+            review.collect(self.db)
+        self.assertEqual(review.get(self.db,"head"),head)
+        self.assertIs(review.get(self.db,"more-commits"),False)
+        self.assertEqual(sent[0][1]["id"],"git-"+head)
+        self.assertIn("12件",sent[0][1]["body"])
+
     def test_model_delivery_retry_does_not_rebill(self):
         item={"id":"memo-test","title":"Question","body":"example","rev":1,"source":"","models":0}
         with patch.dict(os.environ,{"IRIS_REVIEW_ANTHROPIC_KEY":"fixture"},clear=True), patch.object(review,"model_review",return_value="answer") as model, patch.object(review,"board",side_effect=[RuntimeError(),{}]) as save:

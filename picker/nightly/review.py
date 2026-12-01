@@ -93,14 +93,20 @@ def collect(db):
         if diff["status"] not in ("ahead","identical"):
             raise RuntimeError("History diverged; checkpoint retained")
         batch=diff["commits"][:8]
+        total=diff.get("total_commits",len(batch))
     else:
         history=gh('/commits?sha='+head+'&per_page=100')
         if len(history)==100: raise RuntimeError('Initial history exceeds bootstrap window')
         batch=list(reversed(history))[:8]
+        total=len(history)
     if not batch:
         raise RuntimeError("Empty comparison; checkpoint retained")
-    end=batch[-1]["sha"]
-    lines=["公開既定ブランチ "+repo["default_branch"]+" ／ 開始 "+(start or "初期")+" ／ 今回の終点 "+end]
+    # The night ends at the branch head. The comparison lists merged branches by date, so its eighth
+    # commit need not descend from the start: as a checkpoint it went back and forth (2026-12-01).
+    # Only the files of up to eight commits are read; the rest are counted.
+    end=head
+    lines=["公開既定ブランチ "+repo["default_branch"]+" ／ 開始 "+(start or "初期")+" ／ 今回の終点 "+end,
+           "範囲の変更 "+str(total)+"件"+("（ファイルを読んだのは "+str(len(batch))+"件）" if total>len(batch) else "")]
     files=[]
     for commit in batch:
         detail=gh("/commits/"+commit["sha"])
@@ -120,7 +126,7 @@ def collect(db):
     put(db,"head",end)
     put(db,"staged",None)
     put(db,"more-commits",end!=head)
-    return "公開変更 "+str(len(batch))+"件を保存。終点 "+end[:8]
+    return "公開変更 "+str(total)+"件を保存。終点 "+end[:8]
 
 # Only promote explicit remaining work from a maintainer's closing discussion.
 REMAINS = re.compile(r"残(?:作業|課題|件|る(?:作業|運用確認|課題))|未対応|要対応|要実装|(?:引き継ぎ先|引継ぎ先|担当)(?:は|が)?未定|引き続き.{0,25}(?:必要|対応する)|still needs?|remains to be|remaining (?:work|task)|needs a follow[- ]?up", re.I)
