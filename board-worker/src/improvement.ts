@@ -35,6 +35,12 @@ function readClosure(value:unknown, source:string):Closure {
 }
 export class Improvements {
   constructor(private storage: DurableObjectStorage, private board: Store, private newId: (day: string | null, prefix?: string) => string) {}
+  private cardsForRoot(root: string) {
+    const prefix = "improve/"+root+"-r";
+    return this.storage.sql.exec<{id:string,state:string|null,handoff_state:string|null,request_id:string|null,generation:number|null}>(
+      "SELECT c.id,b.state,b.handoff_state,b.handoff_request AS request_id,b.handoff_generation AS generation FROM improvement_cards c LEFT JOIN board_items b ON b.item_id=c.id WHERE c.id >= ? AND c.id < ? ORDER BY c.id",
+      prefix+"0",prefix+":").toArray().filter(row => /^[1-9]\d*$/.test(row.id.slice(prefix.length)));
+  }
   init() {
     this.storage.sql.exec(`CREATE TABLE IF NOT EXISTS improvement_inputs(id TEXT PRIMARY KEY,title TEXT NOT NULL,body TEXT NOT NULL,source TEXT NOT NULL,rev INTEGER NOT NULL,result_rev INTEGER NOT NULL DEFAULT 0,result TEXT NOT NULL DEFAULT '',choice TEXT NOT NULL DEFAULT '未判断',reason TEXT NOT NULL DEFAULT '',changed INTEGER NOT NULL,models INTEGER NOT NULL DEFAULT 0,imported INTEGER NOT NULL DEFAULT 0,entry TEXT NOT NULL DEFAULT '')`);
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_status(slot INTEGER PRIMARY KEY,payload TEXT NOT NULL)");
@@ -169,7 +175,9 @@ export class Improvements {
       const old = sql.exec<Row>("SELECT * FROM improvement_inputs WHERE id=?",id).toArray()[0];
       if (!agent && args.op === "history") {
         const receipt=sql.exec("SELECT root,received,entry,original_source,original_title,original_body,cited FROM improvement_threads WHERE input=?",id).toArray()[0] ?? null;
-        return {ok:true,receipt,versions:sql.exec("SELECT rev,title,body FROM improvement_versions WHERE id=? ORDER BY rev DESC LIMIT 10",id).toArray(),items:sql.exec("SELECT rev,choice,reason,at FROM improvement_decisions WHERE id=? ORDER BY seq DESC LIMIT 50",id).toArray()};
+        // Only promoted work in this thread. A citation is never a handoff.
+        const work = old ? this.cardsForRoot(String(receipt?.root ?? id)) : [];
+        return {ok:true,receipt,work,versions:sql.exec("SELECT rev,title,body FROM improvement_versions WHERE id=? ORDER BY rev DESC LIMIT 10",id).toArray(),items:sql.exec("SELECT rev,choice,reason,at FROM improvement_decisions WHERE id=? ORDER BY seq DESC LIMIT 50",id).toArray()};
       }
       const discover = agent && args.op === "discover";
       if (args.op === "submit" || discover) {
@@ -297,10 +305,7 @@ export class Improvements {
         const parent = root === id ? old : sql.exec<Row>("SELECT * FROM improvement_inputs WHERE id=?",root).one();
         if (parent.choice !== "やる") throw invalid("Related input is not actionable");
         // Look up cards from earlier versions too. A legacy ambiguity needs reconciliation.
-        const prefix="improve/"+root+"-r";
-        const existing = sql.exec<{id:string,state:string,handoff_state:string|null}>(
-          "SELECT c.id,b.state,b.handoff_state FROM improvement_cards c LEFT JOIN board_items b ON b.item_id=c.id WHERE c.id >= ? AND c.id < ?",
-          prefix+"0",prefix+":").toArray().filter(row => /^[1-9]\d*$/.test(row.id.slice(prefix.length)));
+        const existing = this.cardsForRoot(root);
         if (existing.length > 1 || (existing.length && !existing[0].state)) throw invalid("Review existing cards");
         const card = existing[0]?.id ?? "improve/"+root+"-r"+parent.rev;
         if (existing.length === 0) {
@@ -314,7 +319,7 @@ export class Improvements {
           }
         } else if (existing[0].handoff_state === "unknown") {
           return {ok:true,id:card,state:"unknown",changed:false};
-        } else if (["done","stopped"].includes(existing[0].state)) {
+        } else if (existing[0].state === "done" || existing[0].state === "stopped") {
           return {ok:true,id:card,state:existing[0].state,changed:false};
         }
         if (sql.exec("SELECT 1 FROM improvement_card_notes WHERE input=? AND rev=?",id,old.rev).toArray().length)

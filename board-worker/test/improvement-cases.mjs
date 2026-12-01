@@ -87,6 +87,7 @@ export async function checkImprovements({base, asOwner, reviewKey, check}) {
   const originOf=async id=>(await run(api,owner,{op:"history",id})).receipt;
   const cited=await originOf(cite.id);
   check("a reference in free text preserves evidence without grouping work", cited?.root===cite.id && cited.cited===flow.id);
+  check("a mere citation does not inherit the other receipt's work", (await run(api,owner,{op:"history",id:cite.id})).work.length===0);
   const ambiguous={...cite,id:"memo-"+crypto.randomUUID(),body:cite.body+" or "+auto.source};
   await run(api,owner,ambiguous);
   check("two different references stay separate", (await originOf(ambiguous.id))?.root===ambiguous.id);

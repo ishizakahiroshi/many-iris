@@ -260,9 +260,12 @@ node picker/test/core-fixture-e2e.mjs <absolute-core-binary> <lowercase-sha256>
 node picker/test/core-fixture-e2e.mjs <absolute-fixture-enabled-core> <lowercase-sha256> process
 ```
 
-The test starts the ordinary one-pass picker four times. It checks missing
-receiver capacity, missing board authorization, a verified result from the
-binary, and the empty pass after completion.
+The test sends two owner inputs with the same Issue source through the normal
+improvement API. Their original texts survive review and promotion onto one
+card. A fresh picker leaves that card alone until a writer explicitly requests
+the handoff. The test checks missing receiver capacity, missing board
+authorization and one verified result on the original card and request.
+Replaying the inputs and restarting the picker adds no card, event or run.
 
 The default `capture` mode verifies a recorded response. With a Core built
 with its synthetic runtime feature, `PICKER_CORE_FIXTURE_MODE=process`
