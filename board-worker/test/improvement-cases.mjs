@@ -47,6 +47,12 @@ export async function checkImprovements({base, asOwner, reviewKey, check}) {
   const sha="a".repeat(40);
   const gitInput={op:"submit",id:"git-"+sha,rev:0,title:"Git snapshot",body:"Overlap",source:"https://github.com/ishizakahiroshi/many-iris/commit/"+sha};
   await run(mcp,service,gitInput);
+  // The patrol resends a staged nightly batch until the board takes it; a later attempt of the
+  // same batch carries another date and CI list (git-f9bf3a3e was refused from 2026-11-30 to 12-01).
+  const resent=await run(mcp,service,{...gitInput,title:"Git snapshot (later attempt)",body:"Overlap and CI"});
+  const kept=(await (await fetch(base+api,{headers:owner})).json()).items.find(i=>i.id===gitInput.id);
+  check("a resent nightly batch is taken as received and the board keeps its copy", resent.ok===true && resent.rev===1 && kept.title==="Git snapshot" && kept.body==="Overlap" && kept.rev===1);
+  check("the owner's page still cannot write over a changed input", !(await post(api,owner,{...auto,op:"submit",rev:1,body:"stale owner edit"})).ok);
   const requestPair={op:"pair",id:gitInput.id,rev:1,signal:"overlap"};
   check("no standing request before owner starts pilot", (await run(mcp,service,requestPair)).queued===false);
   check("service cannot authorize a pilot", !(await post(mcp,service,{op:"pilot",enabled:true})).ok);

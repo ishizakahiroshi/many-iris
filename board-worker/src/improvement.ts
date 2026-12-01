@@ -154,6 +154,10 @@ export class Improvements {
           if (old && !old.imported) return {ok:true,id,rev:old.rev,closureChecked:!!closure};
         }
         if (old && unchanged && !discover) return {ok:true,id,rev:old.rev};
+        // The patrol's nightly batch is named by its last commit, and the patrol resends a staged batch
+        // until it is taken. A later attempt carries another date and CI list: the board keeps the copy it
+        // has and answers that it was received, so the patrol moves on (a refusal held it from 2026-11-30).
+        if (old && agent && !discover) return {ok:true,id,rev:old.rev,kept:true};
         if (old && !discover && (agent || old.rev!==natural(args.rev))) throw invalid("Input has changed");
         if (!old && sql.exec<{n:number}>("SELECT count(*) AS n FROM improvement_inputs").one().n >= 500) throw invalid("Inbox is full");
         if (old && !unchanged) sql.exec("INSERT OR IGNORE INTO improvement_versions VALUES(?,?,?,?)",id,old.rev,old.title,old.body);
