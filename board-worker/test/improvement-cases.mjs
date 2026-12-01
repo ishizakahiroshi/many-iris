@@ -90,6 +90,37 @@ export async function checkImprovements({base, asOwner, reviewKey, check}) {
   const ambiguous={...cite,id:"memo-"+crypto.randomUUID(),body:cite.body+" or "+auto.source};
   await run(api,owner,ambiguous);
   check("two different references stay separate", (await originOf(ambiguous.id))?.root===ambiguous.id);
+  const submitMemo = async (body, url = "") => {
+    const id = "memo-"+crypto.randomUUID();
+    const out = await run(api,owner,{op:"submit",id,rev:0,title:"Scope test",body,source:url});
+    check("owner receipt saved",out.id===id);
+    return id;
+  };
+  const alias = await submitMemo("Additional observation",flow.source.replace("example/test","EXAMPLE/Test"));
+  const aliased = await originOf(alias);
+  check("explicit canonical Issue source groups the separate receipt", aliased.root===flow.id && aliased.original_body==="Additional observation");
+  const qualified = await submitMemo("See EXAMPLE/Test#2");
+  check("repo-qualified Issue number is evidence without automatic promotion", (await originOf(qualified)).cited===flow.id && (await originOf(qualified)).root===qualified);
+  const childId = "memo-"+crypto.randomUUID();
+  await run(api,owner,{...follow,id:childId,source:"https://github.com/example/demo/issues/76"});
+  const citesChild = await submitMemo("See example/demo#76.");
+  check("a citation points to the receipt with that exact source, even inside a different thread", (await originOf(citesChild)).cited===childId);
+  const bare = await submitMemo("See #2");
+  const mixed = await submitMemo("See example/test#2 and example/test#1");
+  const spoof = await submitMemo("https://example.invalid/demo/example/test#2");
+  check("unscoped, ambiguous or nested references stay unassociated", (await Promise.all([bare,mixed,spoof].map(originOf))).every(x=>x.cited===null));
+  const later = await submitMemo("See https://github.com/example/demo/pull/37#issuecomment-1");
+  const beforeLink = await originOf(later);
+  const laterId = "memo-"+crypto.randomUUID();
+  await run(mcp,service,{...auto,id:laterId,source:"https://github.com/example/demo/pull/37"});
+  await run(mcp,service,{op:"checked",outcome:"failed"});
+  check("incomplete discovery does not resolve deferred evidence",beforeLink.cited===null && (await originOf(later)).cited===null);
+  await run(mcp,service,{op:"checked",outcome:"ok"});
+  const afterLink = await originOf(later);
+  await run(mcp,service,{op:"checked",outcome:"ok"});
+  check("finished discovery resolves only the citation and preserves the original receipt on retry",
+    afterLink.cited===laterId && afterLink.root===later && afterLink.received===beforeLink.received &&
+    afterLink.original_body===beforeLink.original_body && (await originOf(later)).cited===laterId);
   const origin=await originOf(follow.id);
   check("receipt retains original time and source",origin?.root===source.id && origin.received>0 && !!origin.entry);
   check("retry cannot change relation", !(await post(api,owner,{...follow,related_input:flow.id})).ok);

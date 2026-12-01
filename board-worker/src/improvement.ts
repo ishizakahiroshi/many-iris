@@ -5,6 +5,15 @@ import type { Store } from "./store";
 const PROJECT = "iris-improvements";
 const CHOICES = ["未判断", "やる", "観測待ち", "凍結", "完了"];
 const ID = /^[a-z0-9-]{1,80}$/;
+// A bare #number has no repository context. Keep it as text.
+function singleIssueRef(body: string): string | null {
+  const refs = new Set<string>();
+  const tokens = /(?:^|[\s([{<「（：])((?:https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:issues|pull)\/[1-9]\d*)(?:#issuecomment-\d+)?|[\w.-]+\/[\w.-]+#[1-9]\d*)(?=$|[\s)\]}>。、）」,;!]|\.(?:\s|$))/gi;
+  for (const match of body.matchAll(tokens)) {
+    refs.add(match[1].replace(/#issuecomment-\d+$/i, "").toLowerCase());
+  }
+  return refs.size === 1 ? [...refs][0] : null;
+}
 type Row = { id: string; title: string; body: string; source: string; rev: number; result_rev: number; result: string; choice: string; reason: string; changed: number; models: number; imported: number };
 function line(value: unknown, max: number, optional = false): string {
   if (typeof value !== "string" || value.length > max || (!optional && !value.trim())) throw invalid("Invalid review text");
@@ -42,6 +51,30 @@ export class Improvements {
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_cards(id TEXT PRIMARY KEY)");
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_threads(input TEXT PRIMARY KEY, root TEXT NOT NULL, received INTEGER NOT NULL, entry TEXT NOT NULL, original_source TEXT NOT NULL, original_title TEXT NOT NULL, original_body TEXT NOT NULL, cited TEXT)");
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_card_notes(input TEXT NOT NULL, rev INTEGER NOT NULL, card TEXT NOT NULL, PRIMARY KEY(input,rev))");
+    this.storage.sql.exec("CREATE INDEX IF NOT EXISTS improvement_input_by_source ON improvement_inputs(source COLLATE NOCASE)");
+    const migrated = this.storage.sql.exec("SELECT name FROM sqlite_master WHERE type='table' AND name='improvement_pending_refs'").toArray().length;
+    this.storage.transactionSync(() => {
+      this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_pending_refs(input TEXT PRIMARY KEY, ref TEXT NOT NULL)");
+      if (!migrated) {
+        const receipts = this.storage.sql.exec<{input:string,original_body:string}>("SELECT input,original_body FROM improvement_threads WHERE input=root AND cited IS NULL AND original_source='' AND entry<>'VPS · GitHub'").toArray();
+        for (const receipt of receipts) {
+          const ref = singleIssueRef(receipt.original_body);
+          if (ref) this.storage.sql.exec("INSERT INTO improvement_pending_refs VALUES(?,?)",receipt.input,ref);
+        }
+      }
+    });
+  }
+  private matchingInput(ref: string, exclude: string): {root:string, cited:string|null} | null {
+    const short = /^([\w.-]+\/[\w.-]+)#([1-9]\d*)$/i.exec(ref);
+    const issues = short ? "https://github.com/"+short[1]+"/issues/"+short[2] : ref;
+    const pulls = short ? "https://github.com/"+short[1]+"/pull/"+short[2] : ref;
+    const matches = this.storage.sql.exec<{id:string,root:string}>("SELECT i.id,COALESCE(t.root,i.id) AS root FROM improvement_inputs i LEFT JOIN improvement_threads t ON t.input=i.id WHERE i.source COLLATE NOCASE IN (?,?) AND i.id<>?",issues,pulls,exclude).toArray();
+    const root = matches[0]?.root;
+    if (!root || root === exclude || matches.some(row=>row.root!==root)) return null;
+    // A linked child can cite a different Issue from its parent. Keep the
+    // original source-bearing receipt for a citation when it can be identified.
+    const cited = matches.length === 1 ? matches[0].id : matches.find(row=>row.id===root)?.id ?? null;
+    return {root,cited};
   }
   private pairReports() {
     return this.storage.sql.exec<{actor:string,input:string,card:string,day:string}>("SELECT actor,input,card,day FROM improvement_pairs ORDER BY day DESC LIMIT 14").toArray().map(row=>{
@@ -83,6 +116,15 @@ export class Improvements {
         const last = stored ? JSON.parse(stored.payload) as {at:number,count:number,failedAt:number} : {at:0,count:0,failedAt:0};
         let next = {...last, failedAt:now};
         if (args.outcome==="ok") {
+          if (!this.board.pauseState().paused) {
+            for (const row of sql.exec<{input:string,ref:string}>("SELECT input,ref FROM improvement_pending_refs").toArray()) {
+              const cited = this.matchingInput(row.ref, row.input)?.cited;
+              if (cited) {
+                sql.exec("UPDATE improvement_threads SET cited=? WHERE input=? AND cited IS NULL",cited,row.input);
+                sql.exec("DELETE FROM improvement_pending_refs WHERE input=?",row.input);
+              }
+            }
+          }
           const actionable = sql.exec<{payload:string}>("SELECT c.payload FROM improvement_inputs i JOIN improvement_closures c ON c.id=i.id WHERE i.choice='やる'").toArray();
           next = {at:now, count:actionable.filter(row=>(JSON.parse(row.payload) as Closure).kind==="missing").length, failedAt:0};
         }
@@ -136,17 +178,14 @@ export class Improvements {
         const title=line(args.title,160), body=line(args.body,5000), source=line(args.source,500,true);
         if (source && !/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:issues\/\d+|pull\/\d+|commit\/[0-9a-f]{40})$/.test(source)) throw invalid("Expected a GitHub source link");
         const unchanged = Boolean(old && old.title===title && old.body===body && old.source===source);
-        // A link in prose is evidence. Only an explicit follow-up groups work.
+        // A link in prose is evidence. An explicit source field identifies the work.
         const relatedInput=args.related_input;
-        let cited:string|null=null;
-        if (!agent && !old && relatedInput === undefined && !source) {
-          const links=new Set(body.match(/https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:issues|pull)\/[1-9]\d*(?=$|[\s)\]。、])/g) ?? []);
-          if (links.size === 1) {
-            const matches=sql.exec<{id:string}>("SELECT id FROM improvement_inputs WHERE source=? COLLATE NOCASE LIMIT 2",[...links][0]).toArray();
-            if (matches.length === 1) cited=matches[0].id;
-          }
-        }
+        const ref = !agent && !old && relatedInput === undefined && !source ? singleIssueRef(body) : null;
+        const cited = ref ? this.matchingInput(ref,id)?.cited ?? null : null;
         let thread=id;
+        if (!agent && !old && relatedInput === undefined && /\/(?:issues|pull)\/[1-9]\d*$/.test(source)) {
+          thread=this.matchingInput(source,id)?.root ?? id;
+        }
         if (relatedInput !== undefined) {
           if (agent) throw invalid("Only the owner can relate inputs");
           const related = line(relatedInput,80);
@@ -191,6 +230,7 @@ export class Improvements {
         else if (!old) sql.exec("INSERT INTO improvement_inputs(id,title,body,source,rev,changed,imported) VALUES(?,?,?,?,1,?,?)",id,title,body,source,now,Number(discover));
         const entry = agent ? "VPS · GitHub" : String(args.browserFamily ?? "その他")+" · "+(args.voice===true ? "音声入力" : "テキスト入力");
         if (!old) sql.exec("INSERT INTO improvement_threads VALUES(?,?,?,?,?,?,?,?)",id,thread,now,entry,source,title,body,cited);
+        if (ref && !cited) sql.exec("INSERT INTO improvement_pending_refs VALUES(?,?)",id,ref);
         const deployed=typeof args.deployedGit==="string" && /^[0-9a-f]{40}$/.test(args.deployedGit) && !agent ? " · 本番 "+args.deployedGit.slice(0,8) : "";
         sql.exec("UPDATE improvement_inputs SET entry=? WHERE id=?",entry+deployed,id);
         const rev = (old?.rev ?? 0) + (unchanged ? 0 : 1);
