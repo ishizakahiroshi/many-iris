@@ -211,3 +211,36 @@ and one project named by the operator (`PICKER_CORE_PROJECT`). It calls
 `PICKER_CORE_SHA256` as the pinned SHA-256 of its reviewed build. The worker
 uses only the generated fixture and checks the entire receipt before reporting
 success. Choosing this worker does not register a taker or activate AI runs.
+
+### Local fixture capacity
+
+The optional `core-fixture` executor requires Node 22.13+ (node:sqlite), an
+absolute `PICKER_CAPACITY_DB` in a receiver-owned directory, one authorized
+`PICKER_PROJECTS`, the same `PICKER_CORE_PROJECT`, and the owner-only gate
+with no trusted-requester overrides. Use one database for all processes of a
+receiver. The operator initializes it once, with JSON on stdin to
+`node picker/scripts/fixture-capacity.mjs init /absolute/path/receiver.db`:
+
+```json
+{"project":"example","target":"local-claude","slots":1,"startsPerDay":2,"quotaPerDay":2,"cooldownMs":0}
+```
+
+Set the executor, writer, project, database and reviewed Core binary/digest as
+above before invoking `reserve` with the same path. Its input identifies one
+trusted synthetic job:
+
+```json
+{"project":"example","target":"local-claude","title":"Check the provider contract fixture","requestId":"synthetic-01"}
+```
+
+Reservation and consumption each use BEGIN IMMEDIATE. The fixture uses one
+quota unit, one slot and no provider credits. Limits apply over the last 24h.
+The grant has a five-minute expiry; a repeated request returns the same open
+grant. A trusted transport can deliver its JSON to the board at the previously
+documented key. Publication to a live binding is a separate operation. The
+board returns the consumed ID with a successful new fenced accept. Only that
+receipt can start the fixture on this receiver. The local claim precedes the
+command. A crash or unconfirmed result retains the slot and blocks replay.
+An operator must reconcile that run with the receiver before retiring the
+trial database. Real provider jobs require their own verified cost and
+containment enforcement; this adapter accepts only the fixture.

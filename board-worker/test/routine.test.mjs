@@ -227,7 +227,29 @@ test('automatic handoffs consume a committed receiver reservation in the accepta
   }
   const accepted = store.acceptHandoff(actor, one, false, proof(one.request_id));
   assert.equal(accepted.handoff.accepted_by, actor);
+  assert.equal(accepted.capacity_required, true);
+  assert.equal(accepted.capacity_reservation, proof(one.request_id).reservationId);
   assert.equal(store.acceptHandoff(actor, one, false, null).changed, false, 'idempotent retry after loss of the answer');
   const two = hand(actor);
   assert.throws(() => store.acceptHandoff(actor, two, false, proof(two.request_id)), {code: 'HANDOFF_CONFLICT'});
+});
+test('receiver reservation and board acceptance bind the same request, actor, grant and generation', async () => {
+  const {initializeCapacity, reserve, take, settle, fixtureTitle} = await import('../../picker/src/fixture-capacity.mjs');
+  const db = new DatabaseSync(':memory:');
+  try {
+    const {store,write} = fixture(true);
+    const target = 'local-claude';
+    const item = write({op:'add', project:'demo', title:fixtureTitle}).item.item_id;
+    const requestId = write({op:'hand', item_id:item, to:target}).handoff.request_id;
+    initializeCapacity(db,{project:'demo', target, slots:1, startsPerDay:1, quotaPerDay:1, cooldownMs:0});
+    const job = {project:'demo', target, requestId, title:fixtureTitle};
+    const grant = reserve(db,job);
+    const answer = store.acceptHandoff(target,{item_id:item,request_id:requestId},false,grant);
+    const run = {...job, reservationId:answer.capacity_reservation, generation:answer.handoff.generation};
+    assert.ok(answer.capacity_required);
+    assert.equal(take(db,run),true);
+    assert.equal(take(db,run),false);
+    assert.equal(settle(db,run,true),true);
+    assert.equal(reserve(db,{...job,requestId:'another'}),null);
+  } finally { db.close(); }
 });

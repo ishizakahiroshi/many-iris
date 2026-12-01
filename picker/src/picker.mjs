@@ -306,6 +306,7 @@ export async function runPass({ client, config, executor, state, log = () => {},
         held.push(run.itemId);
         continue;
       }
+      if (executor.canAccept && !(await executor.canAccept(run))) continue;
       chosen = run;
       break;
     }
@@ -411,6 +412,13 @@ export async function runPass({ client, config, executor, state, log = () => {},
     await progress(restricted ? STATUS_STARTED : `開始（picker、${config.writer}。任された仕事 ${chosen.requestId} を受けた）`);
     if (!abort.signal.aborted) {
       const job = { itemId: chosen.itemId, project: chosen.project, requestId: chosen.requestId, title: chosen.title };
+      if (accepted.capacity_required === true) {
+        if (!executor.supportsCapacity || typeof accepted.capacity_reservation !== "string") {
+          throw new Error("Receiver reservation missing or unsupported by this executor");
+        }
+        job.reservationId = accepted.capacity_reservation;
+        job.generation = generation;
+      }
       const takeover = await lookUpTakeover(client, job, listed);
       if (takeover !== null) job.takeover = takeover;
       result = await executor.run(job, { signal: abort.signal, progress });

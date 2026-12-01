@@ -15,7 +15,7 @@
 import { closeSync, existsSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { execFileSync } from "node:child_process";
-import { dirname, join } from "node:path";
+import { dirname, join, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BoardClient } from "./board-client.mjs";
 import { CommandExecutor, RecordExecutor } from "./executors.mjs";
@@ -65,8 +65,8 @@ export function configFromEnv(env) {
     return value * 1000;
   };
   const executorKind = env.PICKER_EXECUTOR ?? "record";
-  if (executorKind !== "record" && executorKind !== "command") {
-    throw new Error("PICKER_EXECUTOR must be 'record' or 'command'");
+  if (!["record", "command", "core-fixture"].includes(executorKind)) {
+    throw new Error("PICKER_EXECUTOR must be record, command, or core-fixture");
   }
   return {
     boardUrl: required("PICKER_BOARD_URL"),
@@ -141,6 +141,7 @@ export function configFromEnv(env) {
     // cron path; this is the same idea for the resident one.
     stopFiles: (env.PICKER_STOP_FILE ?? "").split(",").map((s) => s.trim()).filter((s) => s.length > 0),
     executorKind,
+    capacityDb: env.PICKER_CAPACITY_DB,
     command: env.PICKER_COMMAND ?? "",
     commandArgs: env.PICKER_COMMAND_ARGS ? JSON.parse(env.PICKER_COMMAND_ARGS) : [],
     commandCwd: env.PICKER_COMMAND_CWD || undefined,
@@ -206,6 +207,38 @@ export function acquireLock(path) {
 }
 
 export function makeExecutor(config) {
+  if (config.executorKind === "core-fixture") {
+    if (typeof config.capacityDb !== "string" || !isAbsolute(config.capacityDb) ||
+        !config.ownerOnly || config.trustedRequesters.length || config.projects.length !== 1) {
+      throw new Error("core-fixture needs one owner-only project and an absolute receiver database path");
+    }
+    const command = new CommandExecutor({command: process.execPath,
+      args: [fileURLToPath(new URL("../workers/core-fixture.mjs", import.meta.url))], timeoutMs: 10_000});
+    return {
+      supportsCapacity: true,
+      async canAccept(job) {
+        const {openCapacity, hasReservation} = await import("./fixture-capacity.mjs");
+        const db = openCapacity(config.capacityDb);
+        try { return hasReservation(db,{...job,target:config.writer}); } finally { db.close(); }
+      },
+      async run(job, context) {
+        const {openCapacity, take, settle} = await import("./fixture-capacity.mjs");
+        const db = openCapacity(config.capacityDb);
+        const local = {...job, target:config.writer};
+        try {
+          if (context?.signal?.aborted || !take(db,local)) return {outcome:"stopped",text:"Receiver reservation is unavailable"};
+          let verified = false;
+          try {
+            const result = await command.run(job,context);
+            verified = result.outcome === "done";
+            return result;
+          } finally {
+            if (!settle(db,local,verified)) throw Error("Receiver outcome is unconfirmed");
+          }
+        } finally { db.close(); }
+      },
+    };
+  }
   if (config.executorKind === "command") {
     return new CommandExecutor({
       command: config.command,
@@ -229,8 +262,10 @@ async function pass(config, executor) {
   }
   try {
     // A conversation turn first: the owner is waiting on the other end.
-    const chat = await runChatPass({ client, executor, log, attachDir: config.attachDir, config });
-    if (chat.kind !== "nothing") return chat;
+    if (config.executorKind !== "core-fixture") {
+      const chat = await runChatPass({ client, executor, log, attachDir: config.attachDir, config });
+      if (chat.kind !== "nothing") return chat;
+    }
     return await runPass({ client, config, executor, state: fileState(config.stateFile), log });
   } finally {
     release();

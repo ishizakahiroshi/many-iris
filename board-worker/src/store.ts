@@ -1485,6 +1485,7 @@ export class Store {
       throw invalid("versions must be up to 8 name=commit pairs separated by commas (name ^[a-z][a-z0-9_-]{0,31}$, commit 7 to 40 hex)");
     const now = Date.now();
     let again = false;
+    let reservationId: string | null = null;
     this.tx(() => {
       const target = this.loadItem(itemId);
       const handoff = this.loadHandoff(itemId);
@@ -1525,6 +1526,7 @@ export class Store {
           throw new BoardError("FORBIDDEN", "A current reservation for this request and receiver is required");
         const id = (reservation as { reservationId: string }).reservationId;
         const claimed = this.sql.exec("INSERT INTO capacity_claims(reservation_id) VALUES(?) ON CONFLICT DO NOTHING RETURNING reservation_id", id).toArray();
+        reservationId = id;
         if (!claimed.length) throw new BoardError("HANDOFF_CONFLICT", "The receiver reservation was already consumed");
       }
       if (restricted && to !== actor)
@@ -1550,12 +1552,13 @@ export class Store {
       // the same transaction, so a refused state change undoes the accept too.
       if (target.state === "planned") this.upsertItem(actor, { item_id: itemId, state: "in_progress" }, true);
     });
+    const receipt = this.capacityRequired && !isInteractiveTarget(actor) ? { capacity_required: true, capacity_reservation: reservationId } : {};
     if (again) {
       const handoff = this.loadHandoff(itemId);
-      return { ok: true, changed: false, item: takerView(this.loadItem(itemId), handoff, restricted), handoff };
+      return { ok: true, changed: false, item: takerView(this.loadItem(itemId), handoff, restricted), handoff, ...receipt };
     }
     const handoff = this.loadHandoff(itemId);
-    return { ok: true, changed: true, item: takerView(this.loadItem(itemId), handoff, restricted), handoff };
+    return { ok: true, changed: true, item: takerView(this.loadItem(itemId), handoff, restricted), handoff, ...receipt };
   }
 
   /** The fencing fields every run-scoped tool sends, checked by resume.ts. */
