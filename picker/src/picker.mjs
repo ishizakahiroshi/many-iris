@@ -161,26 +161,80 @@ const COMMIT = /^[0-9a-f]{7,40}$/;
 const PR_LINK = /https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/\d+/;
 
 /**
+ * A character the board refuses in text (a copy of board-worker
+ * src/rules.ts hasForbiddenChar): control characters (line breaks and
+ * tabs allowed only where layout is), line/paragraph separators, and
+ * invisible direction or joiner characters.
+ */
+function forbiddenChar(ch, allowLayout) {
+  const c = ch.codePointAt(0);
+  if (c <= 0x1f || (c >= 0x7f && c <= 0x9f)) return !(allowLayout && (ch === "\n" || ch === "\r" || ch === "\t"));
+  return (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2060 && c <= 0x2064)
+    || (c >= 0x2066 && c <= 0x2069) || c === 0xfeff;
+}
+
+/** A worker's text with the characters the board refuses taken out (line breaks and tabs stay). */
+export function boardText(text) {
+  let out = "";
+  for (const ch of String(text ?? "")) if (!forbiddenChar(ch, true)) out += ch;
+  return out;
+}
+
+/** Would the board take this as a link? (a copy of board-worker src/rules.ts validHttpsUrl) */
+export function boardHttpsUrl(s) {
+  if (typeof s !== "string" || [...s].length > 500 || /\s/u.test(s)) return false;
+  for (const ch of s) if (forbiddenChar(ch, false)) return false;
+  if (!s.startsWith("https://")) return false;
+  const rest = s.slice("https://".length);
+  if (rest.includes("\\")) return false;
+  const found = rest.search(/[/?#]/);
+  const end = found === -1 ? rest.length : found;
+  const authority = rest.slice(0, end);
+  const path = rest.slice(end).split(/[?#]/)[0] ?? "";
+  return authority.length > 0 && /^[A-Za-z0-9.\-:[\]]+$/.test(authority) && /[A-Za-z0-9]/.test(authority)
+    && !path.split("/").some((seg) => seg === "..");
+}
+
+/** A worker's JSON line as an object, or null. */
+function jsonObject(line) {
+  if (typeof line !== "string") return null;
+  try {
+    const parsed = JSON.parse(line);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * The result to put in the card's 結果 (#46 段 2): { text, ref, commit }.
  * A worker that knows this prints one last line of JSON
  * {"summary": "...", "ref": "https://...", "commit": "<hex>"}; otherwise the
  * text is kept as it is and the first pull request link in it becomes ref.
+ * A worker that exited non-zero is read from its last line (result.lastLine).
+ * The text and the link are put in the form the board takes, so the board
+ * does not refuse the completion for them.
  */
 export function runResult(result) {
   let text = String(result?.text ?? "");
   let ref = null;
   let commit = null;
-  try {
-    const parsed = JSON.parse(text);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      if (typeof parsed.summary === "string") text = parsed.summary;
-      if (typeof parsed.ref === "string" && parsed.ref.startsWith("https://") && parsed.ref.length <= 500) ref = parsed.ref;
-      if (typeof parsed.commit === "string" && COMMIT.test(parsed.commit)) commit = parsed.commit;
-    }
-  } catch { /* plain text */ }
-  if (ref === null) ref = PR_LINK.exec(text)?.[0] ?? null;
+  const parsed = jsonObject(result?.lastLine) ?? jsonObject(text);
+  if (parsed !== null) {
+    if (typeof parsed.summary === "string") text = parsed.summary;
+    if (boardHttpsUrl(parsed.ref)) ref = parsed.ref;
+    if (typeof parsed.commit === "string" && COMMIT.test(parsed.commit)) commit = parsed.commit;
+  }
+  text = boardText(text).trim();
+  if (ref === null) {
+    const link = PR_LINK.exec(text)?.[0] ?? null;
+    if (boardHttpsUrl(link)) ref = link;
+  }
   return { text, ref, commit };
 }
+
+/** What the card says when the board refused the worker's own result text. */
+export const RESULT_REFUSED_TEXT = "結果の文を看板に載せられなかった（看板が文の形を断った）。作業役の記録を見てください";
 
 /** Fence refusals: the board has moved on; this run stops, no retry. */
 export function isFenceRefusal(error) {
@@ -308,7 +362,7 @@ export async function runPass({ client, config, executor, state, log = () => {},
   log(`took ${chosen.itemId} (generation ${generation})`);
 
   const abort = new AbortController();
-  let stopReason = null; // "fenced-out" | "unreachable" | "paused"
+  let stopReason = null; // "fenced-out" | "unreachable" | "paused" | "refused"
   // 全部止める: the board's answer to a heartbeat or a progress write says stop.
   const heedStop = (answer) => {
     if (answer?.stop === true && stopReason === null) {
@@ -322,6 +376,14 @@ export async function runPass({ client, config, executor, state, log = () => {},
     } catch (error) {
       if (isFenceRefusal(error)) stopReason ??= "fenced-out";
       else if (error instanceof BoardUnreachable) stopReason ??= "unreachable";
+      else if (tool === "board_heartbeat_handoff") {
+        // Any other refusal (or failure) of a heartbeat: this run can no
+        // longer keep its lease, so it stops like a fenced-out one instead of
+        // leaving the rejection unhandled (which ends the whole picker and
+        // leaves the worker running with no time limit).
+        log(`heartbeat for ${chosen.itemId} refused: ${error instanceof BoardRefusal ? error.code : "failed"}; stopping the run`);
+        stopReason ??= "refused";
+      }
       else throw error;
       abort.abort();
     }
@@ -404,9 +466,25 @@ export async function runPass({ client, config, executor, state, log = () => {},
     if (found.ref !== null) completion.ref = found.ref;
     if (found.commit !== null) completion.commit = found.commit;
   }
+  let completionError = null;
   try {
     await client.call("board_complete_handoff", completion);
   } catch (error) {
+    completionError = error;
+  }
+  if (completionError instanceof BoardRefusal && completionError.code === "INVALID") {
+    // The board checks the form before anything else, so nothing was written:
+    // the outcome is sent once more with a fixed text instead of the worker's.
+    log(`completion of ${chosen.itemId} refused: INVALID; sending the outcome once more with a fixed text`);
+    completionError = null;
+    try {
+      await client.call("board_complete_handoff", { ...fence, outcome, text: restricted ? completion.text : RESULT_REFUSED_TEXT });
+    } catch (error) {
+      completionError = error;
+    }
+  }
+  if (completionError !== null) {
+    const error = completionError;
     if (isFenceRefusal(error)) {
       log(`completion of ${chosen.itemId} refused: ${error.code}`);
       return { kind: "fenced-out", itemId: chosen.itemId };
@@ -426,24 +504,29 @@ export async function runPass({ client, config, executor, state, log = () => {},
 /** The longest answer the board keeps in a conversation (board-worker store.ts CHAT_TEXT_MAX). */
 export const CHAT_REPLY_MAX = 20000;
 
+/** What the owner sees when the board refused the worker's own answer. */
+export const CHAT_REPLY_REFUSED_TEXT = "[失敗] 返事を看板に載せられなかった（看板が文の形を断った）。作業役の記録を見てください";
+
 /**
  * Reads the executor's answer for a conversation turn. A worker that knows
  * conversations prints one last line of JSON {"reply": "...", "ref": "https://..."};
- * anything else is taken as the plain answer text.
+ * anything else is taken as the plain answer text. A worker that exited
+ * non-zero is read from its last line (result.lastLine), and a failure line
+ * {"summary": "..."} is taken as the reply. The text and the link are put in
+ * the form the board takes.
  */
 export function chatAnswer(result) {
   let reply = String(result?.text ?? "");
   let needsOwner = false;
   let ref = null;
-  try {
-    const parsed = JSON.parse(reply);
-    if (parsed && typeof parsed.reply === "string") {
-      reply = parsed.reply;
-      needsOwner = parsed.owner_reply_required === true && result?.outcome === "done";
-      if (typeof parsed.ref === "string" && parsed.ref.startsWith("https://")) ref = parsed.ref;
-    }
-  } catch { /* plain text */ }
-  reply = reply.trim();
+  const parsed = jsonObject(result?.lastLine) ?? jsonObject(reply);
+  const said = typeof parsed?.reply === "string" ? parsed.reply : typeof parsed?.summary === "string" ? parsed.summary : null;
+  if (said !== null) {
+    reply = said;
+    needsOwner = parsed.owner_reply_required === true && result?.outcome === "done";
+    if (boardHttpsUrl(parsed.ref)) ref = parsed.ref;
+  }
+  reply = boardText(reply).trim();
   if (reply.length > CHAT_REPLY_MAX) reply = `${reply.slice(0, CHAT_REPLY_MAX - 1)}…`;
   return { reply: reply || "（返事が空でした）", ref, failed: result?.outcome !== "done", ...(needsOwner ? { owner_reply_required: true } : {}) };
 }
@@ -571,9 +654,27 @@ export async function runChatPass({ client, executor, log = () => {}, attachDir 
   if (answer.ref) args.ref = answer.ref;
   if (answer.failed) args.failed = true;
   if (answer.owner_reply_required) args.owner_reply_required = true;
+  let replyError = null;
   try {
     await client.call("board_chat_reply", args);
   } catch (error) {
+    replyError = error;
+  }
+  if (replyError instanceof BoardRefusal && replyError.code === "INVALID") {
+    // The board checks the form before anything else: the turn is still this
+    // writer's. It is closed as failed with a fixed text, so the board does
+    // not hand the same turn out again for the worker to run once more.
+    log(`answer to chat turn ${turn.seq} refused: INVALID; closing the turn as failed`);
+    answer.failed = true;
+    replyError = null;
+    try {
+      await client.call("board_chat_reply", { item_id: turn.item_id, seq: turn.seq, text: CHAT_REPLY_REFUSED_TEXT, failed: true });
+    } catch (error) {
+      replyError = error;
+    }
+  }
+  if (replyError !== null) {
+    const error = replyError;
     if (error instanceof BoardRefusal) {
       log(`answer to chat turn ${turn.seq} refused: ${error.code}`);
       return { kind: "chat-refused", itemId: turn.item_id, code: error.code };

@@ -15,7 +15,9 @@ import { join } from 'node:path';
 // KB_ROOT / FAMILY_ROOT are required env vars (no hardcoded default so this
 // script can ship as portable OSS without exposing a personal directory).
 // If unset, the kb/family watchlists are skipped and only structural regex
-// runs. Setup (example, PowerShell):
+// runs. If set but the folder (or family/people.csv) is missing, the scan stops
+// with exit 2 so a moved watchlist cannot shrink protection silently.
+// Setup (example, PowerShell):
 //   $env:KB_ROOT     = 'C:/path/to/kb'
 //   $env:FAMILY_ROOT = 'C:/path/to/family'
 // bash/zsh:
@@ -255,13 +257,16 @@ function gitList(args) {
     .split('\0').filter(Boolean);
 }
 
+// --no-renames: a renamed file is listed under its new name as added, so a
+// rename made together with an edit is scanned too (the R status was dropped
+// by the filter before, and diff.renames is on by default).
 function getFilesByMode(mode) {
   try {
     switch (mode) {
       case 'staged':
-        return gitList(['diff', '--cached', '--name-only', '-z', '--diff-filter=ACM']);
+        return gitList(['diff', '--cached', '--name-only', '-z', '--no-renames', '--diff-filter=ACMRT']);
       case 'files-from-diff':
-        return gitList(['diff', '--name-only', '-z', '--diff-filter=ACM', 'HEAD']);
+        return gitList(['diff', '--name-only', '-z', '--no-renames', '--diff-filter=ACMRT', 'HEAD']);
       case 'all-tracked':
         return gitList(['ls-files', '-z']);
       case 'packaged':
@@ -343,22 +348,95 @@ function matchesNeedle(line, needle) {
   }
 }
 
+// 無音でスキップすると「scanned N件」に数だけ入り、走査済みに見えて
+// しまう。1MB超のファイルへ秘密を置けばゲートを素通りできてしまうため、
+// 少なくとも気づけるようにstderrへ出す（ブロック挙動は変えない）。
+function warnTooLarge(path, size) {
+  console.error(`WARN: skipped ${path} (${size} bytes > ${MAX_FILE_SIZE}) — too large to scan for secrets`);
+}
+
+// Working-tree reader (files-from-diff / all-tracked).
 function scanFile(path, needleMap, structuralPatterns) {
   if (!existsSync(path)) return [];
   let stat;
   try { stat = statSync(path); } catch { return []; }
   if (!stat.isFile()) return [];
   if (stat.size > MAX_FILE_SIZE) {
-    // 無音でスキップすると「scanned N件」に数だけ入り、走査済みに見えて
-    // しまう。1MB超のファイルへ秘密を置けばゲートを素通りできてしまうため、
-    // 少なくとも気づけるようにstderrへ出す（ブロック挙動は変えない）。
-    console.error(`WARN: skipped ${path} (${stat.size} bytes > ${MAX_FILE_SIZE}) — too large to scan for secrets`);
+    warnTooLarge(path, stat.size);
     return [];
   }
 
   let content;
   try { content = readFileSync(path, 'utf8'); } catch { return []; }
+  return scanText(path, content, needleMap, structuralPatterns);
+}
 
+// === Index reader (--staged) ===
+// The pre-commit hook must scan what the commit will hold: the index, not the
+// working tree (a file can be added and then edited or deleted without being
+// added again). Blobs are read with two git processes in all: ls-files for
+// the index entries, cat-file --batch-check for the sizes, cat-file --batch
+// for the contents. A staged path that cannot be read from the index stops
+// the scan (exit 2) instead of passing unscanned.
+function gitInput(args, input) {
+  return execFileSync('git', args, { input, maxBuffer: 256 * 1024 * 1024 });
+}
+
+function readStagedBlobs(paths) {
+  // diff --name-only names paths from the top of the repository; ls-files
+  // from the current folder, so it is run from the top as well.
+  const top = execFileSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim();
+  const entries = new Map();
+  for (const record of gitList(['-C', top, 'ls-files', '-s', '-z'])) {
+    // "<mode> <oid> <stage>\t<path>"
+    const tab = record.indexOf('\t');
+    if (tab < 0) continue;
+    const [mode, oid, stage] = record.slice(0, tab).split(' ');
+    if (stage !== '0') continue;
+    entries.set(record.slice(tab + 1), { mode, oid });
+  }
+  const wanted = [];
+  for (const path of paths) {
+    const entry = entries.get(path);
+    if (!entry) {
+      console.error(`ERROR: ${path} is staged but could not be read from the index — not committing it unscanned`);
+      process.exit(2);
+    }
+    if (entry.mode === '160000') continue; // a submodule's commit, no content here
+    wanted.push({ path, oid: entry.oid });
+  }
+  if (wanted.length === 0) return [];
+  const sizes = gitInput(['cat-file', '--batch-check'], wanted.map(w => w.oid).join('\n') + '\n')
+    .toString('utf8').split('\n').filter(Boolean);
+  const readable = [];
+  wanted.forEach((w, i) => {
+    const [oid, type, size] = (sizes[i] || '').split(' ');
+    if (oid !== w.oid || type !== 'blob') {
+      console.error(`ERROR: ${w.path} is staged but its blob could not be read from the index — not committing it unscanned`);
+      process.exit(2);
+    }
+    if (Number(size) > MAX_FILE_SIZE) warnTooLarge(w.path, Number(size));
+    else readable.push(w);
+  });
+  if (readable.length === 0) return [];
+  const out = gitInput(['cat-file', '--batch'], readable.map(w => w.oid).join('\n') + '\n');
+  const blobs = [];
+  let at = 0;
+  for (const w of readable) {
+    const eol = out.indexOf(0x0a, at);
+    const [oid, , size] = out.subarray(at, eol).toString('utf8').split(' ');
+    const length = Number(size);
+    if (oid !== w.oid || !Number.isSafeInteger(length)) {
+      console.error(`ERROR: could not read ${w.path} from the index — not committing it unscanned`);
+      process.exit(2);
+    }
+    blobs.push({ path: w.path, content: out.subarray(eol + 1, eol + 1 + length).toString('utf8') });
+    at = eol + 1 + length + 1; // the content is followed by one newline
+  }
+  return blobs;
+}
+
+function scanText(path, content, needleMap, structuralPatterns) {
   const hits = [];
   const lines = content.split('\n');
 
@@ -456,7 +534,8 @@ function showHelp() {
 Usage: node scripts/secrets-scan.mjs <mode> [options]
 
 Modes (exactly one required):
-  --staged              scan files staged for commit (layer 2 / pre-commit hook)
+  --staged              scan the staged contents (the index) of files added,
+                        changed or renamed in this commit (layer 2 / pre-commit hook)
   --files-from-diff     scan files changed since HEAD (layer 3 / CI on PR)
   --all-tracked         scan all git-tracked files (sweep / audit)
   --packaged            scan packaged tarball (layer 4 / release gate) [TODO]
@@ -467,7 +546,8 @@ Options:
   --format=text|json    output format (default: text)
   -h, --help            show this help
 
-Environment (required for full coverage; unset = structural regex only):
+Environment (required for full coverage; unset = structural regex only;
+set but missing = exit 2):
   KB_ROOT       path to kb root containing companies.csv / people.csv / servers.csv / applications.csv
   FAMILY_ROOT   path to family CSV root containing people.csv
   Example (PowerShell): $env:KB_ROOT = 'C:/path/to/kb'
@@ -476,7 +556,7 @@ Environment (required for full coverage; unset = structural regex only):
 Exit codes:
   0  no hits, or hits found but --dry-run / no --block
   1  hits found with --block
-  2  configuration / usage error
+  2  configuration / usage error (including KB_ROOT / FAMILY_ROOT set but not found)
 
 Watchlist sources:
   kb/companies.csv (short_name) / people.csv (name) /
@@ -497,24 +577,31 @@ function main() {
   const kb = loadKbWatchlist(KB_ROOT);
   const family = loadFamilyWatchlist(FAMILY_ROOT);
 
-  const warnings = [];
-  if (!kb.available) {
-    if (!KB_ROOT) {
-      warnings.push(`WARN: KB_ROOT env var not set — kb-derived watchlist skipped, structural regex only`);
-      warnings.push(`WARN: KB_ROOT env var が未設定 — kb 由来 watchlist をスキップ・構造 regex のみで継続`);
-    } else {
-      warnings.push(`WARN: KB_ROOT path not found: ${KB_ROOT} — kb-derived watchlist skipped`);
-      warnings.push(`WARN: KB_ROOT パスが見つかりません: ${KB_ROOT} — kb 由来 watchlist をスキップ`);
-    }
+  // Unset = structural regex only (portable OSS default). Set but missing = the
+  // watchlist was moved or renamed; stop instead of silently scanning with less
+  // protection (fail closed, like doxguard).
+  const missing = [];
+  if (KB_ROOT && !kb.available) {
+    missing.push(`ERROR: KB_ROOT is set but not found: ${KB_ROOT} — fix KB_ROOT (the kb folder may have moved)`);
+    missing.push(`ERROR: KB_ROOT は設定されていますが見つかりません — kb の場所が変わっていないか確かめ、KB_ROOT を直してください`);
   }
-  if (!family.available) {
-    if (!FAMILY_ROOT) {
-      warnings.push(`WARN: FAMILY_ROOT env var not set — family watchlist skipped`);
-      warnings.push(`WARN: FAMILY_ROOT env var が未設定 — family watchlist をスキップ`);
-    } else {
-      warnings.push(`WARN: FAMILY_ROOT path not found: ${FAMILY_ROOT} — family watchlist skipped`);
-      warnings.push(`WARN: FAMILY_ROOT パスが見つかりません: ${FAMILY_ROOT} — family watchlist をスキップ`);
-    }
+  if (FAMILY_ROOT && !family.available) {
+    missing.push(`ERROR: FAMILY_ROOT is set but people.csv was not found under it: ${FAMILY_ROOT} — fix FAMILY_ROOT (the family folder may have moved)`);
+    missing.push(`ERROR: FAMILY_ROOT は設定されていますが people.csv が見つかりません — 家族の台帳の場所が変わっていないか確かめ、FAMILY_ROOT を直してください`);
+  }
+  if (missing.length > 0) {
+    for (const m of missing) console.error(m);
+    process.exit(2);
+  }
+
+  const warnings = [];
+  if (!KB_ROOT) {
+    warnings.push(`WARN: KB_ROOT env var not set — kb-derived watchlist skipped, structural regex only`);
+    warnings.push(`WARN: KB_ROOT env var が未設定 — kb 由来 watchlist をスキップ・構造 regex のみで継続`);
+  }
+  if (!FAMILY_ROOT) {
+    warnings.push(`WARN: FAMILY_ROOT env var not set — family watchlist skipped`);
+    warnings.push(`WARN: FAMILY_ROOT env var が未設定 — family watchlist をスキップ`);
   }
 
   // De-duplicate needles (a name can appear in multiple kb tables)
@@ -529,9 +616,15 @@ function main() {
   const filesToScan = allFiles.filter(f => !isExempt(f) && !isBinary(f) && !isSkipFilename(f));
 
   const allHits = [];
-  for (const file of filesToScan) {
-    const hits = scanFile(file, needleMap, structuralPatterns);
-    allHits.push(...hits);
+  if (args.mode === 'staged') {
+    for (const { path, content } of readStagedBlobs(filesToScan)) {
+      allHits.push(...scanText(path, content, needleMap, structuralPatterns));
+    }
+  } else {
+    for (const file of filesToScan) {
+      const hits = scanFile(file, needleMap, structuralPatterns);
+      allHits.push(...hits);
+    }
   }
 
   for (const w of warnings) console.error(w);

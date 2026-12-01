@@ -11,6 +11,7 @@
 // dispatcher's claim rows. What the board cannot see is reported as
 // `unconfirmed`, never guessed as waiting or running.
 import { leaseExpired, type HandoffView } from "./resume.ts";
+import { DISPATCH_DEDUPE_MS } from "./dispatch.ts";
 
 /** A request nobody took within this long is reported as stalled (information only: nothing is retried by it). */
 export const REQUEST_STALL_MS = 60 * 60 * 1000;
@@ -125,9 +126,15 @@ export function deriveLifecycle(input: LifecycleInput, now: number): Lifecycle {
     out.unconfirmed.push("実行者が依頼を読んだか、そもそも存在するかは、受付の記録が出るまで確認できません");
     if (dispatch !== null) {
       out.evidence.push(`dispatcher: ${dispatch.attempts} attempt(s), last "${dispatch.status}" at ${stamp(dispatch.at)}${dispatch.session_id ? ` (session ${dispatch.session_id})` : ""}`);
-      if (dispatch.status === "unknown") {
+      // A claim older than a start takes never got its outcome written (the
+      // start never answered, or its pass ended first): it waits for a person
+      // like an unknown one (store.ts resolveDispatch settles both).
+      const staleClaim = dispatch.status === "claimed" && now - dispatch.at > DISPATCH_DEDUPE_MS;
+      if (dispatch.status === "unknown" || staleClaim) {
         out.stage = "dispatch_unknown";
-        out.summary = "起動を試みた結果が分かりません。起動の返事が届かず、動いているかどうか確認できていません。";
+        out.summary = staleClaim
+          ? "起動を試みた記録が途中のまま残っています。起動の結果が記録されず、動いているかどうか確認できていません。"
+          : "起動を試みた結果が分かりません。起動の返事が届かず、動いているかどうか確認できていません。";
         out.needs_attention = true;
         out.options.push("起動先を人が見て、動いていなければ board_resolve_dispatch(resolution: retry)、動いていれば resolution: started と session_id。確認前に再試行すると二重実行になりえます");
         return out;

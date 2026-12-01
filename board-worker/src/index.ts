@@ -20,8 +20,8 @@ import pushHtml from "../web/notifications.html";
 import { OwnerPush, conversationURL, vapidPublic } from "./push";
 import chatHtml from "../web/chat.html";
 import { accessService, accessUser, type AccessResult } from "./access";
-import { ATTACHMENT_MAX_BYTES, IMAGE_MAX_BYTES, attachmentKey, cleanName, isImageType, parseText, sliceChars, sniffImage, toBase64 } from "./attachments";
-import { DISPATCH_ACTOR, runDispatcher, spawnDevinSession, type DispatchDeps } from "./dispatch.ts";
+import { ATTACHMENT_MAX_BYTES, ATTACHMENT_UNSENT_MS, IMAGE_MAX_BYTES, attachmentKey, cleanName, isImageType, parseText, sliceChars, sniffImage, toBase64 } from "./attachments";
+import { DISPATCH_ACTOR, parseTrustedRequesters, runDispatcher, spawnDevinSession, type DispatchDeps } from "./dispatch.ts";
 import { ConfirmationInbox } from "./confirmations";
 import { Improvements } from "./improvement";
 import improvementHtml from "../web/improvements.html";
@@ -81,12 +81,19 @@ export interface Env {
   BOARD_LIMIT_EVENTS?: string;
   /** Test-only override of the handoff lease, in milliseconds. */
   BOARD_LEASE_MS?: string;
+  /** Test-only override of how long an unsent attachment keeps its place, in milliseconds. */
+  BOARD_UNSENT_ATTACHMENT_MS?: string;
   /** Devin API key for the scheduled dispatcher (wrangler secret put DEVIN_API_KEY). */
   DEVIN_API_KEY?: string;
   /** Override of the sessions endpoint (defaults to https://api.devin.ai/v1/sessions).
    * A service-user key targets the org-scoped v3 endpoint instead:
    *   https://api.devin.ai/v3/organizations/<org>/sessions */
   DEVIN_SESSIONS_URL?: string;
+  /** Comma-separated writers who may start Devin: work they handed over and
+   * sent to devin themselves starts a session too (the owner's order does
+   * not send their work to devin). Unset, only the owner's own requests do
+   * (dispatch.ts). */
+  DISPATCH_TRUSTED_REQUESTERS?: string;
 }
 
 function pushOwner(env: Env) {
@@ -109,6 +116,7 @@ function limitsFrom(env: Env): Limits {
     items: pick(env.BOARD_LIMIT_ITEMS, DEFAULT_LIMITS.items),
     events: pick(env.BOARD_LIMIT_EVENTS, DEFAULT_LIMITS.events),
     leaseMs: pick(env.BOARD_LEASE_MS, HANDOFF_LEASE_MS),
+    unsentAttachmentMs: pick(env.BOARD_UNSENT_ATTACHMENT_MS, ATTACHMENT_UNSENT_MS),
   };
 }
 
@@ -368,8 +376,9 @@ export class BoardStore extends DurableObject<Env> {
   async claimDispatch(
     request: string, at: number,
     limits: { dedupeMs: number; maxPerRequest: number; daySince: number; maxPerDay: number },
+    expect: { item_id: string; requested_by: string | null; to_set_by: string | null },
   ): Promise<Record<string, unknown>> {
-    return guarded(() => this.store.claimDispatch(request, at, limits));
+    return guarded(() => this.store.claimDispatch(request, at, limits, expect));
   }
   async confirmDispatch(claimId: number, sessionId: string | null): Promise<Record<string, unknown>> {
     return guarded(() => this.store.confirmDispatch(claimId, sessionId));
@@ -379,6 +388,9 @@ export class BoardStore extends DurableObject<Env> {
   }
   async refuseDispatch(claimId: number): Promise<Record<string, unknown>> {
     return guarded(() => this.store.refuseDispatch(claimId));
+  }
+  async dispatchNote(itemId: string, text: string, ref: string | null): Promise<Record<string, unknown>> {
+    return guarded(() => this.store.dispatchNote(DISPATCH_ACTOR, itemId, text, ref));
   }
   async routeOrder(): Promise<Record<string, unknown>> {
     return guarded(() => this.store.routeOrder());
@@ -618,6 +630,7 @@ function dispatcherDeps(env: Env): DispatchDeps {
     startDevin: devinKey
       ? (prompt) => spawnDevinSession((url, init) => fetch(url, init), env.DEVIN_SESSIONS_URL ?? DEVIN_SESSIONS_URL, devinKey, prompt)
       : null,
+    trustedRequesters: parseTrustedRequesters(env.DISPATCH_TRUSTED_REQUESTERS),
   };
 }
 

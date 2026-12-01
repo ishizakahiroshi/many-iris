@@ -248,7 +248,7 @@ export const TOOLS: Json[] = [
   ),
   tool(
     "board_resolve_dispatch",
-    "Settle a Devin dispatch whose outcome is unknown (the dispatcher claimed the request, started a session, and the answer was lost; it never retries such a start on its own). Call this only after a person has looked at the Devin side: resolution retry states no session is running, so the dispatcher may start one again; resolution started, with the session's id, states a session is running and will take the work itself. Refused when no dispatch of the request is waiting to be settled.",
+    "Settle a Devin dispatch whose outcome is unknown (the dispatcher claimed the request, started a session, and the answer was lost; it never retries such a start on its own), or whose claim was left without an outcome for longer than a start takes. Call this only after a person has looked at the Devin side: resolution retry states no session is running, so the dispatcher may start one again unless the request already reached its per-request cap (the answer's will_restart says which); resolution started, with the session's id, states a session is running and will take the work itself. Refused when no dispatch of the request is waiting to be settled.",
     {
       request_id: text("handoff.request_id of the dispatched work"),
       resolution: { type: "string", enum: ["retry", "started"], description: "retry: no session is running; started: a session is running" },

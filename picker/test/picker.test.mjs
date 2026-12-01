@@ -565,6 +565,38 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   check("an answer longer than the board keeps is cut", chatAnswer({ outcome: "done", text: JSON.stringify({ reply: "あ".repeat(25000) }) }).reply.length === 20000);
   check("an empty answer says so", chatAnswer({ outcome: "done", text: "" }).reply === "（返事が空でした）");
   check("a non-https ref is dropped", chatAnswer({ outcome: "done", text: JSON.stringify({ reply: "a", ref: "http://x" }) }).ref === null);
+
+  // The answer is cleaned to the board's rules before it is sent, and a refusal of
+  // its form closes the turn as failed instead of leaving it to be run again.
+  class StrictChatBoard extends ChatBoard {
+    constructor(turns, { refuseFirst = false } = {}) { super(turns); this.refuseFirst = refuseFirst; this.refused = 0; }
+    async call(tool, args) {
+      if (tool === "board_chat_reply") {
+        const hidden = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/u;
+        const badRef = args.ref !== undefined && (/\s/u.test(args.ref) || hidden.test(args.ref) || args.ref.length > 500);
+        if ((this.refuseFirst && this.refused === 0) || hidden.test(args.text) || args.text.trim() === "" || badRef) {
+          this.refused += 1;
+          this.calls.push({ tool, args });
+          throw new BoardRefusal("INVALID", "the answer does not fit the board's rules");
+        }
+      }
+      return super.call(tool, args);
+    }
+  }
+  const messy = new StrictChatBoard([{ item_id: "task1", seq: 30, text: "x" }]);
+  const messyOut = await runChatPass({ client: messy, executor: executorOf({ outcome: "done", text: JSON.stringify({ reply: "直しました 👨\u200d👩\u200d👧 \u001b[0m完了\n次へ", ref: "https://example.com/a b" }) }) });
+  check("an answer with hidden characters and a spaced link is cleaned and lands", messyOut.kind === "chatted" && messy.replies.length === 1 &&
+    messy.replies[0].text === "直しました 👨👩👧 [0m完了\n次へ" && !("ref" in messy.replies[0]) && messy.refused === 0, JSON.stringify({ messyOut, replies: messy.replies }));
+  const refusedOnce = new StrictChatBoard([{ item_id: "task1", seq: 31, text: "x" }], { refuseFirst: true });
+  const refusedOut = await runChatPass({ client: refusedOnce, executor: executorOf({ outcome: "done", text: "ふつうの返事" }) });
+  check("a refused answer is sent once more as a fixed failed reply, closing the turn", refusedOut.kind === "chatted" && refusedOut.finished === false &&
+    refusedOnce.replies.length === 1 && refusedOnce.replies[0].failed === true && refusedOnce.replies[0].text !== "ふつうの返事" && refusedOnce.refused === 1, JSON.stringify({ refusedOut, replies: refusedOnce.replies }));
+
+  // A worker that exits non-zero still gives its JSON last line (U4-B5).
+  const exited = chatAnswer({ outcome: "stopped", text: `command exited with code 4: ${JSON.stringify({ reply: "[失敗] claude -p が終わらなかった" })}`, lastLine: JSON.stringify({ reply: "[失敗] claude -p が終わらなかった" }) });
+  check("a failed worker's JSON reply is read from its last line", exited.reply === "[失敗] claude -p が終わらなかった" && exited.failed === true, JSON.stringify(exited));
+  const early = chatAnswer({ outcome: "stopped", text: `command exited with code 7: ${JSON.stringify({ summary: "[失敗] 案件が無い" })}`, lastLine: JSON.stringify({ summary: "[失敗] 案件が無い" }) });
+  check("a worker's early failure line is read as the reply", early.reply === "[失敗] 案件が無い" && early.failed === true, JSON.stringify(early));
 }
 // --- #46 段 2: 全部止める, the read of one's own work, versions and results
 {
@@ -612,6 +644,93 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   let threw = false;
   try { versionsFromEnv({ PICKER_VERSION_DIRS: "picker=/r" }, commitOf); } catch { threw = true; }
   check("PICKER_VERSION_DIRS may not name picker", threw);
+}
+
+// --- the result is sent in the board's form (U4-B1, U4-B5) --------------
+{
+  check("a spaced link in JSON is not the result link", runResult({ text: JSON.stringify({ summary: "ok", ref: "https://github.com/example/repo/pull/1 (draft)" }) }).ref === null);
+  check("hidden characters are taken out of the result text", runResult({ text: JSON.stringify({ summary: "a\u200bb\u001bc\td" }) }).text === "abc\td");
+  check("a failed worker's JSON summary is read from its last line",
+    runResult({ outcome: "stopped", text: `command exited with code 4: ${JSON.stringify({ summary: "[失敗] だめだった" })}`, lastLine: JSON.stringify({ summary: "[失敗] だめだった" }) }).text === "[失敗] だめだった");
+
+  /** A fake board that checks the completion as the real one does (text and ref rules). */
+  class StrictBoard extends FakeBoard {
+    constructor(items, { refuseFirst = false } = {}) { super(items); this.refuseFirst = refuseFirst; this.refused = 0; }
+    async call(tool, args) {
+      if (tool === "board_complete_handoff") {
+        const hidden = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/u;
+        const badText = args.text !== undefined && (hidden.test(args.text) || args.text.trim() === "");
+        const badRef = args.ref !== undefined && (/\s/u.test(args.ref) || hidden.test(args.ref) || args.ref.length > 500);
+        if ((this.refuseFirst && this.refused === 0) || badText || badRef) {
+          this.refused += 1;
+          this.calls.push({ tool, args: structuredClone(args) });
+          throw new BoardRefusal("INVALID", "the completion does not fit the board's rules");
+        }
+      }
+      return super.call(tool, args);
+    }
+  }
+  const runWith = async (board, text) => {
+    try {
+      return await runPass({ client: board, config: baseConfig, executor: { async run() { return { outcome: "done", text }; } }, state: state() });
+    } catch (error) {
+      return { kind: "threw", message: error.message };
+    }
+  };
+
+  const messy = new StrictBoard([item()]);
+  const messyOut = await runWith(messy, JSON.stringify({ summary: "README を直しました 👨\u200d👩\u200d👧 \u001b[0m", ref: "https://github.com/example/repo/pull/1 (draft)" }));
+  const messyDone = messy.callsOf("board_complete_handoff").at(-1)?.args;
+  check("a result with hidden characters and a spaced link is cleaned and lands", messyOut.kind === "ran" && messy.refused === 0 &&
+    messyDone?.text === "README を直しました 👨👩👧 [0m" && !("ref" in messyDone), JSON.stringify({ messyOut, messyDone }));
+
+  const blank = new StrictBoard([item()]);
+  const blankOut = await runWith(blank, JSON.stringify({ summary: " " }));
+  check("a blank result is sent without a text", blankOut.kind === "ran" && blank.refused === 0 && blank.callsOf("board_complete_handoff").at(-1)?.args.text === undefined, JSON.stringify(blankOut));
+
+  const refusedOnce = new StrictBoard([item()], { refuseFirst: true });
+  const refusedOut = await runWith(refusedOnce, JSON.stringify({ summary: "直しました", ref: "https://github.com/example/repo/pull/2", commit: "0a1b2c3d" }));
+  const sent = refusedOnce.callsOf("board_complete_handoff");
+  check("a refused completion is sent once more with a fixed text and the same outcome", refusedOut.kind === "ran" && sent.length === 2 &&
+    sent[1].args.outcome === "done" && typeof sent[1].args.text === "string" && sent[1].args.text !== "直しました" && !("ref" in sent[1].args) && !("commit" in sent[1].args) &&
+    sent[1].args.generation === 1 && refusedOnce.items[0].handoff.state === "completed", JSON.stringify({ refusedOut, sent }));
+}
+
+// --- a heartbeat refused for another reason stops the run (U4-B3) ------
+{
+  const board = new FakeBoard([item()]);
+  const realCall = board.call.bind(board);
+  board.call = async (tool, args) => {
+    if (tool === "board_heartbeat_handoff") {
+      board.calls.push({ tool, args });
+      throw new BoardRefusal("STORAGE", "the board failed");
+    }
+    return realCall(tool, args);
+  };
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  let aborted = false;
+  const executor = {
+    async run(job, { signal }) {
+      await new Promise((resolve) => {
+        const t = setTimeout(resolve, 500);
+        signal.addEventListener("abort", () => { aborted = true; clearTimeout(t); resolve(); }, { once: true });
+      });
+      return { outcome: "done", text: "must not be written" };
+    },
+  };
+  let outcome;
+  try {
+    outcome = await runPass({ client: board, config: baseConfig, executor, state: state() });
+  } catch (error) {
+    outcome = { kind: "threw", message: error.message };
+  }
+  await wait(30);
+  process.off("unhandledRejection", onUnhandled);
+  check("a heartbeat refused for another reason aborts the run", aborted === true && outcome.kind === "refused", JSON.stringify(outcome));
+  check("a refused heartbeat leaves no unhandled rejection", unhandled.length === 0, String(unhandled[0]));
+  check("no completion is attempted after a refused heartbeat", board.callsOf("board_complete_handoff").length === 0);
 }
 
 console.log(`picker.test: ${passed} passed, ${failures.length} failed`);

@@ -141,7 +141,12 @@ const statusOnly = { schema_version: 1, status_only: [{ project: "quiet", actor:
 const interactiveTokens = Object.fromEntries(["local-codex-chat", "local-claude-chat", "local-devin-chat"].map(actor => [actor, "iris-dialog-" + key()]));
 const interactiveRegistry = { schema_version: 1, project: "dialog-test", writers: Object.entries(interactiveTokens).map(([actor, token]) =>
   ({ actor, token_sha256: sha(token), enabled: true, policy: "restricted" })) };
-function writeTestEnv(handoff = null, leaseMs = 2000, singleSender = null) {
+// BOARD_LIMIT_ITEMS is a shared budget: every section that adds an item spends
+// it. The last section of main() restarts with room for a few more items and a
+// small event limit (`items`, `events`: BOARD_LIMIT_EVENTS). `unsentMs`
+// (BOARD_UNSENT_ATTACHMENT_MS) shortens how long an unsent attachment keeps its
+// place (the restarts only).
+function writeTestEnv(handoff = null, leaseMs = 2000, singleSender = null, { items = null, events = null, unsentMs = null } = {}) {
   writeFileSync(join(temp, "test.env"),
     `PUSH_OWNER_EMAIL=${OWNER}\nPUSH_VAPID_JWK='${JSON.stringify(generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({format:"jwk"}))}'\n` +
     `IRIS_REVIEW_KEY_HASH=${sha(reviewKey)}\n` +
@@ -149,7 +154,9 @@ function writeTestEnv(handoff = null, leaseMs = 2000, singleSender = null) {
     `BOARD_MUSE_MAIN='${JSON.stringify(personalWriters)}'\n` +
     `BOARD_SINGLE_SENDER='${JSON.stringify(singleSender)}'\n` +
     `BOARD_SENDER_PATH=${senderPath}\nBOARD_SENDER_AUD=${senderAudience}\nBOARD_SENDER_CLIENT=${senderClient}\n` +
-    `BOARD_INTERACTIVE_CLAIM='${JSON.stringify(interactiveRegistry)}'\nBOARD_CONFIGURED_HANDOFF='${JSON.stringify(handoff)}'\nBOARD_WRITERS='${JSON.stringify(writers)}'\nBOARD_STATUS_ONLY='${JSON.stringify(statusOnly)}'\nBOARD_POLL_INTERVALS='{"muse":600}'\nBOARD_CI_OWNER=ishizakahiroshi\nACCESS_TEAM_DOMAIN=${team}\nACCESS_AUD=${AUD}\nBOARD_OWNERS=other@example.com, ${OWNER.toUpperCase()}\nBOARD_LIMIT_ITEMS=${handoff ? 48 : 36}\nBOARD_LEASE_MS=${leaseMs}\nBOARD_PUBLIC_ORIGIN=${base}\n`);
+    `BOARD_INTERACTIVE_CLAIM='${JSON.stringify(interactiveRegistry)}'\nBOARD_CONFIGURED_HANDOFF='${JSON.stringify(handoff)}'\nBOARD_WRITERS='${JSON.stringify(writers)}'\nBOARD_STATUS_ONLY='${JSON.stringify(statusOnly)}'\nBOARD_POLL_INTERVALS='{"muse":600}'\nBOARD_CI_OWNER=ishizakahiroshi\nACCESS_TEAM_DOMAIN=${team}\nACCESS_AUD=${AUD}\nBOARD_OWNERS=other@example.com, ${OWNER.toUpperCase()}\nBOARD_LIMIT_ITEMS=${items ?? (handoff ? 48 : 36)}\nBOARD_LEASE_MS=${leaseMs}\nBOARD_PUBLIC_ORIGIN=${base}\n` +
+    (events === null ? "" : `BOARD_LIMIT_EVENTS=${events}\n`) +
+    (unsentMs === null ? "" : `BOARD_UNSENT_ATTACHMENT_MS=${unsentMs}\n`));
 }
 // Native client acceptance is opt-in. Both MCP registrations point at this local Worker.
 async function testNativeCodex() {
@@ -1351,9 +1358,14 @@ check("every element the chat page's script looks up is on the page", chatScript
   // reports the fixed status words only. The receiving side refuses free
   // text, links and unknown states before anything is saved.
   // The fixture is already at the item limit, so the open request on
-  // foreign-p0 (planned, addressed to muse) is moved to the quiet project.
+  // foreign-p0 (planned, addressed to muse) is moved to the quiet project. Its
+  // project stays fixed while the request is open, so the owner takes the
+  // request back, the work moves, and the owner hands it to muse again.
   check("a request cannot switch a job's reporting mode", code(await call(K.alpha, "board_request_handoff", { item_id: "foreign-p0", to: "muse", status_only: true })) === -32602);
-  await call(K.alpha, "board_upsert_item", { item_id: "foreign-p0", project: "quiet" });
+  check("foreign-p0 is taken back, moved to the quiet project and handed to muse again",
+    (await ownerCode({ op: "take_back", item_id: "foreign-p0" })) === "200 OK" &&
+    code(await call(K.alpha, "board_upsert_item", { item_id: "foreign-p0", project: "quiet" })) === "OK" &&
+    (await ownerCode({ op: "hand", item_id: "foreign-p0", to: "muse" })) === "200 OK");
   const quietJob = "foreign-p0";
   const quietRequest = () => call(K.alpha, "board_request_status", { item_id: quietJob }).then((s) => s.request_id);
   await call(K.alpha, "board_route_handoff", { item_id: quietJob, to: "vps-claude" });
@@ -1440,7 +1452,7 @@ check("every element the chat page's script looks up is on the page", chatScript
   writers.writers.find(w => w.actor === "muse").policy = "restricted";
   const target = list.items.find(i => i.item_id.startsWith("fill"));
   writeTestEnv({ actor: "oauth-test-app", project: target.project, item_id: target.item_id,
-    created_at: target.created_at, to: "local-claude", expires_at: Date.now() + 300_000 });
+    created_at: target.created_at, to: "local-claude", expires_at: Date.now() + 300_000 }, 2000, null, { unsentMs: 1000 });
   await new Promise((r) => setTimeout(r, 1500));
   ageTestConfirmations(temp, [ageRef.request_id, pauseRef.request_id]);
   await start();
@@ -1454,6 +1466,10 @@ check("every element the chat page's script looks up is on the page", chatScript
     `${JSON.stringify(before)} -> ${JSON.stringify(list.counts)}`);
   const afterRestart = list.items.map((i) => i.item_id);
   check("the order of the pile survives a restart", afterRestart.indexOf("late1") < afterRestart.indexOf("d3"));
+  // The ten unsent attachments above were never sent; once they are older than
+  // the unsent window they no longer hold the conversation's places.
+  const lateUpload = await upload(unsentWork, "late.txt", "x", { ...asOwner(), origin: base });
+  check("unsent attachments past their window free the conversation's places", lateUpload.status === 200, String(lateUpload.status));
 
   // Go past both limits: 100 recent events on the board and 500 compact
   // events per history request. The page's watermark bounds both reads.
@@ -1483,6 +1499,110 @@ check("every element the chat page's script looks up is on the page", chatScript
   await checkImprovements({ base, asOwner, reviewKey, check });
   await testRoutines(ownerPost, jar);
   await testCiFailures(ownerPost);
+
+  // --- open requests and the event limit (a restart with room for items and a small event limit)
+  const seeded = (await call(K.alpha, "board_list", { since_seq: 999999999 })).counts;
+  const RUN_EVENT_MAX = 500;
+  const eventLimit = seeded.events + RUN_EVENT_MAX + 300;
+  const reserve = Math.ceil(eventLimit / 100);
+  stop();
+  writeTestEnv(null, 2000, null, { items: seeded.items + 16, events: eventLimit });
+  await new Promise((r) => setTimeout(r, 1500));
+  await start();
+  const owner2 = { ...asOwner(), origin: base };
+  const ownerCode2 = (body) => ownerCode(body, owner2);
+  const eventCount = async () => (await call(K.alpha, "board_list", { since_seq: 999999999 })).counts.events;
+  const itemOf = async (id) => (await call(K.alpha, "board_list", { since_seq: 999999999 })).items.find((i) => i.item_id === id);
+  const task = (item_id, project = "demo", state = "planned") => call(K.alpha, "board_upsert_item", { item_id, project, kind: "task", title: `synthetic ${item_id}`, state });
+
+  // A request's project stays as it was handed over while the request is open.
+  await task("lock1");
+  check("the owner hands lock1 to the PC", (await ownerCode2({ op: "hand", item_id: "lock1", to: "local-claude" })) === "200 OK");
+  check("a writer cannot move requested work to another project",
+    code(await call(K.alpha, "board_upsert_item", { item_id: "lock1", project: "elsewhere" })) === "FORBIDDEN" && (await itemOf("lock1"))?.project === "demo");
+  check("a writer may still edit the title of requested work", code(await call(K.alpha, "board_upsert_item", { item_id: "lock1", title: "synthetic lock1 renamed" })) === "OK");
+  const lockRequest = (await handoffOf("lock1"))?.request_id;
+  check("the PC takes lock1", (await call(K.local, "board_accept_handoff", { item_id: "lock1", request_id: lockRequest })).ok === true);
+  check("another writer cannot move accepted work to another project",
+    code(await call(K.alpha, "board_upsert_item", { item_id: "lock1", project: "elsewhere" })) === "FORBIDDEN" && (await itemOf("lock1"))?.project === "demo");
+  await task("lock2");
+  await ownerCode2({ op: "hand", item_id: "lock2", to: "local-claude" });
+  check("taken back, the work may move to another project", (await ownerCode2({ op: "take_back", item_id: "lock2" })) === "200 OK" &&
+    code(await call(K.alpha, "board_upsert_item", { item_id: "lock2", project: "elsewhere" })) === "OK");
+
+  // The owner's resume from the page is not a report from the run.
+  await task("resume1");
+  await ownerCode2({ op: "hand", item_id: "resume1", to: "vps-claude" });
+  const resumeRequest = (await handoffOf("resume1"))?.request_id;
+  check("vps-claude takes resume1", (await call(K.vps, "board_accept_handoff", { item_id: "resume1", request_id: resumeRequest })).ok === true);
+  await new Promise((r) => setTimeout(r, 2300));
+  check("the owner marks the silent run unknown and resumes it from the page",
+    (await ownerCode2({ op: "mark_unknown", item_id: "resume1", request_id: resumeRequest })) === "200 OK" &&
+    (await ownerCode2({ op: "resume", item_id: "resume1", request_id: resumeRequest })) === "200 OK");
+  const resumedStatus = await call(K.alpha, "board_request_status", { item_id: "resume1" });
+  check("a run the owner resumed reports accepted, not running, until the run itself reports",
+    resumedStatus.lifecycle?.stage === "accepted", JSON.stringify(resumedStatus.lifecycle?.stage));
+
+  // A continuation that cannot be handed over leaves no item behind.
+  check("a session's item in a 手元だけ project", (await call(K.alpha, "board_upsert_item",
+    { item_id: "session/90", project: "lockproj", kind: "task", title: "synthetic session", state: "in_progress" })).ok === true &&
+    (await ownerCode2({ op: "scope", project: "lockproj", scope: "local" })) === "200 OK");
+  const itemsBeforeContinue = (await call(K.alpha, "board_list", { since_seq: 999999999 })).counts.items;
+  check("a continuation outside the 手元だけ range is refused", (await ownerCode2({ op: "continue", item_id: "session/90", to: "vps-claude" })) === "403 FORBIDDEN");
+  const afterContinue = await call(K.alpha, "board_list", { since_seq: 999999999 });
+  check("the refused continuation left no item", afterContinue.counts.items === itemsBeforeContinue && !afterContinue.items.some((i) => i.parent_id === "session/90"),
+    `${itemsBeforeContinue} -> ${afterContinue.counts.items}`);
+
+  // One run may write RUN_EVENT_MAX progress events, not the whole board's budget.
+  await task("run1");
+  await ownerCode2({ op: "hand", item_id: "run1", to: "vps-claude" });
+  const run1Request = (await handoffOf("run1"))?.request_id;
+  const run1 = await call(K.vps, "board_accept_handoff", { item_id: "run1", request_id: run1Request });
+  const run1Fence = { item_id: "run1", request_id: run1Request, generation: run1.handoff?.generation };
+  let progressOk = 0;
+  for (let n = 0; n < RUN_EVENT_MAX; n += 10) {
+    const batch = await Promise.all(Array.from({ length: 10 }, () => call(K.vps, "board_progress_handoff", { ...run1Fence, kind: "note", text: "synthetic progress" })));
+    progressOk += batch.filter((b) => b.ok === true).length;
+  }
+  check("a run writes its progress up to the per-run limit", progressOk === RUN_EVENT_MAX, String(progressOk));
+  check("past the per-run limit, a run's progress is refused",
+    code(await call(K.vps, "board_progress_handoff", { ...run1Fence, kind: "note", text: "one too many" })) === "BOARD_EVENT_LIMIT");
+  check("the run past its progress limit can still finish", (await call(K.vps, "board_complete_handoff", { ...run1Fence, outcome: "done" })).ok === true);
+
+  // The last part of the event limit is kept for the hand-offs and state changes.
+  await task("res2");
+  await task("lim-a");
+  await task("lim-flip");
+  await ownerCode2({ op: "hand", item_id: "res2", to: "vps-claude" });
+  const res2Request = (await handoffOf("res2"))?.request_id;
+  const res2 = await call(K.vps, "board_accept_handoff", { item_id: "res2", request_id: res2Request });
+  const res2Fence = { item_id: "res2", request_id: res2Request, generation: res2.handoff?.generation };
+  for (let have = await eventCount(); have < eventLimit - reserve; have = await eventCount()) {
+    const n = Math.min(10, eventLimit - reserve - have);
+    const batch = await Promise.all(Array.from({ length: n }, () => call(K.alpha, "board_add_event", { item_id: "lim-flip", kind: "note", text: "synthetic filler" })));
+    if (!batch.every((b) => b.ok === true)) throw new Error("Could not fill the events up to the reserve");
+  }
+  check("the reserve starts where expected", (await eventCount()) === eventLimit - reserve);
+  check("in the reserve, a writer's free-form event is refused",
+    code(await call(K.alpha, "board_add_event", { item_id: "lim-flip", kind: "note", text: "filler in the reserve" })) === "BOARD_EVENT_LIMIT");
+  check("in the reserve, a run's progress is refused",
+    code(await call(K.vps, "board_progress_handoff", { ...res2Fence, kind: "note", text: "progress in the reserve" })) === "BOARD_EVENT_LIMIT");
+  check("in the reserve, the owner can still hand work over", (await ownerCode2({ op: "hand", item_id: "lim-a", to: "vps-claude" })) === "200 OK");
+  const limRequest = (await handoffOf("lim-a"))?.request_id;
+  for (let flip = 0, have = await eventCount(); have < eventLimit - 1 && flip < 2 * reserve; flip++, have = await eventCount()) {
+    await call(K.alpha, "board_upsert_item", { item_id: "lim-flip", state: flip % 2 === 0 ? "waiting" : "planned", waiting_reason: flip % 2 === 0 ? "synthetic" : null });
+  }
+  check("state changes fill the reserve up to one below the limit", (await eventCount()) === eventLimit - 1);
+  check("an accept that does not fit is refused", code(await call(K.vps, "board_accept_handoff", { item_id: "lim-a", request_id: limRequest })) === "BOARD_EVENT_LIMIT");
+  const limAfter = await itemOf("lim-a");
+  check("the refused accept left the request open and the work on the pile", limAfter?.handoff?.state === "requested" && limAfter?.state === "planned",
+    JSON.stringify({ state: limAfter?.state, handoff: limAfter?.handoff?.state }));
+  check("a completion that does not fit is refused", code(await call(K.vps, "board_complete_handoff", { ...res2Fence, outcome: "stopped" })) === "BOARD_EVENT_LIMIT");
+  check("a release that does not fit is refused", code(await call(K.vps, "board_release_handoff", res2Fence)) === "BOARD_EVENT_LIMIT");
+  const resAfter = await itemOf("res2");
+  check("the refused completion and release left the run as it was", resAfter?.handoff?.state === "accepted" && resAfter?.state === "in_progress",
+    JSON.stringify({ state: resAfter?.state, handoff: resAfter?.handoff?.state }));
+  check("nothing was written past the limit", (await eventCount()) === eventLimit - 1);
 }
 
 // 自動テストが落ちたら on the real Worker: the page reserves the routine, and the

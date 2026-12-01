@@ -3,7 +3,7 @@
 //
 //   node test/route.test.mjs
 import { ALIVE_MS, DEFAULT_ORDER, HANDOFF_TARGETS, ORDERABLE, chooseByOrder, isAlive, isLocalTarget, orderFor, parseOrder, parseVersions } from "../src/route.ts";
-import { runDispatcher, spawnDevinSession, DISPATCH_MAX_PER_DAY, DISPATCH_MAX_PER_REQUEST } from "../src/dispatch.ts";
+import { parseTrustedRequesters, runDispatcher, spawnDevinSession, DISPATCH_MAX_PER_DAY, DISPATCH_MAX_PER_REQUEST } from "../src/dispatch.ts";
 
 let passed = 0;
 const failures = [];
@@ -44,7 +44,10 @@ check("owner and hold in a stored order are passed over", chooseByOrder(["owner"
 // dedupes. claimDispatch's body runs without awaiting, like the real one's
 // single transaction, so two ticks racing in these tests interleave the
 // same way they would against the Durable Object.
-function fakeBoard(items, { dispatched = 0, order = ["vps-claude", "local-claude", "devin"], seen = {}, orderOk = true } = {}) {
+// `nearlyFull`: the board's events are in their last part (store.ts
+// EVENT_RESERVE_SHARE), where a writer's board_add_event is refused but the
+// dispatcher's own records still land (store.ts dispatchNote).
+function fakeBoard(items, { dispatched = 0, order = ["vps-claude", "local-claude", "devin"], seen = {}, orderOk = true, nearlyFull = false } = {}) {
   const log = { routed: [], dispatched: [], events: [], claims: [], orderReads: 0 };
   const rows = [];
   for (let i = 0; i < dispatched; i++) rows.push({ request: "REQ-seed", at: Date.now(), status: "started", id: rows.length + 1 });
@@ -95,13 +98,21 @@ function fakeBoard(items, { dispatched = 0, order = ["vps-claude", "local-claude
       row.status = resolution === "retry" ? "resolved" : "started";
       return { ok: true, changed: true };
     },
-    async run(tool, actor, args) { log.events.push(args.text); return { ok: true }; },
+    async run(tool, actor, args) {
+      if (tool === "board_add_event" && nearlyFull) return { ok: false, error: { code: "BOARD_EVENT_LIMIT" } };
+      log.events.push(args.text);
+      return { ok: true };
+    },
+    async dispatchNote(itemId, text, ref) { log.events.push(text); log.noteRefs = [...(log.noteRefs ?? []), ref]; return { ok: true }; },
     async routeOrder() { log.orderReads++; return orderOk ? { ok: true, order, seen } : { ok: false }; },
     async routeHandoff(actor, itemId, request, to, text, toSetBy) { log.routed.push({ itemId, to, text, toSetBy, actor }); return { ok: true, changed: true }; },
   };
   return { board, log };
 }
-const item = (id, to = null, requestedBy = "page:owner") => ({ item_id: id, project: "demo", title: `work ${id}`, source_ref: null, request_id: `REQ-${id}`, requested_at: 1, to, requested_by: requestedBy });
+// `title` is the title the request was handed over with (store.ts
+// pendingHandoffs returns the snapshot), and `to_set_by` who chose `to`.
+const item = (id, to = null, requestedBy = "page:owner", toSetBy = to === null ? null : requestedBy) =>
+  ({ item_id: id, project: "demo", title: `work ${id}`, source_ref: null, request_id: `REQ-${id}`, requested_at: 1, to, requested_by: requestedBy, to_set_by: toSetBy });
 const fresh = () => Date.now() - 30_000;
 let devinStarts = 0;
 const startDevin = async () => { devinStarts++; return { session_id: `s${devinStarts}`, url: "https://app.devin.ai/sessions/x" }; };
@@ -157,6 +168,110 @@ const startDevin = async () => { devinStarts++; return { session_id: `s${devinSt
   check("the day's cap on Devin starts holds", devinStarts === 1 && log.dispatched.length === 1, JSON.stringify(log));
 }
 
+// --- who may make the board start Devin: the owner handed the work over and
+// the owner (or the owner's order) chose devin, or a requester the operator
+// named in DISPATCH_TRUSTED_REQUESTERS did both.
+{
+  const { board, log } = fakeBoard([item("wd", "devin", "alpha")]);
+  devinStarts = 0;
+  await runDispatcher({ board, startDevin });
+  check("work a writer handed to devin starts no Devin session", devinStarts === 0 && log.claims.length === 0, JSON.stringify(log));
+}
+{
+  const { board, log } = fakeBoard([item("od", "devin", "page:owner", "alpha")]);
+  devinStarts = 0;
+  await runDispatcher({ board, startDevin });
+  check("the owner's work a writer routed to devin starts no Devin session", devinStarts === 0 && log.claims.length === 0, JSON.stringify(log));
+}
+{
+  const { board, log } = fakeBoard([item("wo", "devin", "alpha", "page:owner")]);
+  devinStarts = 0;
+  await runDispatcher({ board, startDevin });
+  check("a writer's work the owner routed to devin starts no Devin session", devinStarts === 0 && log.claims.length === 0, JSON.stringify(log));
+}
+{
+  const { board, log } = fakeBoard([item("wt", "devin", "alpha")]);
+  devinStarts = 0;
+  await runDispatcher({ board, startDevin, trustedRequesters: ["alpha"] });
+  check("a requester the operator named may start Devin", devinStarts === 1 && log.dispatched[0] === "REQ-wt", JSON.stringify(log));
+  check("the trusted requesters are read from a comma list, never naming the dispatcher",
+    parseTrustedRequesters(" alpha, ,dispatcher,beta ").join(",") === "alpha,beta" && parseTrustedRequesters(undefined).length === 0);
+}
+// The order does not park work at devin that no session will take: devin
+// counts as picking up only for work the Devin loop would start.
+{
+  const { board, log } = fakeBoard([item("wr", null, "alpha")]);
+  devinStarts = 0;
+  await runDispatcher({ board, startDevin });
+  check("the order passes devin over for a writer's work, and says why",
+    log.routed[0]?.to === "hold" && log.routed[0]?.toSetBy === "dispatcher" && log.routed[0]?.text.includes("devin passed over") && devinStarts === 0, JSON.stringify(log));
+}
+{
+  const { board, log } = fakeBoard([item("wr2", null, "alpha")], { order: ["devin", "vps-claude"], seen: { "vps-claude": fresh() } });
+  devinStarts = 0;
+  await runDispatcher({ board, startDevin });
+  check("a writer's work goes on down the order past devin",
+    log.routed[0]?.to === "vps-claude" && log.routed[0]?.text.includes("number 2") && devinStarts === 0, JSON.stringify(log));
+}
+{
+  const { board, log } = fakeBoard([item("wtr", null, "alpha")]);
+  devinStarts = 0;
+  await runDispatcher({ board, startDevin, trustedRequesters: ["alpha"] });
+  check("a trusted requester's work the order would place is not put at devin either (only its own route starts Devin)",
+    log.routed[0]?.to === "hold" && log.routed[0]?.toSetBy === "dispatcher" && devinStarts === 0, JSON.stringify(log));
+}
+{
+  const { board, log } = fakeBoard([item("bk", null, "page:owner", "alpha")]);
+  devinStarts = 0;
+  await runDispatcher({ board, startDevin });
+  check("the owner's work a writer sent back to the board's choice is not put at devin",
+    log.routed[0]?.to === "hold" && log.routed[0]?.toSetBy === "dispatcher" && devinStarts === 0, JSON.stringify(log));
+}
+{
+  const { board, log } = fakeBoard([{ ...item("legacy-null"), title: null }]);
+  devinStarts = 0;
+  await runDispatcher({ board, startDevin });
+  check("the owner's request without a kept title is not put at devin",
+    log.routed[0]?.to === "hold" && devinStarts === 0, JSON.stringify(log));
+}
+{
+  const { board, log } = fakeBoard([item("od2")]);
+  devinStarts = 0;
+  await runDispatcher({ board, startDevin });
+  check("the owner's own work still reaches devin and says nothing about passing it over",
+    log.routed[0]?.to === "devin" && !log.routed[0]?.text.includes("passed over") && devinStarts === 1, JSON.stringify(log));
+}
+{
+  const { board, log } = fakeBoard([{ ...item("legacy", "devin"), title: null }]);
+  devinStarts = 0;
+  await runDispatcher({ board, startDevin });
+  check("a request without the title it was handed over with starts no Devin session", devinStarts === 0 && log.claims.length === 0, JSON.stringify(log));
+}
+{
+  const { board } = fakeBoard([{ ...item("ref", "devin"), source_ref: "https://example.com/changed-later" }]);
+  let prompt = "";
+  await runDispatcher({ board, startDevin: async (p) => { prompt = p; return { session_id: "s-ref" }; } });
+  check("the prompt names the title handed over and leaves out the item's current reference",
+    prompt.includes(JSON.stringify("work ref")) && !prompt.includes("example.com"), prompt);
+  check("the prompt tells the session to work from that title alone, not from the board's current title or reference",
+    prompt.includes("上の題名だけで決めて") && prompt.includes("source_ref") && prompt.includes("handoff.title"), prompt);
+}
+// A writer that sent the owner's request back to the board's choice is the
+// one who chose (store.ts reroute records it), so the order's pick is the
+// dispatcher's, not the owner's.
+{
+  const { board, log } = fakeBoard([item("back", null, "page:owner", "alpha")], { seen: { "vps-claude": fresh() } });
+  await runDispatcher({ board, startDevin });
+  check("the owner's work a writer sent back to the board's choice is placed in the dispatcher's name",
+    log.routed[0]?.to === "vps-claude" && log.routed[0]?.toSetBy === "dispatcher", JSON.stringify(log));
+}
+{
+  const { board, log } = fakeBoard([item("ownback", null, "page:owner", "page:owner")], { seen: { "vps-claude": fresh() } });
+  await runDispatcher({ board, startDevin });
+  check("the owner's work the owner sent back to the board's choice stays the owner's choice",
+    log.routed[0]?.to === "vps-claude" && log.routed[0]?.toSetBy === "page:owner", JSON.stringify(log));
+}
+
 // --- the claim before the start: races, lost answers, a person's settlement
 {
   const { board, log } = fakeBoard([item("race", "devin")]);
@@ -206,6 +321,19 @@ const startDevin = async () => { devinStarts++; return { session_id: `s${devinSt
   check("the board is told the start was refused, with the status", log.events.some((t) => t.includes("REQ-refused") && t.includes("refused (HTTP 401)") && !t.includes("unknown")), JSON.stringify(log.events));
   for (let i = 0; i < DISPATCH_MAX_PER_REQUEST + 2; i++) await runDispatcher({ board, startDevin: refusing });
   check("refused starts stop at the per-request cap", starts === DISPATCH_MAX_PER_REQUEST && log.dispatched.length === 0, `starts=${starts}`);
+}
+{
+  // In the last part of the event limit a writer's free-form event is
+  // refused; the dispatcher's own records of a start are not free-form and
+  // still land on the item.
+  const { board, log } = fakeBoard([item("full-ok", "devin"), item("full-lost", "devin"), item("full-no", "devin")], { nearlyFull: true });
+  const answers = { "REQ-full-ok": { session_id: "s-full", url: "https://app.devin.ai/sessions/full" }, "REQ-full-lost": null, "REQ-full-no": { refused: 403 } };
+  await runDispatcher({ board, startDevin: async (prompt) => answers[/request_id: (REQ-[0-9A-Za-z-]+)/.exec(prompt)?.[1]] ?? null });
+  check("near the event limit, the dispatcher still records a start, a lost start and a refusal",
+    log.events.some((t) => t.includes("dispatched REQ-full-ok")) &&
+    log.events.some((t) => t.includes("REQ-full-lost") && t.includes("unknown")) &&
+    log.events.some((t) => t.includes("REQ-full-no") && t.includes("refused (HTTP 403)")), JSON.stringify(log.events));
+  check("the recorded start keeps the session's link", (log.noteRefs ?? []).includes("https://app.devin.ai/sessions/full"), JSON.stringify(log.noteRefs));
 }
 
 // --- what a Devin answer means (spawnDevinSession), with a stand-in fetch
