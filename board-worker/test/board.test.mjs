@@ -191,6 +191,9 @@ async function main() {
   let text = await r.text();
   check("board for the owner shows the board", r.status === 200 && text.includes("board-projects") && !text.includes("__IRIS_UI_TOKEN__"));
   const jar = asOwner();
+  const chatShell = await (await fetch(`${base}/chat`, { headers: jar })).text();
+  for (const [, asset] of chatShell.matchAll(/<(?:link[^>]*href|script[^>]*src)="(\/[^"]+)"/g))
+    check(`the chat page's ${asset} is served`, (await fetch(base + asset)).status === 200);
   check("notification settings require sign-in", (await fetch(base + "/notifications")).status === 401);
   check("another board owner cannot register for personal push", (await fetch(base + "/notifications", {headers:asOwner(jwt({email:"other@example.com"}))})).status === 403);
   const manifest = await (await fetch(base + "/notifications/manifest?item=trial%2Fone&trial=aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", {headers:jar})).json();
