@@ -47,6 +47,10 @@ const writers = { schema_version: 1, writers: [
 const certsPort = 19000 + Math.floor(Math.random() * 1000);
 const team = `http://127.0.0.1:${certsPort}`;
 const AUD = randomBytes(32).toString("hex");
+const senderAudience = randomBytes(32).toString("hex");
+const senderClient = "fixture.access";
+const senderPath = "/example-trial/fixture";
+const serviceClaims = () => ({ aud: [senderAudience], common_name: senderClient, type: "app", sub: "", email: undefined });
 const OWNER = "owner@example.com";
 const signing = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const forger = generateKeyPairSync("rsa", { modulusLength: 2048 });
@@ -110,13 +114,16 @@ function stop() {
 }
 
 let rpcId = 0;
-async function mcpRaw(token, body, headers = {}) {
+async function mcpRaw(token, body, headers = {}, path = "/board/mcp") {
   const h = { "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-protocol-version": "2025-06-18", ...headers };
   if (token !== null) h.authorization = `Bearer ${token}`;
-  return fetch(`${base}/board/mcp`, { method: "POST", headers: h, body: typeof body === "string" ? body : JSON.stringify(body) });
+  return fetch(base + path, { method: "POST", headers: h, body: typeof body === "string" ? body : JSON.stringify(body) });
 }
 async function rpc(token, method, params = {}) {
-  const r = await mcpRaw(token, { jsonrpc: "2.0", id: ++rpcId, method, params });
+  const payload = { jsonrpc: "2.0", id: ++rpcId, method, params };
+  const r = token?.startsWith("iris-sender-")
+    ? await mcpRaw(token, payload, asOwner(jwt(serviceClaims())), senderPath)
+    : await mcpRaw(token, payload);
   return { status: r.status, body: await r.json() };
 }
 async function call(token, tool, args) {
@@ -134,12 +141,14 @@ const statusOnly = { schema_version: 1, status_only: [{ project: "quiet", actor:
 const interactiveTokens = Object.fromEntries(["local-codex-chat", "local-claude-chat", "local-devin-chat"].map(actor => [actor, "iris-dialog-" + key()]));
 const interactiveRegistry = { schema_version: 1, project: "dialog-test", writers: Object.entries(interactiveTokens).map(([actor, token]) =>
   ({ actor, token_sha256: sha(token), enabled: true, policy: "restricted" })) };
-function writeTestEnv(handoff = null, leaseMs = 2000) {
+function writeTestEnv(handoff = null, leaseMs = 2000, singleSender = null) {
   writeFileSync(join(temp, "test.env"),
     `PUSH_OWNER_EMAIL=${OWNER}\nPUSH_VAPID_JWK='${JSON.stringify(generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({format:"jwk"}))}'\n` +
     `IRIS_REVIEW_KEY_HASH=${sha(reviewKey)}\n` +
     `BOARD_MUSE_SIBLINGS='${JSON.stringify(siblingWriters)}'\n` +
     `BOARD_MUSE_MAIN='${JSON.stringify(personalWriters)}'\n` +
+    `BOARD_SINGLE_SENDER='${JSON.stringify(singleSender)}'\n` +
+    `BOARD_SENDER_PATH=${senderPath}\nBOARD_SENDER_AUD=${senderAudience}\nBOARD_SENDER_CLIENT=${senderClient}\n` +
     `BOARD_INTERACTIVE_CLAIM='${JSON.stringify(interactiveRegistry)}'\nBOARD_CONFIGURED_HANDOFF='${JSON.stringify(handoff)}'\nBOARD_WRITERS='${JSON.stringify(writers)}'\nBOARD_STATUS_ONLY='${JSON.stringify(statusOnly)}'\nBOARD_POLL_INTERVALS='{"muse":600}'\nBOARD_CI_OWNER=ishizakahiroshi\nACCESS_TEAM_DOMAIN=${team}\nACCESS_AUD=${AUD}\nBOARD_OWNERS=other@example.com, ${OWNER.toUpperCase()}\nBOARD_LIMIT_ITEMS=${handoff ? 48 : 36}\nBOARD_LEASE_MS=${leaseMs}\nBOARD_PUBLIC_ORIGIN=${base}\n`);
 }
 // Native client acceptance is opt-in. Both MCP registrations point at this local Worker.
@@ -1568,9 +1577,111 @@ async function testInteractiveClaims(ownerPost, outsideItemId) {
   })) === "STALE_GENERATION");
 }
 
+async function testSingleSender() {
+  mkdirSync(temp, { recursive: true });
+  await new Promise(resolve => certsServer.listen(certsPort, "127.0.0.1", resolve));
+  writeTestEnv();
+  await start();
+  const seed = (id, title) => call(K.alpha, "board_upsert_item", {
+    item_id: id, project: "sender-test", kind: "task", state: "planned", title,
+  });
+  const { item } = await seed("approved-card", "Sum 37 and 58");
+  const { item: other } = await seed("other-card", "A separate withdrawal fixture");
+  const token = "iris-sender-" + key();
+  const grant = { actor: "sender-trial", project: item.project, item_id: item.item_id,
+    created_at: item.created_at, revision: item.revision, to: "muse-main", token_sha256: sha(token),
+    expires_at: Date.now() + 300_000, read_until: Date.now() + 600_000 };
+  const restart = async registration => {
+    stop();
+    await new Promise(resolve => setTimeout(resolve, 1200));
+    writeTestEnv(null, 120_000, registration);
+    await start();
+  };
+  const send = "board_request_configured_handoff", status = "board_configured_handoff_status";
+  const pause = async paused => {
+    const res = await fetch(base + "/api/board/item", { method: "POST",
+      headers: { ...asOwner(), origin: base, "content-type": "application/json" }, body: JSON.stringify({ op: "pause", paused }) });
+    if (!res.ok) throw new Error("local pause fixture failed");
+  };
+  await restart({ ...grant, revision: grant.revision + 1 });
+  check("unapproved card version cannot be submitted", code(await call(token, send, {})) === "FORBIDDEN");
+  await restart({ ...grant, expires_at: Date.now() - 1 });
+  check("send deadline is enforced before first submission", code(await call(token, send, {})) === "FORBIDDEN");
+  await restart(grant);
+  const read = { jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: status, arguments: {}} };
+  check("service bearer is refused at shared MCP", (await mcpRaw(token, read)).status === 401);
+  check("service endpoint requires a signed assertion", (await mcpRaw(token, read, {}, senderPath)).status === 401);
+  for (const [label, claims] of [
+    ["owner audience", {aud: [AUD]}], ["another client", {common_name: "other.access"}],
+    ["human identity", {sub: "owner"}], ["expired", {exp: 1}], ["organization token", {type: "org"}],
+  ]) {
+    const headers = asOwner(jwt({...serviceClaims(), ...claims}));
+    check("service endpoint refuses " + label, (await mcpRaw(token, read, headers, senderPath)).status === 401);
+  }
+  const signed = asOwner(jwt(serviceClaims()));
+  check("service assertion alone grants no card access", (await mcpRaw(null, read, signed, senderPath)).status === 401);
+  check("another sender key grants no card access", (await mcpRaw("iris-sender-" + key(), read, signed, senderPath)).status === 401);
+  const listed = await rpc(token, "tools/list");
+  check("sender only discovers send and status", listed.body.result?.tools.map(t => t.name).join() === [send,status].join());
+  check("unused grant has no request", (await call(token, status, {})).request_id === null);
+  check("arbitrary writer key cannot query the receipt", code(await call(K.alpha, status, {})) === -32602);
+  for (const tool of ["board_list", "board_upsert_item", "board_request_handoff", "board_complete_handoff"]) {
+    check("sender cannot call " + tool, code(await call(token, tool, {})) === -32602);
+  }
+  check("destination is fixed", code(await call(token, send, { to: "muse" })) === -32602);
+  check("another card cannot be read", code(await call(token, status, { item_id: "other-card" })) === -32602);
+  await pause(true);
+  check("paused board refuses sending", code(await call(token, send, {})) === "PAUSED");
+  await pause(false);
+  // Both callers submit concurrently; discard their receipt, then reconcile via the card.
+  const sends = await Promise.all([call(token, send, {}), call(token, send, {})]);
+  check("only one concurrent submission succeeds", sends.filter(x => x.ok).length === 1 && sends.some(x => code(x) === "FORBIDDEN"));
+  const sent = await call(token, status, {});
+  check("lost send response recovers one request", sent.stage === "requested" && sent.to === "muse-main" &&
+    sent.actor === grant.actor && typeof sent.request_id === "string");
+  const args = { item_id: item.item_id, request_id: sent.request_id };
+  check("another taker is refused", code(await call(K.alpha, "board_accept_handoff", args)) === "FORBIDDEN");
+  const mine = await call(mainKey, "board_my_work", {});
+  const card = mine.items.find(row => row.handoff.request_id === sent.request_id);
+  check("recipient sees the approved task", card?.handoff.title === item.title);
+  const accepts = await Promise.all([call(mainKey, "board_accept_handoff", args), call(mainKey, "board_accept_handoff", args)]);
+  check("only one acceptance starts work", accepts.filter(x => x.changed === true).length === 1 &&
+    accepts.filter(x => x.changed === false).length === 1 && accepts.every(x => x.handoff?.generation === sent.generation));
+  const fence = { ...args, generation: sent.generation };
+  check("different generation cannot finish", code(await call(mainKey, "board_complete_handoff",
+    { ...fence, generation: sent.generation + 1, outcome: "done", text: "invalid" })) === "STALE_GENERATION");
+  await call(mainKey, "board_progress_handoff", { ...fence, kind: "note", text: "Evaluating the approved sum" });
+  check("sender observes running", (await call(token, status, {})).stage === "running");
+  const [, left, right] = /^Sum (\d+) and (\d+)$/.exec(card.handoff.title);
+  const answer = String(Number(left) + Number(right));
+  const completed = await call(mainKey, "board_complete_handoff", { ...fence, outcome: "done", text: answer });
+  check("recipient completed the original run", completed.ok && completed.handoff.request_id === sent.request_id);
+  await call(K.alpha, "board_add_event", { item_id: item.item_id, kind: "note", text: "Later unrelated note" });
+  await restart({ ...grant, expires_at: Date.now() - 1 });
+  const receipt = await call(token, status, {});
+  check("after restart and send expiry the sender verifies the fenced result", receipt.stage === "completed" &&
+    receipt.request_id === sent.request_id && receipt.result === "95" && receipt.outcome === "done" &&
+    receipt.requested_at <= receipt.accepted_at && receipt.accepted_at <= receipt.completed_at);
+  console.log("Synthetic receipt:", JSON.stringify(receipt));
+  await restart({ ...grant, expires_at: Date.now() - 2, read_until: Date.now() - 1 });
+  check("expired read credential is refused", (await rpc(token, "tools/list")).status === 401);
+  // Separate control: the owner withdraws before acceptance. The sender can still
+  // reconcile the original ID, but cannot create another run on the card.
+  const otherToken = "iris-sender-" + key();
+  await restart({ ...grant, item_id: other.item_id, created_at: other.created_at, revision: other.revision,
+    token_sha256: sha(otherToken) });
+  const open = await call(otherToken, send, {});
+  const withdrawn = await call(K.alpha, "board_take_back_handoff", { item_id: other.item_id });
+  check("control request withdrawn before execution", open.ok && withdrawn.ok);
+  const unknown = await call(otherToken, status, {});
+  check("unresolved receipt retains the original ID", unknown.stage === "unknown" && unknown.request_id === open.request_id);
+  check("unresolved receipt cannot trigger a new submission", code(await call(otherToken, send, {})) === "FORBIDDEN");
+}
+
 let crashed = null;
 try {
   if (process.argv[2] === "--codex-claim") await testNativeCodex();
+  else if (process.argv[2] === "--single-sender") await testSingleSender();
   else await main();
 } catch (e) {
   crashed = e;
