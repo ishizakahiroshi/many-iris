@@ -1,0 +1,16 @@
+/* Slim chat input on phones so more of the conversation stays readable (#67). */
+@media(max-width:760px){
+  .chat-foot{display:flex;flex-wrap:wrap;align-items:center;gap:2px 10px;padding:2px 8px calc(6px + env(safe-area-inset-bottom))}
+  .chat-foot>form,.chat-foot>.chat-state{flex:0 0 100%}
+  #chat-speak{min-height:32px;padding:2px 10px;font-size:.74rem}
+  #chat-auto-speak-label{display:inline-flex;align-items:center;gap:4px;min-height:32px;font-size:.72rem;color:var(--soft)}
+  .chat-foot .chat-box{padding:6px 10px;border-radius:18px;box-shadow:none}
+  .chat-foot .chat-box textarea{font-size:.92rem;line-height:1.45;max-height:30dvh}
+  .chat-foot .chat-box-row{margin-top:2px;gap:6px}
+  .chat-foot .chat-box-row>[role=status]:not(:empty){order:1;flex:0 0 100%}
+  .chat-foot .chat-pick span{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+  .chat-foot .chat-pick select{min-height:32px;max-width:120px;font-size:.76rem;padding:2px 6px}
+  .chat-foot .chat-clip{width:32px;height:32px;flex-shrink:0}
+  .chat-foot .chat-box-row .quiet{min-height:32px;padding:2px 10px;font-size:.76rem;white-space:nowrap}
+  .chat-foot .chat-send{width:32px;height:32px;margin-left:auto}
+}
