@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { BoardClient } from "../src/board-client.mjs";
 import { fixtureTitle, openCapacity } from "../src/fixture-capacity.mjs";
 import { verifiedFixtureBinary } from "../src/fixture-binary.mjs";
+import { configFromEnv } from "../src/main.mjs";
 
 const [binary, sha256, mode = "capture"] = process.argv.slice(2);
 assert.ok(mode === "capture" || mode === "process", "select capture or process");
@@ -59,6 +60,7 @@ try {
   for (const name of ["SystemRoot","WINDIR","PATH","TMP","TEMP","TMPDIR"]) {
     if (process.env[name]) env[name] = process.env[name];
   }
+  assert.throws(() => configFromEnv({...env, PICKER_CORE_FIXTURE_MODE:"unsupported"}), /fixture mode/);
   const invoke = (file,args,input) => new Promise((ok,fail)=>{
     const child = spawn(process.execPath,[resolve(picker,file),...args],{
       cwd:dir, env, windowsHide:true, stdio:["pipe","pipe","pipe"], timeout:30_000

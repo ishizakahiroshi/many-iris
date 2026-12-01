@@ -21,6 +21,7 @@ import { BoardClient } from "./board-client.mjs";
 import { CommandExecutor, RecordExecutor } from "./executors.mjs";
 import { runChatPass, runPass } from "./picker.mjs";
 import { watchBoard, watchUrl } from "./watch.mjs";
+import { fixtureMode } from "./fixture-binary.mjs";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -65,6 +66,7 @@ export function configFromEnv(env) {
     return value * 1000;
   };
   const executorKind = env.PICKER_EXECUTOR ?? "record";
+  if (executorKind === "core-fixture") fixtureMode(env);
   if (!["record", "command", "core-fixture"].includes(executorKind)) {
     throw new Error("PICKER_EXECUTOR must be record, command, or core-fixture");
   }
