@@ -429,33 +429,37 @@ def main():
     now=utc_now().astimezone(JST)
     due=args.scheduled and now.hour>=2 and get(db,"night-date")!=now_day()
     errors=[]
+    commits=changes=None
     if args.nightly or due:
-        checked=False
         try:
             commits=collect(db)
+        except (ValueError,KeyError,OSError,RuntimeError) as exc:
+            errors.append("夜間収集 "+diagnostic(exc))
+    # The Issue・PR check is not part of the nightly collection: it runs after a finished collection and
+    # otherwise on its own fifteen-minute turn. Until 2026-12-01 both sat in one try, so a stuck nightly
+    # batch (from 2026-11-30 JST) kept the check from running between 02:00 and 23:59 JST. The turn is
+    # kept even while the collection fails, so a failing minute does not spend GitHub's unauthenticated reads.
+    issue_due=args.scheduled and (not get(db,"issue-since-v3") or now.timestamp()-(get(db,"issue-checked") or 0)>=900)
+    if commits is not None or args.nightly or issue_due:
+        try:
             changes=discover(db)
             # The morning count moves only here, when every Issue・PR was read (the minute status does not move it).
             board("checked",outcome="ok")
-            checked=True
-            scope=now_day()+" "+commits+" ／ Issue・PR更新 "+str(changes)+"件"
+            put(db,"issue-checked",int(now.timestamp()))
+        except (ValueError,KeyError,OSError,RuntimeError) as exc:
+            errors.append("Issue・PR照合 "+diagnostic(exc))
+            check_failed()
+    if commits is not None:
+        try:
+            scope=now_day()+" "+commits+" ／ Issue・PR更新 "+(str(changes)+"件" if changes is not None else "未照合")
             board("night",day=now_day(),detail=scope[:490])
             put(db,"last-night",scope)
             if not get(db,"more-commits"): put(db,"night-date",now_day())
             pending=board("pending",models=enabled_models(db))
             if pending["paused"]: return
-            put(db,"issue-checked",int(now.timestamp()))
         except (ValueError,KeyError,OSError,RuntimeError) as exc:
             errors.append("夜間収集 "+diagnostic(exc))
-            if not checked: check_failed()
-    elif args.scheduled and (not get(db,"issue-since-v3") or now.timestamp()-(get(db,"issue-checked") or 0)>=900):
-        try:
-            changes=discover(db)
-            board("checked",outcome="ok")
-            put(db,"issue-checked",int(now.timestamp()))
-            if changes: scope+=" ／ 日中のIssue・PR更新 "+str(changes)+"件"
-        except (ValueError,KeyError,OSError,RuntimeError) as exc:
-            errors.append("日中収集 "+diagnostic(exc))
-            check_failed()
+    elif changes: scope+=" ／ 日中のIssue・PR更新 "+str(changes)+"件"
     if args.nightly or (args.scheduled and now.timestamp()-(get(db,"ci-checked") or 0)>=900):
         try:
             made=ci_failures(db)

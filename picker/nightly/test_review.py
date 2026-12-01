@@ -81,6 +81,46 @@ class NightlyTests(unittest.TestCase):
             with patch.object(review,"discover",side_effect=RuntimeError()): review.main()
         self.assertEqual([c for c in calls if c[0]=="checked"],[("checked","ok"),("checked","failed")])
 
+    def test_a_failing_nightly_collection_does_not_hold_the_issue_check(self):
+        # From 2026-11-30 JST a stuck nightly batch failed collect() every minute after 02:00, and the
+        # Issue・PR check in the same pass never ran until the next 00:00.
+        calls=[]
+        def board(op, **values):
+            calls.append((op,values.get("outcome")))
+            if op=="pending": return {"ok":True,"paused":False,"items":[]}
+            if op=="ci_repos": return {"ok":True,"paused":False,"repos":[]}
+            return {"ok":True}
+        night=review.dt.datetime(2026,12,1,18,0,tzinfo=review.dt.timezone.utc)  # 03:00 JST: the night is due
+        review.put(self.db,"issue-since-v3","2026-12-01T00:00:00Z")
+        with tempfile.TemporaryDirectory() as home, patch.object(review,"ROOT",Path(home)), \
+             patch.object(review.sqlite3,"connect",return_value=self.db), patch.object(review,"board",side_effect=board), \
+             patch.object(review,"utc_now",return_value=night), patch.object(review,"collect",side_effect=RuntimeError()), \
+             patch.object(review,"discover",return_value=0) as discover, patch.object(sys,"argv",["review.py","--scheduled"]):
+            self.assertEqual(review.main(),1)
+            self.assertEqual(review.main(),1)
+        self.assertEqual(discover.call_count,1,"the check keeps its own fifteen-minute turn, not every failing minute")
+        self.assertEqual([c for c in calls if c[0]=="checked"],[("checked","ok")])
+
+    def test_a_finished_night_records_the_commits_and_the_check_together(self):
+        calls=[]
+        def board(op, **values):
+            calls.append((op,values.get("outcome") or values.get("detail")))
+            if op=="pending": return {"ok":True,"paused":False,"items":[]}
+            if op=="ci_repos": return {"ok":True,"paused":False,"repos":[]}
+            return {"ok":True}
+        night=review.dt.datetime(2026,12,1,18,0,tzinfo=review.dt.timezone.utc)  # 2026-12-02 03:00 JST
+        review.put(self.db,"issue-since-v3","2026-12-01T00:00:00Z")  # what a real discover() leaves behind
+        with tempfile.TemporaryDirectory() as home, patch.object(review,"ROOT",Path(home)), \
+             patch.object(review.sqlite3,"connect",return_value=self.db), patch.object(review,"board",side_effect=board), \
+             patch.object(review,"utc_now",return_value=night), patch.object(review,"collect",return_value="公開変更 3件を保存。終点 abc") as collect, \
+             patch.object(review,"discover",return_value=2) as discover, patch.object(sys,"argv",["review.py","--scheduled"]):
+            self.assertEqual(review.main(),0)
+            self.assertEqual(review.main(),0)
+        self.assertEqual((collect.call_count,discover.call_count),(1,1),"one night, then nothing is due within the turn")
+        self.assertEqual(review.get(self.db,"night-date"),"2026-12-02")
+        self.assertIn(("night","2026-12-02 公開変更 3件を保存。終点 abc ／ Issue・PR更新 2件"),calls)
+        self.assertEqual([c for c in calls if c[0]=="checked"],[("checked","ok")])
+
     def test_closed_discovery_requires_receipt_before_advancing_cursor(self):
         row={"number":8,"html_url":"https://github.com/"+review.REPO+"/issues/8","state":"closed","state_reason":"completed","updated_at":"2026-02-02T02:00:00Z","title":"Accepted","body":""}
         with patch.object(review,"gh",return_value=[row]), patch.object(review,"board",side_effect=[{},{"closureChecked":True}]):
