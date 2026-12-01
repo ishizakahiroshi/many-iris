@@ -90,11 +90,12 @@ function owners(raw: string | undefined): Set<string> | null {
   return list.length && list.every((e) => /^[^\s@,]+@[^\s@,]+$/.test(e)) ? new Set(list) : null;
 }
 
-export async function accessUser(request: Request, env: AccessEnv): Promise<AccessResult> {
+type VerifiedClaims = { ok: true; claims: Record<string, unknown> } | Extract<AccessResult, { ok: false }>;
+
+async function verifyClaims(request: Request, env: AccessEnv): Promise<VerifiedClaims> {
   const team = (env.ACCESS_TEAM_DOMAIN ?? "").trim().replace(/\/+$/, "");
   const aud = (env.ACCESS_AUD ?? "").trim();
-  const allowed = owners(env.BOARD_OWNERS);
-  if (!/^https?:\/\/[^/\s]+$/.test(team) || !/^[0-9a-f]{16,128}$/i.test(aud) || allowed === null) return { ok: false, reason: "unavailable" };
+  if (!/^https?:\/\/[^/\s]+$/.test(team) || !/^[0-9a-f]{16,128}$/i.test(aud)) return { ok: false, reason: "unavailable" };
 
   const token = request.headers.get(HEADER);
   if (token === null || token.length === 0 || token.length > 16384) return { ok: false, reason: "missing" };
@@ -118,7 +119,23 @@ export async function accessUser(request: Request, env: AccessEnv): Promise<Acce
   if (!audiences.includes(aud)) return { ok: false, reason: "unknown" };
   if (typeof payload.exp !== "number" || payload.exp + CLOCK_SKEW_S < now) return { ok: false, reason: "unknown" };
   if (payload.nbf !== undefined && (typeof payload.nbf !== "number" || payload.nbf - CLOCK_SKEW_S > now)) return { ok: false, reason: "unknown" };
-  const email = typeof payload.email === "string" ? payload.email.toLowerCase() : "";
+  return { ok: true, claims: payload };
+}
+
+export async function accessUser(request: Request, env: AccessEnv): Promise<AccessResult> {
+  const allowed = owners(env.BOARD_OWNERS);
+  if (!allowed) return { ok: false, reason: "unavailable" };
+  const verified = await verifyClaims(request, env);
+  if (!verified.ok) return verified;
+  const email = typeof verified.claims.email === "string" ? verified.claims.email.toLowerCase() : "";
   if (!allowed.has(email)) return { ok: false, reason: "unknown" };
   return { ok: true, email };
+}
+
+export async function accessService(request: Request, team: string | undefined, audience: string | undefined, client: string | undefined): Promise<boolean> {
+  if (!client || !/^[a-z0-9_-]+\.access$/i.test(client)) return false;
+  const verified = await verifyClaims(request, { ACCESS_TEAM_DOMAIN: team, ACCESS_AUD: audience });
+  if (!verified.ok) return false;
+  const claims = verified.claims;
+  return claims.type === "app" && claims.sub === "" && claims.common_name === client;
 }

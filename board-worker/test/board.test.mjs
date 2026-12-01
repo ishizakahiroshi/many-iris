@@ -47,6 +47,10 @@ const writers = { schema_version: 1, writers: [
 const certsPort = 19000 + Math.floor(Math.random() * 1000);
 const team = `http://127.0.0.1:${certsPort}`;
 const AUD = randomBytes(32).toString("hex");
+const senderAudience = randomBytes(32).toString("hex");
+const senderClient = "fixture.access";
+const senderPath = "/noah-trial/fixture";
+const serviceClaims = () => ({ aud: [senderAudience], common_name: senderClient, type: "app", sub: "", email: undefined });
 const OWNER = "owner@example.com";
 const signing = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const forger = generateKeyPairSync("rsa", { modulusLength: 2048 });
@@ -110,13 +114,16 @@ function stop() {
 }
 
 let rpcId = 0;
-async function mcpRaw(token, body, headers = {}) {
+async function mcpRaw(token, body, headers = {}, path = "/board/mcp") {
   const h = { "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-protocol-version": "2025-06-18", ...headers };
   if (token !== null) h.authorization = `Bearer ${token}`;
-  return fetch(`${base}/board/mcp`, { method: "POST", headers: h, body: typeof body === "string" ? body : JSON.stringify(body) });
+  return fetch(base + path, { method: "POST", headers: h, body: typeof body === "string" ? body : JSON.stringify(body) });
 }
 async function rpc(token, method, params = {}) {
-  const r = await mcpRaw(token, { jsonrpc: "2.0", id: ++rpcId, method, params });
+  const payload = { jsonrpc: "2.0", id: ++rpcId, method, params };
+  const r = token?.startsWith("iris-sender-")
+    ? await mcpRaw(token, payload, asOwner(jwt(serviceClaims())), senderPath)
+    : await mcpRaw(token, payload);
   return { status: r.status, body: await r.json() };
 }
 async function call(token, tool, args) {
@@ -141,6 +148,7 @@ function writeTestEnv(handoff = null, leaseMs = 2000, singleSender = null) {
     `BOARD_MUSE_SIBLINGS='${JSON.stringify(siblingWriters)}'\n` +
     `BOARD_MUSE_MAIN='${JSON.stringify(personalWriters)}'\n` +
     `BOARD_SINGLE_SENDER='${JSON.stringify(singleSender)}'\n` +
+    `BOARD_SENDER_PATH=${senderPath}\nBOARD_SENDER_AUD=${senderAudience}\nBOARD_SENDER_CLIENT=${senderClient}\n` +
     `BOARD_INTERACTIVE_CLAIM='${JSON.stringify(interactiveRegistry)}'\nBOARD_CONFIGURED_HANDOFF='${JSON.stringify(handoff)}'\nBOARD_WRITERS='${JSON.stringify(writers)}'\nBOARD_STATUS_ONLY='${JSON.stringify(statusOnly)}'\nBOARD_POLL_INTERVALS='{"muse":600}'\nBOARD_CI_OWNER=ishizakahiroshi\nACCESS_TEAM_DOMAIN=${team}\nACCESS_AUD=${AUD}\nBOARD_OWNERS=other@example.com, ${OWNER.toUpperCase()}\nBOARD_LIMIT_ITEMS=${handoff ? 48 : 36}\nBOARD_LEASE_MS=${leaseMs}\nBOARD_PUBLIC_ORIGIN=${base}\n`);
 }
 // Native client acceptance is opt-in. Both MCP registrations point at this local Worker.
@@ -1597,6 +1605,19 @@ async function testSingleSender() {
   await restart({ ...grant, expires_at: Date.now() - 1 });
   check("send deadline is enforced before first submission", code(await call(token, send, {})) === "FORBIDDEN");
   await restart(grant);
+  const read = { jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: status, arguments: {}} };
+  check("service bearer is refused at shared MCP", (await mcpRaw(token, read)).status === 401);
+  check("service endpoint requires a signed assertion", (await mcpRaw(token, read, {}, senderPath)).status === 401);
+  for (const [label, claims] of [
+    ["owner audience", {aud: [AUD]}], ["another client", {common_name: "other.access"}],
+    ["human identity", {sub: "owner"}], ["expired", {exp: 1}], ["organization token", {type: "org"}],
+  ]) {
+    const headers = asOwner(jwt({...serviceClaims(), ...claims}));
+    check("service endpoint refuses " + label, (await mcpRaw(token, read, headers, senderPath)).status === 401);
+  }
+  const signed = asOwner(jwt(serviceClaims()));
+  check("service assertion alone grants no card access", (await mcpRaw(null, read, signed, senderPath)).status === 401);
+  check("another sender key grants no card access", (await mcpRaw("iris-sender-" + key(), read, signed, senderPath)).status === 401);
   const listed = await rpc(token, "tools/list");
   check("sender only discovers send and status", listed.body.result?.tools.map(t => t.name).join() === [send,status].join());
   check("unused grant has no request", (await call(token, status, {})).request_id === null);

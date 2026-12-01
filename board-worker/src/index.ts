@@ -19,7 +19,7 @@ import pushManifest from "../web/notifications-manifest.json";
 import pushHtml from "../web/notifications.html";
 import { OwnerPush, conversationURL, vapidPublic } from "./push";
 import chatHtml from "../web/chat.html";
-import { accessUser, type AccessResult } from "./access";
+import { accessService, accessUser, type AccessResult } from "./access";
 import { ATTACHMENT_MAX_BYTES, IMAGE_MAX_BYTES, attachmentKey, cleanName, isImageType, parseText, sliceChars, sniffImage, toBase64 } from "./attachments";
 import { DISPATCH_ACTOR, runDispatcher, spawnDevinSession, type DispatchDeps } from "./dispatch.ts";
 import { ConfirmationInbox } from "./confirmations";
@@ -45,6 +45,9 @@ export interface Env {
   BOARD_INTERACTIVE_CLAIM?: string;
   BOARD_CONFIGURED_HANDOFF?: string;
   BOARD_SINGLE_SENDER?: string;
+  BOARD_SENDER_PATH?: string;
+  BOARD_SENDER_AUD?: string;
+  BOARD_SENDER_CLIENT?: string;
   BOARD: DurableObjectNamespace<BoardStore>;
   /** OAuth clients, grants and tokens (the library's storage). */
   OAUTH_KV: KVNamespace;
@@ -862,15 +865,7 @@ function providerFor(origin: string): OAuthProvider<Env> {
     // checked against the hashes in BOARD_WRITERS, never forwarded anywhere.
     resolveExternalToken: async ({ token, env }) => {
       if (token.startsWith("iris-sender-")) {
-        const grant = singleSenderGrant(env.BOARD_SINGLE_SENDER);
-        if (grant && /^iris-sender-[a-f0-9]{64}$/.test(token)) {
-          const registry = JSON.stringify({ schema_version: 1, writers: [
-            { actor: grant.actor, token_sha256: grant.token_sha256, enabled: true },
-          ] });
-          const who = await authenticate(registry, token);
-          if (who.ok) return { props: { actor: who.actor, policy: "single-sender", writerKey: true, confirmationSource: grant.token_sha256 }, audience: resource };
-        }
-        throw new ExternalTokenError("invalid_token", { description: "Invalid single-card registration", statusCode: 401 });
+        throw new ExternalTokenError("invalid_token", { description: "The trial credential requires the service application", statusCode: 401 });
       }
       if (token.startsWith("iris-dialog-")) {
         const actor = await interactivePrincipal(env.BOARD_INTERACTIVE_CLAIM, token);
@@ -907,6 +902,27 @@ export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const origin = publicOrigin(env.BOARD_PUBLIC_ORIGIN);
     if (origin === null) return failure(503, "CONFIG", "The board's public origin is not set up");
+    const url = new URL(request.url);
+    if (url.pathname === env.BOARD_SENDER_PATH && /^\/noah-trial\/[a-z0-9-]+$/.test(url.pathname)) {
+      if (url.origin !== origin || foreignOrigin(request, url)) return failure(403, "ORIGIN", "Unexpected origin");
+      if (request.method !== "POST") return failure(405, "METHOD", "Use POST");
+      const grant = singleSenderGrant(env.BOARD_SINGLE_SENDER);
+      const bearer = /^Bearer (iris-sender-[a-f0-9]{64})$/.exec(request.headers.get("authorization") ?? "");
+      if (!grant || !bearer || !env.BOARD_SENDER_AUD || env.BOARD_SENDER_AUD === env.ACCESS_AUD ||
+          !await accessService(request, env.ACCESS_TEAM_DOMAIN, env.BOARD_SENDER_AUD, env.BOARD_SENDER_CLIENT)) {
+        return failure(401, "AUTH", "Trial service authentication required");
+      }
+      const registry = JSON.stringify({schema_version: 1, writers: [
+        {actor: grant.actor, token_sha256: grant.token_sha256, enabled: true},
+      ]});
+      const who = await authenticate(registry, bearer[1]);
+      if (!who.ok) return failure(401, "AUTH", "Invalid trial credential");
+      const body = await readBody(request);
+      if (body instanceof Response) return body;
+      const stub = boardStub(env);
+      const result = await handle(body.value, (tool, args) => stub.run(tool, who.actor, args, "single-sender", grant.token_sha256), "single-sender");
+      return result === null ? respond(202, null, "text/plain") : json(result.status, result.body);
+    }
     // The VPS consumes explicitly submitted improvement inputs and returns text.
     // It has no board writer key. The only work it can cause is what the owner
     // granted on the page: the 48-hour review trial (pair) and the failed test
