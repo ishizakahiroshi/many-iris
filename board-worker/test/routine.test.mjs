@@ -229,7 +229,10 @@ test('automatic handoffs consume a committed receiver reservation in the accepta
   assert.equal(accepted.handoff.accepted_by, actor);
   assert.equal(accepted.capacity_required, true);
   assert.equal(accepted.capacity_reservation, proof(one.request_id).reservationId);
-  assert.equal(store.acceptHandoff(actor, one, false, null).changed, false, 'idempotent retry after loss of the answer');
+  const repeated = store.acceptHandoff(actor, one, false, null);
+  assert.equal(repeated.changed, false, 'idempotent retry after loss of the answer');
+  assert.equal(repeated.handoff.generation, accepted.handoff.generation);
+  assert.equal(repeated.capacity_reservation, null, 'a readback can never start another receiver command');
   const two = hand(actor);
   assert.throws(() => store.acceptHandoff(actor, two, false, proof(two.request_id)), {code: 'HANDOFF_CONFLICT'});
 });

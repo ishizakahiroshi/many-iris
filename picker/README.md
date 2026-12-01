@@ -244,3 +244,8 @@ command. A crash or unconfirmed result retains the slot and blocks replay.
 An operator must reconcile that run with the receiver before retiring the
 trial database. Real provider jobs require their own verified cost and
 containment enforcement; this adapter accepts only the fixture.
+
+この無課金fixtureは認証不要のローカル処理。予約行の authenticated はその条件を
+表す。看板の鍵の有効性は看板が受付時に確認する。予約発行はProviderのログインや
+本番の看板認証が通ったことを示さない。受付応答を失った場合、既存受付を読み直すと
+同じ世代と changed=false が返る。消費済み予約IDを再発行せず、実行を始めない。
