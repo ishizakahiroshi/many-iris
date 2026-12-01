@@ -49,7 +49,7 @@ const team = `http://127.0.0.1:${certsPort}`;
 const AUD = randomBytes(32).toString("hex");
 const senderAudience = randomBytes(32).toString("hex");
 const senderClient = "fixture.access";
-const senderPath = "/noah-trial/fixture";
+const senderPath = "/example-trial/fixture";
 const serviceClaims = () => ({ aud: [senderAudience], common_name: senderClient, type: "app", sub: "", email: undefined });
 const OWNER = "owner@example.com";
 const signing = generateKeyPairSync("rsa", { modulusLength: 2048 });

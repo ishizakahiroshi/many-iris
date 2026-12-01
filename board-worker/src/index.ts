@@ -903,7 +903,8 @@ export default {
     const origin = publicOrigin(env.BOARD_PUBLIC_ORIGIN);
     if (origin === null) return failure(503, "CONFIG", "The board's public origin is not set up");
     const url = new URL(request.url);
-    if (url.pathname === env.BOARD_SENDER_PATH && /^\/noah-trial\/[a-z0-9-]+$/.test(url.pathname)) {
+    // A dedicated "/<name>-trial/<name>" path, so the setting cannot take over a board route.
+    if (url.pathname === env.BOARD_SENDER_PATH && /^\/[a-z0-9-]+-trial\/[a-z0-9-]+$/.test(url.pathname)) {
       if (url.origin !== origin || foreignOrigin(request, url)) return failure(403, "ORIGIN", "Unexpected origin");
       if (request.method !== "POST") return failure(405, "METHOD", "Use POST");
       const grant = singleSenderGrant(env.BOARD_SINGLE_SENDER);

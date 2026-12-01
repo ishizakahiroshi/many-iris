@@ -62,7 +62,7 @@
 
 管理者は、未受付の予定カードを選び、任意の設定 `BOARD_SINGLE_SENDER` に送信者名 `actor`（`sender-` で始める）、`project`、`item_id`、`created_at`、承認した `revision`、宛先 `to` を指定します。同じJSONに発行期限 `expires_at` と結果を読める期限 `read_until`（ともにUnix時刻のミリ秒）、専用BearerのSHA-256を小文字の16進数で `token_sha256` に設定します。Bearerは `iris-sender-` に暗号学的乱数32バイトの小文字16進表現をつないだ文字列です。ハッシュは接頭辞を含む文字列全体から計算します。
 
-送信側がこの資格で `/board/mcp` に接続すると、使える操作は引数なしの2つです。`board_request_configured_handoff` が固定の宛先に1回だけ発行し、`board_configured_handoff_status` が同じカードの依頼ID・世代・時刻・完了結果を返します。送信の返事を受け損ねたら状態を照会します。`unknown` は照合が必要な状態です。受付停止中、承認後のカード編集、発行期限切れでは新たに送信できません。読み取り期限を発行期限より長くすると、期限をまたいだ完了も照会できます。
+送信側は `BOARD_SENDER_PATH`（`/<名前>-trial/<名前>` の形）にこのBearerを付けてPOSTします。このパスは看板とは別のCloudflare Accessアプリで守り、Service Authのポリシーで1つのService Tokenだけを通します。看板はそのアプリのaudienceを `BOARD_SENDER_AUD`、Service TokenのClient IDを `BOARD_SENDER_CLIENT` に設定し、Accessの署名とBearerの両方がそろったときだけ受け付けます。`BOARD_SENDER_PATH` が無ければこのパスは開かず、ほかの3つのどれかが無ければ401です。共有の `/board/mcp` は `iris-sender-` で始まるBearerを拒否します。使える操作は引数なしの2つです。`board_request_configured_handoff` が固定の宛先に1回だけ発行し、`board_configured_handoff_status` が同じカードの依頼ID・世代・時刻・完了結果を返します。送信の返事を受け損ねたら状態を照会します。`unknown` は照合が必要な状態です。受付停止中、承認後のカード編集、発行期限切れでは新たに送信できません。読み取り期限を発行期限より長くすると、期限をまたいだ完了も照会できます。
 
 ローカル試験は `board-worker/` で `node test/board.test.mjs --single-sender` を実行します。
 
