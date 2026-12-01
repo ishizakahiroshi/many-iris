@@ -58,6 +58,14 @@
 - 依頼には、誰が任せたか（`handoff.requested_by`。画面からなら `page:owner`、MCP からなら書き手の名前）、今の行き先を誰が決めたか（`handoff.to_set_by`。持ち主が任せた仕事を持ち主の順番で渡したときは `page:owner`、保留にしたときと書き手が任せた仕事は `dispatcher`）、任せた時点の題名（`handoff.title`）が残ります。後から題名が書き換えられても、任せた時点の題名は変わりません。人の見ていない所で作業を始める拾い手は、これを見て「持ち主が任せ、持ち主が行き先を決めた依頼」だけを動かせます。
 - 行き先が `devin` の依頼だけ、同じ処理（画面で押した直後と、10 分ごとの cron）が Devin のセッションを起こします（秘密 `DEVIN_API_KEY` があるときだけ。1 件につき 2 回・1 日 6 回まで）。起こす前に看板へ予約を書くので、同じ依頼を 2 つ起こすことはありません。Devin の応答が届かなかったときは、起きたかどうか分からないので自動では起こし直さず、人が Devin の側を見て `board_resolve_dispatch` で片付けます。Devin が断ったとき（鍵の誤りなどの 4xx）は、起きていないことが確かなので、人の片付けは要りません（回数には数えます）。それ以外の行き先は、その相手が自分で拾います（拾う側として `picker/` があります。看板の fenced ツールを使うため、この節の受理とリースの仕組みが前提です）。
 
+### 承認済みのカードを1枚だけ送る
+
+管理者は、未受付の予定カードを選び、任意の設定 `BOARD_SINGLE_SENDER` に送信者名 `actor`（`sender-` で始める）、`project`、`item_id`、`created_at`、承認した `revision`、宛先 `to` を指定します。同じJSONに発行期限 `expires_at` と結果を読める期限 `read_until`（ともにUnix時刻のミリ秒）、専用BearerのSHA-256を小文字の16進数で `token_sha256` に設定します。Bearerは `iris-sender-` に暗号学的乱数32バイトの小文字16進表現をつないだ文字列です。ハッシュは接頭辞を含む文字列全体から計算します。
+
+送信側は `BOARD_SENDER_PATH`（`/<名前>-trial/<名前>` の形）にこのBearerを付けてPOSTします。このパスは看板とは別のCloudflare Accessアプリで守り、Service Authのポリシーで1つのService Tokenだけを通します。看板はそのアプリのaudienceを `BOARD_SENDER_AUD`、Service TokenのClient IDを `BOARD_SENDER_CLIENT` に設定し、Accessの署名とBearerの両方がそろったときだけ受け付けます。`BOARD_SENDER_PATH` が無ければこのパスは開かず、ほかの3つのどれかが無ければ401です。共有の `/board/mcp` は `iris-sender-` で始まるBearerを拒否します。使える操作は引数なしの2つです。`board_request_configured_handoff` が固定の宛先に1回だけ発行し、`board_configured_handoff_status` が同じカードの依頼ID・世代・時刻・完了結果を返します。送信の返事を受け損ねたら状態を照会します。`unknown` は照合が必要な状態です。受付停止中、承認後のカード編集、発行期限切れでは新たに送信できません。読み取り期限を発行期限より長くすると、期限をまたいだ完了も照会できます。
+
+ローカル試験は `board-worker/` で `node test/board.test.mjs --single-sender` を実行します。
+
 ### dots が MCP で依頼を受け取る
 
 1. dots 用に独立したリモート MCP 接続を作り、自分の看板の `https://board.example.com/board/mcp` を登録します。OAuth の本人確認後の許可画面で「dots の担当」を選び、「許可する」を押します（ChatGPT から開くと最初から選ばれています）。接続先のツールを更新し、`board_my_work`・`board_accept_handoff`・`board_complete_handoff` が表示されることを確認します。

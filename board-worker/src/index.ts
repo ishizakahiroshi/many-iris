@@ -19,7 +19,7 @@ import pushManifest from "../web/notifications-manifest.json";
 import pushHtml from "../web/notifications.html";
 import { OwnerPush, conversationURL, vapidPublic } from "./push";
 import chatHtml from "../web/chat.html";
-import { accessUser, type AccessResult } from "./access";
+import { accessService, accessUser, type AccessResult } from "./access";
 import { ATTACHMENT_MAX_BYTES, IMAGE_MAX_BYTES, attachmentKey, cleanName, isImageType, parseText, sliceChars, sniffImage, toBase64 } from "./attachments";
 import { DISPATCH_ACTOR, runDispatcher, spawnDevinSession, type DispatchDeps } from "./dispatch.ts";
 import { ConfirmationInbox } from "./confirmations";
@@ -33,7 +33,7 @@ import { SCOPE, authorize } from "./oauth";
 import { parseStatusOnly } from "./status-only";
 import { pollIntervals } from "./poll";
 import { invalid, validActor, validItemId } from "./rules";
-import { configuredHandoff } from "./configured-handoff";
+import { configuredHandoff, singleSenderGrant } from "./configured-handoff";
 import { DEFAULT_LIMITS, GITHUB_OWNER, Store, guarded, type Limits } from "./store";
 import { HANDOFF_LEASE_MS } from "./resume";
 
@@ -44,6 +44,10 @@ export interface Env {
   CF_VERSION_METADATA?: {id:string;tag:string;timestamp:string};
   BOARD_INTERACTIVE_CLAIM?: string;
   BOARD_CONFIGURED_HANDOFF?: string;
+  BOARD_SINGLE_SENDER?: string;
+  BOARD_SENDER_PATH?: string;
+  BOARD_SENDER_AUD?: string;
+  BOARD_SENDER_CLIENT?: string;
   BOARD: DurableObjectNamespace<BoardStore>;
   /** OAuth clients, grants and tokens (the library's storage). */
   OAUTH_KV: KVNamespace;
@@ -136,6 +140,16 @@ export class BoardStore extends DurableObject<Env> {
     });
   }
   async run(tool: string, actor: string, args: Record<string, unknown>, policy: ToolPolicy = "trusted", source: string | null = null): Promise<Record<string, unknown>> {
+    if (policy === "single-sender") {
+      const grant = singleSenderGrant(this.env.BOARD_SINGLE_SENDER);
+      if (!grant || grant.actor !== actor || grant.token_sha256 !== source || Object.keys(args).length ||
+          (tool !== "board_request_configured_handoff" && tool !== "board_configured_handoff_status"))
+        return { ok: false, error: { code: "FORBIDDEN", detail: "No matching single-card permission" } };
+      const send = tool === "board_request_configured_handoff";
+      const reply = guarded(() => this.store.singleSenderHandoff(grant, send, newBacklogId));
+      if (send && reply.ok) this.pokeWatchers(grant.to);
+      return reply;
+    }
     if (policy === "interactive" || isInteractiveTarget(actor)) {
       const config = interactiveConfig(this.env.BOARD_INTERACTIVE_CLAIM);
       if (policy !== "interactive" || !config?.enabled.includes(actor))
@@ -398,12 +412,13 @@ export class BoardStore extends DurableObject<Env> {
    * picker is stopped, at its day cap, or just slow) a pass's own board
    * calls must not re-wake it. The flag clears when nothing is pending for
    * the actor, so the next request wakes it again. */
-  private pokeWatchers(): void {
+  private pokeWatchers(onlyActor?: string): void {
     const watchers = this.watchers();
     if (!watchers.length) return;
     const targets = new Set(this.store.watchTargets());
     const message = JSON.stringify({ type: "wake", at: Date.now() });
     for (const w of watchers) {
+      if (onlyActor !== undefined && w.actor !== onlyActor) continue;
       const wants = targets.has(w.actor);
       if (wants === w.poked) continue;
       if (wants) {
@@ -567,7 +582,7 @@ const mcpHandler = {
     const props = (ctx as ExecutionContext & { props?: { actor?: unknown; policy?: unknown; writerKey?: boolean; confirmationSource?: unknown } }).props;
     const actor = props?.actor;
     if (typeof actor !== "string" || !validActor(actor)) return failure(401, "AUTH", "A valid key is required");
-    const policy = props?.policy === "interactive" ? "interactive" : props?.policy === "restricted" ? "restricted" : "trusted";
+    const policy = props?.policy === "single-sender" ? "single-sender" : props?.policy === "interactive" ? "interactive" : props?.policy === "restricted" ? "restricted" : "trusted";
     if (isInteractiveTarget(actor) !== (policy === "interactive")) return failure(403, "AUTH", "Mismatched interactive registration");
     if (policy !== "trusted" && request.method === "GET" && (request.headers.get("upgrade") ?? "").toLowerCase() === "websocket")
       return failure(404, "NOT_FOUND", "Not found");
@@ -849,6 +864,9 @@ function providerFor(origin: string): OAuthProvider<Env> {
     // Writer keys (many-ai-cli, Muse) keep working: they are this board's own keys,
     // checked against the hashes in BOARD_WRITERS, never forwarded anywhere.
     resolveExternalToken: async ({ token, env }) => {
+      if (token.startsWith("iris-sender-")) {
+        throw new ExternalTokenError("invalid_token", { description: "The trial credential requires the service application", statusCode: 401 });
+      }
       if (token.startsWith("iris-dialog-")) {
         const actor = await interactivePrincipal(env.BOARD_INTERACTIVE_CLAIM, token);
         if (!actor) throw new ExternalTokenError("invalid_token", { description: "Invalid interactive registration", statusCode: 401 });
@@ -884,6 +902,28 @@ export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const origin = publicOrigin(env.BOARD_PUBLIC_ORIGIN);
     if (origin === null) return failure(503, "CONFIG", "The board's public origin is not set up");
+    const url = new URL(request.url);
+    // A dedicated "/<name>-trial/<name>" path, so the setting cannot take over a board route.
+    if (url.pathname === env.BOARD_SENDER_PATH && /^\/[a-z0-9-]+-trial\/[a-z0-9-]+$/.test(url.pathname)) {
+      if (url.origin !== origin || foreignOrigin(request, url)) return failure(403, "ORIGIN", "Unexpected origin");
+      if (request.method !== "POST") return failure(405, "METHOD", "Use POST");
+      const grant = singleSenderGrant(env.BOARD_SINGLE_SENDER);
+      const bearer = /^Bearer (iris-sender-[a-f0-9]{64})$/.exec(request.headers.get("authorization") ?? "");
+      if (!grant || !bearer || !env.BOARD_SENDER_AUD || env.BOARD_SENDER_AUD === env.ACCESS_AUD ||
+          !await accessService(request, env.ACCESS_TEAM_DOMAIN, env.BOARD_SENDER_AUD, env.BOARD_SENDER_CLIENT)) {
+        return failure(401, "AUTH", "Trial service authentication required");
+      }
+      const registry = JSON.stringify({schema_version: 1, writers: [
+        {actor: grant.actor, token_sha256: grant.token_sha256, enabled: true},
+      ]});
+      const who = await authenticate(registry, bearer[1]);
+      if (!who.ok) return failure(401, "AUTH", "Invalid trial credential");
+      const body = await readBody(request);
+      if (body instanceof Response) return body;
+      const stub = boardStub(env);
+      const result = await handle(body.value, (tool, args) => stub.run(tool, who.actor, args, "single-sender", grant.token_sha256), "single-sender");
+      return result === null ? respond(202, null, "text/plain") : json(result.status, result.body);
+    }
     // The VPS consumes explicitly submitted improvement inputs and returns text.
     // It has no board writer key. The only work it can cause is what the owner
     // granted on the page: the 48-hour review trial (pair) and the failed test
