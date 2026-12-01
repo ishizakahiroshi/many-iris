@@ -249,3 +249,22 @@ containment enforcement; this adapter accepts only the fixture.
 表す。看板の鍵の有効性は看板が受付時に確認する。予約発行はProviderのログインや
 本番の看板認証が通ったことを示さない。受付応答を失った場合、既存受付を読み直すと
 同じ世代と changed=false が返る。消費済み予約IDを再発行せず、実行を始めない。
+
+With the board-worker dependencies installed, the following check starts a
+loopback board with a local reservation namespace and disposable credentials.
+Supply the path and SHA-256 of a separately reviewed Core build. Run from the
+repository root.
+
+```text
+node picker/test/core-fixture-e2e.mjs <absolute-core-binary> <lowercase-sha256>
+node picker/test/core-fixture-e2e.mjs <absolute-fixture-enabled-core> <lowercase-sha256> process
+```
+
+The test starts the ordinary one-pass picker four times. It checks missing
+receiver capacity, missing board authorization, a verified result from the
+binary, and the empty pass after completion.
+
+The default `capture` mode verifies a recorded response. With a Core built
+with its synthetic runtime feature, `PICKER_CORE_FIXTURE_MODE=process`
+exercises Core's fixed local child process. Both modes require the configured
+binary digest. The board item supplies only the run identity.
