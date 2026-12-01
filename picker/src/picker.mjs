@@ -222,6 +222,8 @@ export function runResult(result) {
   const parsed = jsonObject(result?.lastLine) ?? jsonObject(text);
   if (parsed !== null) {
     if (typeof parsed.summary === "string") text = parsed.summary;
+    // Keep an unverified report readable; its claimed PR/commit is not evidence.
+    if (parsed.review_required === true && result?.outcome === "stopped") return { text: boardText(text).trim(), ref: null, commit: null };
     if (boardHttpsUrl(parsed.ref)) ref = parsed.ref;
     if (typeof parsed.commit === "string" && COMMIT.test(parsed.commit)) commit = parsed.commit;
   }

@@ -16,12 +16,14 @@
 //   claude's file tools, and the picker's settings are not in its environment.
 // - The last stdout line is JSON {"summary": "..."} for a handed-over job,
 //   {"reply": "..."} for a conversation turn (picker/src/picker.mjs).
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { readFileSync, lstatSync } from "node:fs";
-import { isAbsolute, resolve } from "node:path";
+import { dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { verifiedFixtureBinary } from "../src/fixture-binary.mjs";
 
 const MODES = new Set(["default", "acceptEdits", "plan"]);
+const OMIT_ENV = ["CLAUDE_CODE_OAUTH_TOKEN", "MANY_AI_CLI"];
 const TITLE_MAX = 200;
 const SUMMARY_MAX = 400;
 const REPLY_MAX = 20000;
@@ -113,22 +115,91 @@ export function denyRules(files) {
 }
 
 /** The environment for claude: no picker settings, no subscription token, the API key only. */
-export function childEnv(env, apiKey) {
+export function childEnv(env, apiKey, removeEnv = OMIT_ENV) {
   const out = {};
   for (const [k, v] of Object.entries(env)) {
-    if (k.startsWith("PICKER_") || k.startsWith("LOCAL_WORKER_") || k === "CLAUDE_CODE_OAUTH_TOKEN" || k === "MANY_AI_CLI" || k === "ANTHROPIC_API_KEY") continue;
+    const key = process.platform === "win32" ? k.toUpperCase() : k;
+    if (key.startsWith("PICKER_") || key.startsWith("LOCAL_WORKER_") || removeEnv.includes(key) || key === "ANTHROPIC_API_KEY") continue;
     out[k] = v;
   }
   out.ANTHROPIC_API_KEY = apiKey;
   return out;
 }
 
+// Each invocation verifies the configured binary, including after a long run.
+// Only protocol metadata is passed through stdin.
+async function coreRequest(env, command, input, signal) {
+  const binary = verifiedFixtureBinary(env);
+  const output = await new Promise((resolveOutput, reject) => {
+    const core = execFile(binary, [command, "--request-stdin"], {
+      cwd: dirname(binary), signal, encoding: "utf8", timeout: 5000, maxBuffer: 4096, windowsHide: true,
+      env: process.platform === "win32" ? { SystemRoot: env.SystemRoot } : {},
+    }, (error, stdout, stderr) => {
+      if (error || stderr) reject(new Error("Core command failed"));
+      else resolveOutput(stdout);
+    });
+    core.stdin.on("error", reject);
+    core.stdin.end(JSON.stringify({ protocol_version: 1, ...input }));
+  });
+  const response = JSON.parse(output);
+  if (response?.protocol_version !== 1) throw new Error("incompatible Core version");
+  return response;
+}
+
+async function claudeLaunchPlan(env, mode, signal) {
+  if (!MODES.has(mode)) throw new Error("invalid permission mode");
+  const expectedArgs = ["-p", "--output-format", "json", "--permission-mode", mode];
+  const planner = env.LOCAL_WORKER_CLAUDE_PLANNER ?? "legacy";
+  if (planner === "legacy") return { command: "claude", args: expectedArgs, remove_env: OMIT_ENV };
+  if (planner !== "core") throw new Error("unknown planner");
+  const ambientAuthNames = Object.keys(env).filter((name) => {
+    const key = process.platform === "win32" ? name.toUpperCase() : name;
+    return key !== "ANTHROPIC_API_KEY" && key !== "CLAUDE_CODE_OAUTH_TOKEN" &&
+      /^(?:ANTHROPIC_|CLAUDE_CODE_|CCR_|CLAUDE_CONFIG_DIR_OVERRIDE$)/i.test(key);
+  });
+  const plan = await coreRequest(env, "claude-launch-plan", {
+    billing: "explicit_api_key", output_format: "json", permission_mode: mode, ambient_auth_names: ambientAuthNames,
+  }, signal);
+  // v1 is accepted only while it preserves the approved worker permissions and billing.
+  if (plan.command !== "claude" || plan.api_key_env !== "ANTHROPIC_API_KEY" ||
+      JSON.stringify(plan.args) !== JSON.stringify(expectedArgs) || !Array.isArray(plan.remove_env) ||
+      !plan.remove_env.every((key) => typeof key === "string" && /^[A-Z_][A-Z0-9_]*$/.test(key)) ||
+      !OMIT_ENV.every((key) => plan.remove_env.includes(key))) throw new Error("incompatible launch plan");
+  return plan;
+}
+
 /** Reads `claude -p --output-format json`: the result text, or null when it failed. */
+function readResult(stdout, code) {
+  const parsed = JSON.parse(String(stdout).trim().split("\n").at(-1));
+  if (!parsed || (parsed.is_error !== undefined && typeof parsed.is_error !== "boolean") ||
+      (parsed.subtype !== undefined && typeof parsed.subtype !== "string") ||
+      (parsed.permission_denials !== undefined && !Array.isArray(parsed.permission_denials))) throw new Error("invalid result");
+  return { text: parsed.result, metadata: {
+    exit_success: code === 0, message_type: parsed.type === "result" ? "result" : null,
+    has_result_text: typeof parsed.result === "string", is_error: parsed.is_error ?? null,
+    subtype: parsed.subtype === undefined ? null : parsed.subtype === "success" ? "success" : "other",
+    permission_denied: !!parsed.permission_denials?.length,
+  } };
+}
+
 export function resultOf(stdout, code) {
-  let parsed = null;
-  try { parsed = JSON.parse(String(stdout).trim().split("\n").at(-1)); } catch { /* not JSON */ }
-  if (code !== 0 || !parsed || parsed.is_error) return { ok: false, why: `exit ${code}、is_error ${parsed?.is_error ?? "unknown"}` };
-  return { ok: true, text: String(parsed.result ?? "").trim() };
+  const failure = { ok: false, why: `exit ${code}、結果を確認できなかった` };
+  try {
+    const { text, metadata } = readResult(stdout, code);
+    if (!metadata.exit_success || !metadata.message_type || !metadata.has_result_text || metadata.is_error ||
+        metadata.permission_denied || metadata.subtype === "other") return failure;
+    return { ok: true, text: text.trim() };
+  } catch { return failure; }
+}
+
+async function workerResult(stdout, code, env, signal) {
+  if (env.LOCAL_WORKER_CLAUDE_PLANNER !== "core") return resultOf(stdout, code);
+  try {
+    const { text, metadata } = readResult(stdout, code);
+    const verdict = await coreRequest(env, "claude-result-status", metadata, signal);
+    if (verdict.outcome === "success") return { ok: true, text: text.trim() };
+  } catch { /* Includes unavailable Core after the provider already ran. */ }
+  return { ok: false, why: `exit ${code}、実行後の結果を検証できなかった` };
 }
 
 async function main() {
@@ -165,7 +236,14 @@ async function main() {
   if (!chat && !title) fail(2, "題名が無い");
   const prompt = chat ? chatPrompt(job) : taskPrompt(project, title);
   const settings = { permissions: { deny: denyRules(guardedFiles(board, process.env)) } };
-  const args = ["-p", "--output-format", "json", "--permission-mode", mode, "--settings", JSON.stringify(settings)];
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  process.once("SIGTERM", stop);
+  process.once("SIGINT", stop);
+  let plan;
+  try { plan = await claudeLaunchPlan(process.env, mode, controller.signal); } catch { fail(3, "Claude の起動計画を検証できませんでした"); }
+  if (controller.signal.aborted) fail(4, "起動前に停止しました");
+  const args = [...plan.args, "--settings", JSON.stringify(settings)];
   const attachDirs = chat && Array.isArray(job.attachments)
     ? [...new Set(job.attachments.filter((a) => typeof a.path === "string" && isAbsolute(a.path)).map((a) => a.path.replace(/[\\/][^\\/]*$/, "")))]
     : [];
@@ -173,28 +251,31 @@ async function main() {
 
   // LOCAL_WORKER_CLAUDE: the claude executable, or a JSON array of a command and its first
   // arguments (the tests put a stand-in there). Never through a shell.
-  let command = ["claude"];
+  let command = [plan.command];
   const named = process.env.LOCAL_WORKER_CLAUDE;
   if (named) {
     try { command = named.startsWith("[") ? JSON.parse(named) : [named]; } catch { fail(3, "LOCAL_WORKER_CLAUDE が読めなかった"); }
     if (!Array.isArray(command) || command.length === 0 || !command.every((c) => typeof c === "string" && c)) fail(3, "LOCAL_WORKER_CLAUDE が読めなかった");
   }
   const child = spawn(command[0], [...command.slice(1), ...args], {
-    cwd: folder, env: childEnv(process.env, apiKey), stdio: ["pipe", "pipe", "ignore"], windowsHide: true,
+    cwd: folder, env: childEnv(process.env, apiKey, plan.remove_env), stdio: ["pipe", "pipe", "ignore"], windowsHide: true,
   });
   let out = "";
+  let overflow = false;
   child.stdout.setEncoding("utf8");
-  child.stdout.on("data", (d) => { if (out.length < 4_000_000) out += d; });
-  const stop = () => child.kill("SIGTERM");
-  process.on("SIGTERM", stop);
-  process.on("SIGINT", stop);
+  child.stdout.on("data", (d) => {
+    if (out.length + d.length > 4_000_000) overflow = true;
+    if (!overflow) out += d;
+  });
+  controller.signal.addEventListener("abort", () => child.kill("SIGTERM"), { once: true });
   child.stdin.on("error", () => {});
   child.stdin.end(prompt);
   const code = await new Promise((r) => {
     child.on("error", () => r(-1));
     child.on("close", r);
   });
-  const result = resultOf(out, code);
+  const result = overflow ? { ok: false, why: "出力が上限を超えた" } : await workerResult(out, code, process.env, controller.signal);
+  if (controller.signal.aborted) fail(4, "実行中に停止しました");
   if (!result.ok) {
     if (chat) { console.log(JSON.stringify({ reply: `[失敗] claude -p が終わらなかった（${result.why}）` })); process.exit(4); }
     fail(4, `claude -p が終わらなかった（${result.why}）`);
@@ -214,6 +295,13 @@ async function main() {
   }
   const lines = result.text.split("\n").map(oneLine).filter(Boolean);
   const summary = lines.slice(-3).join(" / ").slice(0, SUMMARY_MAX) || "結果の文は空だった";
+  if (process.env.LOCAL_WORKER_CLAUDE_PLANNER === "core") {
+    // The result frame proves the provider finished. This general worker has
+    // no independent, task-specific evidence that the requested work passed.
+    console.log(JSON.stringify({ review_required: true, summary: `[要確認] 成果と検査結果の照合待ち。担当の報告: ${summary}` }));
+    process.exitCode = 5;
+    return;
+  }
   console.log(JSON.stringify({ summary }));
 }
 

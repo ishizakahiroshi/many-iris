@@ -140,6 +140,36 @@ try {
   check("the stored phase has its own report time", latest.phase === "提出前検査中" && latest.phase_at === phaseNotes.at(-1)?.at);
 
   const restrictedClient = new BoardClient({ url: `${base}/board/mcp`, key: K.restricted });
+  // Optional: a pinned Core and a stand-in Claude behind the normal --once CLI.
+  if (process.argv.length > 2) {
+    const [binary, digest] = process.argv.slice(2);
+    const boardFile = join(temp, "worker-board.json");
+    const envFile = join(temp, "worker.env"), keyFile = join(temp, "worker.key");
+    const fake = join(temp, "summary-only.mjs"), checkout = join(temp, "checkout");
+    mkdirSync(checkout);
+    writeFileSync(keyFile, K.picker);
+    writeFileSync(envFile, "ANTHROPIC_API_KEY=synthetic-only\n");
+    writeFileSync(boardFile, JSON.stringify({ repos: [{ project: "demo", path: checkout }], local_taker: { env_file: envFile } }));
+    writeFileSync(fake, `for await (const _ of process.stdin) {}\nconsole.log(JSON.stringify({type:"result",subtype:"success",result:"Finished https://github.com/example/demo/pull/999"}));`);
+    const env = Object.fromEntries(["SystemRoot", "WINDIR", "PATH", "TMP", "TEMP", "TMPDIR"]
+      .filter((name) => process.env[name] !== undefined).map((name) => [name, process.env[name]]));
+    Object.assign(env, { PICKER_BOARD_URL: `${base}/board/mcp`, PICKER_KEY_FILE: keyFile, PICKER_WRITER: "muse",
+      PICKER_PROJECTS: "demo", PICKER_OWNER_ONLY: "0", PICKER_STATE_FILE: join(temp, "review-picker-state.json"),
+      PICKER_EXECUTOR: "command", PICKER_COMMAND: process.execPath, PICKER_COMMAND_ARGS: JSON.stringify([join(here, "..", "workers", "local-claude.mjs")]),
+      LOCAL_WORKER_CLAUDE: JSON.stringify([process.execPath, fake]), LOCAL_WORKER_BOARD_JSON: boardFile,
+      LOCAL_WORKER_CLAUDE_PLANNER: "core", PICKER_CORE_BINARY: binary, PICKER_CORE_SHA256: digest });
+    await alpha.call("board_upsert_item", { item_id: "review-job", project: "demo", kind: "task", title: "Review changes", state: "planned" });
+    const issued = await alpha.call("board_request_handoff", { item_id: "review-job", to: "muse" });
+    const once = () => execFileSync(process.execPath, [join(here, "..", "src", "main.mjs"), "--once"], { env, cwd: temp, encoding: "utf8", timeout: 30_000 });
+    once();
+    const board = await alpha.call("board_list", { since_seq: 0 });
+    const item = board.items.find((i) => i.item_id === "review-job");
+    check("a Core job with only a successful self-report ends on the board awaiting evidence", item?.state === "stopped" &&
+      item.handoff.state === "completed" && item.handoff.request_id === issued.handoff.request_id && item.handoff.generation === 1 &&
+      board.events.some(e => e.item_id === "review-job" && e.text.includes("要確認") && e.text.includes("Finished")), JSON.stringify(item));
+    check("a claimed PR is not stored as a verified result reference", !item?.handoff?.result?.ref && !item?.handoff?.result?.commit);
+    check("the review hold does not requeue the provider", once().includes("pass outcome: nothing"));
+  }
   const restrictedMine = await restrictedClient.listMine();
   check("restricted picker discovery uses the restricted credential successfully", restrictedMine.items.length === 0);
   const fallbackCalls = [];
