@@ -14,8 +14,9 @@ import {
 import { deriveLifecycle, type LifecycleInput } from "./lifecycle";
 import type { ConfiguredHandoff } from "./configured-handoff";
 import { DISPATCH_DEDUPE_MS, DISPATCH_MAX_PER_REQUEST } from "./dispatch";
+import { hasCapacity } from "./capacity";
 import { pollView } from "./poll";
-import { MUSE_DEV, ALIVE_MS, DEFAULT_ORDER, ORDERABLE, isAlive, isLocalTarget, parseOrder, parseVersions } from "./route";
+import { MUSE_DEV, ALIVE_MS, DEFAULT_ORDER, ORDERABLE, isAlive, isInteractiveTarget, isLocalTarget, parseOrder, parseVersions } from "./route";
 import {
   HANDOFF_LEASE_MS, canMarkUnknown, canReleaseUnknown, canResumeUnknown, checkFence,
   checkGenericWrite, isLegacyRun, leaseExpired, nextGeneration, type GenericFence, type HandoffView,
@@ -344,6 +345,7 @@ export class Store {
     private onOwnerWait?: (kind: string, seq: number, item: string) => void,
     /** The GitHub owner whose repositories "自動テストが落ちたら" routines watch (BOARD_CI_OWNER), or null: none can be made. */
     private ciOwner: string | null = null,
+    private capacityRequired = false,
   ) {
     this.statusOnlyMap = statusOnlyActors(statusOnlyEntries);
   }
@@ -365,6 +367,15 @@ export class Store {
     }
     for (const statement of SCHEMA) this.sql.exec(statement);
     for (const statement of CHAT_SCHEMA) this.sql.exec(statement);
+    // Once a board uses reservations, losing its binding must not reopen unattended takes.
+    if (this.capacityRequired) {
+      this.sql.exec("INSERT OR IGNORE INTO board_settings(key,value,updated_at,updated_by) VALUES('capacity_gate','true',?,'dispatcher')", Date.now());
+    } else {
+      this.capacityRequired = this.setting("capacity_gate") !== null;
+    }
+    if (this.capacityRequired) {
+      this.sql.exec("CREATE TABLE IF NOT EXISTS capacity_claims(reservation_id TEXT PRIMARY KEY)");
+    }
     this.sql.exec(ROUTINE_SCHEMA);
     // Routines made before events existed (2026-12-01) get the two columns here.
     for (const column of ["event", "repo"]) {
@@ -569,6 +580,7 @@ export class Store {
     expect: { item_id: string; requested_by: string | null; to_set_by: string | null },
   ): Record<string, unknown> {
     return this.tx(() => {
+      if (this.capacityRequired) return { ok: true, claimed: false, reason: "unbounded_cloud_start" };
       // 全部止める: no Devin session is started while it is on.
       if (this.pauseState().paused) return { ok: true, claimed: false, reason: "paused" };
       const held = (this.sql.exec(
@@ -1454,7 +1466,14 @@ export class Store {
    * for `item_id`. The request id must be the one on the item, and only the
    * first writer gets it; the item then becomes in progress under that writer.
    */
-  acceptHandoff(actor: string, input: unknown, restricted = false): Record<string, unknown> {
+  reservationProject(actor: string, item: unknown, request: unknown): string | null {
+    if (typeof item !== "string" || typeof request !== "string") return null;
+    const handoff = this.loadHandoff(item);
+    if (!handoff || handoff.request_id !== request || handoff.state !== "requested" || handoff.to !== actor) return null;
+    return this.loadItem(item)?.project ?? null;
+  }
+
+  acceptHandoff(actor: string, input: unknown, restricted = false, reservation?: unknown): Record<string, unknown> {
     const obj = asObject(input);
     onlyKeys(obj, ["item_id", "request_id", "versions", "report_mode"]);
     const itemId = requiredStr(obj, "item_id");
@@ -1501,6 +1520,13 @@ export class Store {
         throw new BoardError("FORBIDDEN", `Project ${target.project} is 手元だけ: only the owner's PC (local-*) takes its work, not ${actor}`);
       // A request with a destination is only for that writer, so another one cannot pick it up by mistake.
       const to = handoff.to as string | null;
+      if (this.capacityRequired && !isInteractiveTarget(actor)) {
+        if (to !== actor || actor === "devin" || !hasCapacity(reservation, target.project, actor, request, now))
+          throw new BoardError("FORBIDDEN", "A current reservation for this request and receiver is required");
+        const id = (reservation as { reservationId: string }).reservationId;
+        const claimed = this.sql.exec("INSERT INTO capacity_claims(reservation_id) VALUES(?) ON CONFLICT DO NOTHING RETURNING reservation_id", id).toArray();
+        if (!claimed.length) throw new BoardError("HANDOFF_CONFLICT", "The receiver reservation was already consumed");
+      }
       if (restricted && to !== actor)
         throw new BoardError("NOT_FOUND", "No such request");
       if (to !== null && (UNTAKEN_TARGETS.has(to) || to !== actor))

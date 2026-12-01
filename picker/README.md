@@ -175,3 +175,39 @@ npm test   # 単体（フェイク看板）+ 実看板（wrangler dev）での e
 ```
 
 e2e は `../board-worker` の依存（`npm install` 済み）を使います。
+
+### Resource-limited routing
+
+An optional `DISPATCH_CAPACITY` KV binding adds a read-only admission check to
+the normal dispatcher. The trusted receiver supplies the row keyed by
+`JSON.stringify([project, target, request_id])` after evaluating that exact
+handoff. Its value is the v1 object in `src/capacity.ts`. Times are Unix
+milliseconds, both amounts use millionths of the same currency, and remaining
+and required quota must use the same unit. A receiver must enforce capacity
+and cost atomically when taking the job before asserting `hardLimitsEnforced`.
+The receiver must pre-reserve the stated quota, cost and capacity for this
+single request until expiry. Report the allowance allocated to this reservation,
+including its reserved slot. Its stable opaque reservationId is unique on this
+board. Set reserved=true only after committing the allocation. A resource-limited
+board rereads it at acceptance and consumes it once in the same transaction
+that grants the handoff. A missing binding after initialization holds unattended
+work. Human-driven interactive claims and previously accepted runs retain their
+existing flows. Work with insufficient or
+unconfirmed capacity remains pending for the next tick. With the binding the
+dispatcher never starts a cloud session via its prompt-only Devin API call.
+
+To preview without connecting anything, pipe a JSON object with `order`,
+`project`, `request`, `scope` (`local` or `any`), `paused`, `seen` (actor to
+heartbeat timestamp), and `capacity` (actor to snapshot) into
+`node board-worker/scripts/preview-capacity.mjs`.
+
+### Checking a Core candidate without a provider account
+
+With the existing command executor, the optional `workers/core-fixture.mjs`
+worker accepts only the synthetic title `Check the provider contract fixture`
+and one project named by the operator (`PICKER_CORE_PROJECT`). It calls
+`classify-capture --request-stdin` on a trusted local Core binary. Configure
+`PICKER_CORE_BINARY` as an absolute path in an operator-owned directory and
+`PICKER_CORE_SHA256` as the pinned SHA-256 of its reviewed build. The worker
+uses only the generated fixture and checks the entire receipt before reporting
+success. Choosing this worker does not register a taker or activate AI runs.

@@ -27,7 +27,8 @@
 // Work for any other destination is left for that writer to pick up.
 // The board and the Devin start come in as `DispatchDeps`, so
 // test/route.test.mjs runs this with stand-ins under Node.
-import { OWNER_ACTOR, chooseByOrder, isAlive, orderFor, plainLine } from "./route.ts";
+import { resourceEligible, type CapacityLookup } from "./capacity.ts";
+import { ORDERABLE, OWNER_ACTOR, chooseByOrder, isAlive, orderFor, plainLine } from "./route.ts";
 
 export const DISPATCH_DEDUPE_MS = 15 * 60 * 1000;
 export const DISPATCH_MAX_PER_TICK = 3;
@@ -69,6 +70,7 @@ export interface DispatchDeps {
   /** Writers trusted like the owner to start Devin (DISPATCH_TRUSTED_REQUESTERS). Empty by default. */
   trustedRequesters?: readonly string[];
   now?: () => number;
+  readCapacity?: CapacityLookup;
 }
 
 /** Parses DISPATCH_TRUSTED_REQUESTERS (comma-separated writer names). The
@@ -159,9 +161,19 @@ async function routeOne(deps: DispatchDeps, trusted: ReadonlySet<string>, item: 
   // Devin counts as picking up only for work the loop below would start:
   // the order does not park work at devin that no session will ever take.
   const devinKey = Boolean(deps.startDevin);
-  const devinForThis = devinKey && devinStarts(trusted, item.requested_by, pickedBy, item.title);
-  const decision = chooseByOrder(order, (target) => isAlive(target, seen, now, devinForThis));
-  const skippedDevin = devinKey && !devinForThis && order.includes("devin");
+  const devinForThis = devinKey && !deps.readCapacity && devinStarts(trusted, item.requested_by, pickedBy, item.title);
+  const alive = (target: string) => isAlive(target, seen, now, devinForThis) && (!deps.readCapacity || seen[target] <= now);
+  const allowed = new Set<string>();
+  for (const target of order) {
+    if (ORDERABLE.some(name => name === target) && alive(target) && await resourceEligible(deps.readCapacity, item.project, target, item.request_id, deps.now ?? Date.now)) {
+      allowed.add(target);
+      break;
+    }
+  }
+  // Temporary capacity pressure is retried on the next tick, without creating an owner task.
+  if (deps.readCapacity && order.length && !allowed.size) return null;
+  const decision = chooseByOrder(order, target => allowed.has(target));
+  const skippedDevin = devinKey && !deps.readCapacity && !devinForThis && order.includes("devin");
   const text = skippedDevin
     ? `${decision.text}; devin passed over: the board starts Devin only for work the owner (or a trusted requester) handed over and sent there`
     : decision.text;
@@ -206,6 +218,8 @@ export async function runDispatcher(deps: DispatchDeps): Promise<void> {
     if (!devinStarts(trusted, item.requested_by, item.to_set_by, item.title)) continue;
     const request = item.request_id;
     if (typeof request !== "string") continue;
+    // The sessions API used here cannot bind a maximum cost or require Free mode.
+    if (deps.readCapacity) continue;
     const state = await deps.board.dispatchState(request, now - DAY_MS);
     if (state.ok !== true) continue;
     if (typeof state.total_since === "number" && state.total_since >= DISPATCH_MAX_PER_DAY) return;

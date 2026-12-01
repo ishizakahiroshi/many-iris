@@ -50,7 +50,7 @@ function render(item) {
   if(ready){
     if('speechSynthesis' in window) actions.append(button('読み上げ',()=>speak(item.closure?.reason ?? item.result)));
     actions.append(button('この件で質問',()=>{editing=null;context=item;el('source').disabled=false;el('cancel-edit').hidden=false;el('source').value='';el('memo').focus();message('「'+item.title+'」についての質問を入力してください');}));
-    if(item.choice==='やる') actions.append(button('看板に積む',async()=>{const r=await api({op:'card',id:item.id,rev:item.rev});message('看板の改善提案に登録しました：'+r.id+'。「任せる」から担当を選べます');}));
+    if(item.choice==='やる') actions.append(button('看板に積む',async()=>{const r=await api({op:'card',id:item.id,rev:item.rev});message('関連する看板の項目：'+r.id+({done:'（完了）',stopped:'（停止中）',unknown:'（実行結果の確認待ち）'}[r.state] ?? ''));}));
   }
   article.append(actions);
   const details=make('details'); details.append(make('summary','判断・再開条件を記録'));
@@ -58,11 +58,17 @@ function render(item) {
   for(const choice of ['未判断','やる','観測待ち','凍結','完了']) select.append(new Option(choice,choice,false,item.choice===choice));
   const reason=make('input');reason.setAttribute('aria-label','理由と見直す条件');reason.placeholder='理由と見直す条件';reason.maxLength=500;reason.value=item.reason;
   details.append(select,reason,button('判断を保存',async()=>{if(!reason.value.trim()){reason.focus();return;}await api({op:'decide',id:item.id,rev:item.rev,previousChoice:item.choice,previousReason:item.reason,choice:select.value,reason:reason.value});details.open=false;message('判断を保存しました');await refresh();}));article.append(details);
-  if(item.reason || item.rev>1){
+  {
     const history=make('pre');
     article.append(button('変更と判断の履歴',async()=>{
       const data=await api({op:'history',id:item.id});
       const versions=(data.versions??[]).map(v=>'第'+v.rev+'版 · '+v.title+'\n'+v.body);
+      const receipt=data.receipt;
+      if(receipt){
+        const related=items.find(i=>i.id===(receipt.root!==item.id ? receipt.root : receipt.cited));
+        if(related) versions.unshift((receipt.root!==item.id ? '関連する受付：' : '本文中の参照：')+related.title);
+        versions.unshift('初回受付 · '+new Date(receipt.received).toLocaleString('ja-JP')+' · '+receipt.entry+'\n'+receipt.original_source+'\n'+receipt.original_body);
+      }
       history.textContent=[...versions,...data.items.map(h=>new Date(h.at).toLocaleDateString('ja-JP')+' · 第'+h.rev+'版 · '+h.choice+' ／ '+h.reason)].join('\n\n');
     }),history);
   }
@@ -104,12 +110,12 @@ el('intake').onsubmit=async e=>{
     if(body.length>5000)throw new Error('質問を短くしてください');
     let id='memo-'+draftId, rev=0;
     if(editing){id=editing.id;rev=editing.rev;}
-    else if(source){
+    else if(source && !context){
       const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(source));
       id='memo-'+Array.from(new Uint8Array(hash),v=>v.toString(16).padStart(2,'0')).join('').slice(0,36);
       rev=items.find(i=>i.id===id)?.rev??0;
     }
-    await api({op:'submit',id,rev,title:question.split('\n')[0].slice(0,130),body,source,voice:usedVoice});
+    await api({op:'submit',id,rev,title:question.split('\n')[0].slice(0,130),body,source,voice:usedVoice,...(context ? {related_input:context.id} : {})});
     resetDraft();message('受付に保存しました');await refresh();
   }catch(err){message(err.message);}finally{b.disabled=false;}
 };

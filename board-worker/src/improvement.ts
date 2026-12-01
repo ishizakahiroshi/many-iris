@@ -40,6 +40,8 @@ export class Improvements {
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_pilot(slot INTEGER PRIMARY KEY,expires INTEGER NOT NULL,granted_by TEXT NOT NULL)");
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_pairs(day TEXT NOT NULL,actor TEXT NOT NULL,input TEXT NOT NULL,card TEXT NOT NULL,PRIMARY KEY(day,actor),UNIQUE(input,actor))");
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_cards(id TEXT PRIMARY KEY)");
+    this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_threads(input TEXT PRIMARY KEY, root TEXT NOT NULL, received INTEGER NOT NULL, entry TEXT NOT NULL, original_source TEXT NOT NULL, original_title TEXT NOT NULL, original_body TEXT NOT NULL, cited TEXT)");
+    this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_card_notes(input TEXT NOT NULL, rev INTEGER NOT NULL, card TEXT NOT NULL, PRIMARY KEY(input,rev))");
   }
   private pairReports() {
     return this.storage.sql.exec<{actor:string,input:string,card:string,day:string}>("SELECT actor,input,card,day FROM improvement_pairs ORDER BY day DESC LIMIT 14").toArray().map(row=>{
@@ -124,7 +126,8 @@ export class Improvements {
       if (!ID.test(id)) throw invalid("Invalid id");
       const old = sql.exec<Row>("SELECT * FROM improvement_inputs WHERE id=?",id).toArray()[0];
       if (!agent && args.op === "history") {
-        return {ok:true,versions:sql.exec("SELECT rev,title,body FROM improvement_versions WHERE id=? ORDER BY rev DESC LIMIT 10",id).toArray(),items:sql.exec("SELECT rev,choice,reason,at FROM improvement_decisions WHERE id=? ORDER BY seq DESC LIMIT 50",id).toArray()};
+        const receipt=sql.exec("SELECT root,received,entry,original_source,original_title,original_body,cited FROM improvement_threads WHERE input=?",id).toArray()[0] ?? null;
+        return {ok:true,receipt,versions:sql.exec("SELECT rev,title,body FROM improvement_versions WHERE id=? ORDER BY rev DESC LIMIT 10",id).toArray(),items:sql.exec("SELECT rev,choice,reason,at FROM improvement_decisions WHERE id=? ORDER BY seq DESC LIMIT 50",id).toArray()};
       }
       const discover = agent && args.op === "discover";
       if (args.op === "submit" || discover) {
@@ -133,6 +136,29 @@ export class Improvements {
         const title=line(args.title,160), body=line(args.body,5000), source=line(args.source,500,true);
         if (source && !/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:issues\/\d+|pull\/\d+|commit\/[0-9a-f]{40})$/.test(source)) throw invalid("Expected a GitHub source link");
         const unchanged = Boolean(old && old.title===title && old.body===body && old.source===source);
+        // A link in prose is evidence. Only an explicit follow-up groups work.
+        const relatedInput=args.related_input;
+        let cited:string|null=null;
+        if (!agent && !old && relatedInput === undefined && !source) {
+          const links=new Set(body.match(/https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:issues|pull)\/[1-9]\d*(?=$|[\s)\]。、])/g) ?? []);
+          if (links.size === 1) {
+            const matches=sql.exec<{id:string}>("SELECT id FROM improvement_inputs WHERE source=? COLLATE NOCASE LIMIT 2",[...links][0]).toArray();
+            if (matches.length === 1) cited=matches[0].id;
+          }
+        }
+        let thread=id;
+        if (relatedInput !== undefined) {
+          if (agent) throw invalid("Only the owner can relate inputs");
+          const related = line(relatedInput,80);
+          if (related === id || !sql.exec("SELECT 1 FROM improvement_inputs WHERE id=?",related).toArray().length)
+            throw invalid("Unknown related input");
+          const root = sql.exec<{root:string}>("SELECT root FROM improvement_threads WHERE input=?",related).toArray()[0]?.root ?? related;
+          if (old) {
+            if (sql.exec<{root:string}>("SELECT root FROM improvement_threads WHERE input=?",id).toArray()[0]?.root !== root)
+              throw invalid("Input already belongs to another thread");
+          }
+          thread=root;
+        }
         const closure = discover && args.state==="closed" && args.closure!=null ? readClosure(args.closure,source) : null;
         if (discover) {
           if (!/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(issues|pull)\/\d+$/.test(source)) throw invalid("Invalid GitHub item");
@@ -164,6 +190,7 @@ export class Improvements {
         if (old && !unchanged) sql.exec("UPDATE improvement_inputs SET title=?,body=?,source=?,rev=rev+1,models=0,imported=?,changed=? WHERE id=?",title,body,source,Number(discover),now,id);
         else if (!old) sql.exec("INSERT INTO improvement_inputs(id,title,body,source,rev,changed,imported) VALUES(?,?,?,?,1,?,?)",id,title,body,source,now,Number(discover));
         const entry = agent ? "VPS · GitHub" : String(args.browserFamily ?? "その他")+" · "+(args.voice===true ? "音声入力" : "テキスト入力");
+        if (!old) sql.exec("INSERT INTO improvement_threads VALUES(?,?,?,?,?,?,?,?)",id,thread,now,entry,source,title,body,cited);
         const deployed=typeof args.deployedGit==="string" && /^[0-9a-f]{40}$/.test(args.deployedGit) && !agent ? " · 本番 "+args.deployedGit.slice(0,8) : "";
         sql.exec("UPDATE improvement_inputs SET entry=? WHERE id=?",entry+deployed,id);
         const rev = (old?.rev ?? 0) + (unchanged ? 0 : 1);
@@ -220,17 +247,44 @@ export class Improvements {
         return {ok:true};
       }
       if (!agent && args.op === "card") {
+        if (this.board.pauseState().paused) throw invalid("Board paused");
         if (old.choice!=="やる") throw invalid("Select actionable first");
         const stored = sql.exec<{payload:string}>("SELECT payload FROM improvement_closures WHERE id=?",id).toArray()[0];
         const closure:Closure|null = stored ? JSON.parse(stored.payload) : null;
         if (old.result_rev!==old.rev && !closure) throw invalid("Review is not ready");
         const evidence=closure ? [closure.reason,closure.evidence,...closure.targets].join("\n") : old.result;
-        const card="improve/"+id+"-r"+old.rev;
-        if (sql.exec("SELECT id FROM improvement_cards WHERE id=?",card).toArray().length) return {ok:true,id:card};
-        const created=this.board.upsertItem("page:owner",{item_id:card,kind:"task",state:"planned",project:PROJECT,title:old.title,...(old.source ? {source_ref:old.source}:{}),expected_revision:0});
-        this.board.addEvent("page:owner",{item_id:card,kind:"note",text:old.body.slice(0,550)+"\n\n"+evidence.slice(0,1250)+"\n\n判断："+old.choice+" "+old.reason.slice(0,130)});
-        sql.exec("INSERT INTO improvement_cards VALUES(?)",card);
-        return {ok:true,id:created.item.item_id};
+        const root = sql.exec<{root:string}>("SELECT root FROM improvement_threads WHERE input=?",id).toArray()[0]?.root ?? id;
+        const parent = root === id ? old : sql.exec<Row>("SELECT * FROM improvement_inputs WHERE id=?",root).one();
+        if (parent.choice !== "やる") throw invalid("Related input is not actionable");
+        // Look up cards from earlier versions too. A legacy ambiguity needs reconciliation.
+        const prefix="improve/"+root+"-r";
+        const existing = sql.exec<{id:string,state:string,handoff_state:string|null}>(
+          "SELECT c.id,b.state,b.handoff_state FROM improvement_cards c LEFT JOIN board_items b ON b.item_id=c.id WHERE c.id >= ? AND c.id < ?",
+          prefix+"0",prefix+":").toArray().filter(row => /^[1-9]\d*$/.test(row.id.slice(prefix.length)));
+        if (existing.length > 1 || (existing.length && !existing[0].state)) throw invalid("Review existing cards");
+        const card = existing[0]?.id ?? "improve/"+root+"-r"+parent.rev;
+        if (existing.length === 0) {
+          if (root !== id && parent.result_rev !== parent.rev &&
+              !sql.exec("SELECT 1 FROM improvement_closures WHERE id=?",root).toArray().length) throw invalid("Parent review is not ready");
+          this.board.upsertItem("page:owner",{item_id:card,kind:"task",state:"planned",project:PROJECT,title:parent.title,...(parent.source ? {source_ref:parent.source}:{}),expected_revision:0});
+          sql.exec("INSERT INTO improvement_cards VALUES(?)",card);
+          if (root !== id) {
+            this.board.addEvent("page:owner",{item_id:card,kind:"note",text:"受付 "+root+" v"+parent.rev+"\n"+parent.body.slice(0,1100)+"\n"+parent.reason.slice(0,500)});
+            sql.exec("INSERT INTO improvement_card_notes VALUES(?,?,?)",root,parent.rev,card);
+          }
+        } else if (existing[0].handoff_state === "unknown") {
+          return {ok:true,id:card,state:"unknown",changed:false};
+        } else if (["done","stopped"].includes(existing[0].state)) {
+          return {ok:true,id:card,state:existing[0].state,changed:false};
+        }
+        if (sql.exec("SELECT 1 FROM improvement_card_notes WHERE input=? AND rev=?",id,old.rev).toArray().length)
+          return {ok:true,id:card,changed:false};
+        // An original, pre-migration promotion already wrote its note.
+        if (!(existing.length && card === "improve/"+id+"-r"+old.rev)) {
+          this.board.addEvent("page:owner",{item_id:card,kind:"note",text:"受付 "+id+" v"+old.rev+"\n"+old.body.slice(0,530)+"\n\n"+evidence.slice(0,1150)+"\n\n判断："+old.choice+" "+old.reason.slice(0,130)});
+        }
+        sql.exec("INSERT INTO improvement_card_notes VALUES(?,?,?)",id,old.rev,card);
+        return {ok:true,id:card,changed:true};
       }
       throw invalid("Unknown review operation");
     });

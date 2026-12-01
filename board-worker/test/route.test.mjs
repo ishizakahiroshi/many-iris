@@ -371,6 +371,32 @@ const startDevin = async () => { devinStarts++; return { session_id: `s${devinSt
     check(`versions ${JSON.stringify(bad)} are refused`, parseVersions(bad) === null);
 }
 
+{
+  const job = { ...item("capacity"), project: "demo" };
+  const snapshot = { version: 1, reserved: true, reservationId: "capacity_fixture_01", project: "demo", target: "local-claude", request: job.request_id,
+    observedAt: now, expiresAt: now + 100, cooldownUntil: now,
+    authorized: true, authenticated: true, capable: true, accepting: true, hardLimitsEnforced: true,
+    slotsRemaining: 1, startsRemainingToday: 1, quotaRemaining: 2, quotaRequired: 2,
+    budgetRemainingMicros: 0, maxCostMicros: 0 };
+  const exercise = async (changes, explicit = false) => {
+    const { board, log } = fakeBoard([explicit ? { ...job, to: "devin", to_set_by: "page:owner" } : job],
+      { order: ["devin", "vps-claude", "local-claude"], seen: { "vps-claude": now, "local-claude": now } });
+    await runDispatcher({ board, startDevin, now: () => now,
+      readCapacity: async (project, target, request) => target === "local-claude" && project === job.project && request === job.request_id
+        ? { ...snapshot, ...changes } : null });
+    return log;
+  };
+  devinStarts = 0;
+  check("missing first resource passes over to the next in the owner's order", (await exercise({})).routed[0]?.to === "local-claude");
+  for (const changes of [{ project: "other" }, { target: "vps-claude" }, { request: "old" }, { version: 2 },
+    { observedAt: now + 1 }, { observedAt: now - 900001 }, { expiresAt: now }, { cooldownUntil: now + 1 },
+    { authorized: false }, { authenticated: false }, { capable: false }, { accepting: false },
+    { hardLimitsEnforced: false }, { slotsRemaining: 0 }, { startsRemainingToday: 0 },
+    { quotaRequired: 3 }, { quotaRemaining: null }, { budgetRemainingMicros: -1 }, { maxCostMicros: 1 }]) {
+    check("unavailable resource waits for another pass " + JSON.stringify(changes), (await exercise(changes)).routed.length === 0);
+  }
+  check("a gate requiring hard limits cannot create an unbounded cloud session", (await exercise({}, true)).claims.length === 0 && devinStarts === 0);
+}
 console.log(`passed ${passed}, failed ${failures.length}`);
 for (const f of failures) console.log(`FAIL ${f}`);
 process.exit(failures.length ? 1 : 0);
