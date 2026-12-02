@@ -34,6 +34,7 @@ import { parseStatusOnly } from "./status-only";
 import { pollIntervals } from "./poll";
 import { invalid, validActor, validItemId } from "./rules";
 import { configuredHandoff, singleSenderGrant } from "./configured-handoff";
+import { RECEIVER_ACTOR, RECEIVER_PREFIX, receiverGrant } from "./single-receiver";
 import { DEFAULT_LIMITS, GITHUB_OWNER, Store, guarded, type Limits } from "./store";
 import { HANDOFF_LEASE_MS } from "./resume";
 
@@ -45,6 +46,7 @@ export interface Env {
   BOARD_INTERACTIVE_CLAIM?: string;
   BOARD_CONFIGURED_HANDOFF?: string;
   BOARD_SINGLE_SENDER?: string;
+  BOARD_SINGLE_RECEIVER?: string;
   BOARD_SENDER_PATH?: string;
   BOARD_SENDER_AUD?: string;
   BOARD_SENDER_CLIENT?: string;
@@ -140,6 +142,12 @@ export class BoardStore extends DurableObject<Env> {
     });
   }
   async run(tool: string, actor: string, args: Record<string, unknown>, policy: ToolPolicy = "trusted", source: string | null = null): Promise<Record<string, unknown>> {
+    if (policy === "single-receiver" || actor === RECEIVER_ACTOR) {
+      const grant = receiverGrant(this.env.BOARD_SINGLE_RECEIVER);
+      if (policy !== "single-receiver" || !grant || actor !== grant.actor || source !== grant.token_sha256)
+        return { ok: false, error: { code: "FORBIDDEN", detail: "No active receiver permission" } };
+      return guarded(() => this.store.singleReceiver(grant, tool, args, newBacklogId));
+    }
     if (policy === "single-sender") {
       const grant = singleSenderGrant(this.env.BOARD_SINGLE_SENDER);
       if (!grant || grant.actor !== actor || grant.token_sha256 !== source || Object.keys(args).length ||
@@ -582,6 +590,7 @@ const mcpHandler = {
     const props = (ctx as ExecutionContext & { props?: { actor?: unknown; policy?: unknown; writerKey?: boolean; confirmationSource?: unknown } }).props;
     const actor = props?.actor;
     if (typeof actor !== "string" || !validActor(actor)) return failure(401, "AUTH", "A valid key is required");
+    if (actor === RECEIVER_ACTOR) return failure(403, "AUTH", "Reserved receiver identity");
     const policy = props?.policy === "single-sender" ? "single-sender" : props?.policy === "interactive" ? "interactive" : props?.policy === "restricted" ? "restricted" : "trusted";
     if (isInteractiveTarget(actor) !== (policy === "interactive")) return failure(403, "AUTH", "Mismatched interactive registration");
     if (policy !== "trusted" && request.method === "GET" && (request.headers.get("upgrade") ?? "").toLowerCase() === "websocket")
@@ -864,6 +873,8 @@ function providerFor(origin: string): OAuthProvider<Env> {
     // Writer keys (many-ai-cli, Muse) keep working: they are this board's own keys,
     // checked against the hashes in BOARD_WRITERS, never forwarded anywhere.
     resolveExternalToken: async ({ token, env }) => {
+      if (token.startsWith(RECEIVER_PREFIX))
+        throw new ExternalTokenError("invalid_token", { description: "Invalid receiver route", statusCode: 401 });
       if (token.startsWith("iris-sender-")) {
         throw new ExternalTokenError("invalid_token", { description: "The trial credential requires the service application", statusCode: 401 });
       }
@@ -903,6 +914,25 @@ export default {
     const origin = publicOrigin(env.BOARD_PUBLIC_ORIGIN);
     if (origin === null) return failure(503, "CONFIG", "The board's public origin is not set up");
     const url = new URL(request.url);
+    const auth = request.headers.get("authorization") ?? "";
+    // Intercept the entire prefix on every route: even a duplicate hash in a writer registry
+    // cannot turn a missing, disabled or expired receiver grant into a general writer key.
+    if (auth.toLowerCase().startsWith("bearer " + RECEIVER_PREFIX)) {
+      if (url.pathname !== MCP_PATH || request.method !== "POST" || url.origin !== origin || foreignOrigin(request, url))
+        return failure(403, "FORBIDDEN", "Receiver requires the board MCP endpoint");
+      const token = /^Bearer (iris-receiver-[a-f0-9]{64})$/.exec(auth)?.[1];
+      const grant = receiverGrant(env.BOARD_SINGLE_RECEIVER);
+      if (!grant || !token) return failure(401, "AUTH", "Invalid receiver credential");
+      const registry = JSON.stringify({ schema_version: 1, writers: [
+        { actor: grant.actor, token_sha256: grant.token_sha256, enabled: true },
+      ] });
+      if (!(await authenticate(registry, token)).ok) return failure(401, "AUTH", "Invalid receiver credential");
+      const body = await readBody(request);
+      if (body instanceof Response) return body;
+      const result = await handle(body.value, (tool, args) =>
+        boardStub(env).run(tool, grant.actor, args, "single-receiver", grant.token_sha256), "single-receiver");
+      return result === null ? respond(202, null, "text/plain") : json(result.status, result.body);
+    }
     // A dedicated "/<name>-trial/<name>" path, so the setting cannot take over a board route.
     if (url.pathname === env.BOARD_SENDER_PATH && /^\/[a-z0-9-]+-trial\/[a-z0-9-]+$/.test(url.pathname)) {
       if (url.origin !== origin || foreignOrigin(request, url)) return failure(403, "ORIGIN", "Unexpected origin");

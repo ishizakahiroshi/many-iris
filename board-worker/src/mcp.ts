@@ -9,7 +9,7 @@ const SERVER_INFO = { name: "many-iris-board", version: "0.1.0" };
 
 type Json = Record<string, unknown>;
 export type ToolRunner = (tool: string, args: Json) => Promise<Json>;
-export type ToolPolicy = "trusted" | "restricted" | "interactive" | "single-sender";
+export type ToolPolicy = "trusted" | "restricted" | "interactive" | "single-sender" | "single-receiver";
 
 const RESTRICTED_TOOLS = new Set([
   "iris_request_confirmation", "iris_confirmation_status", "iris_close_confirmation",
@@ -27,6 +27,16 @@ const configuredTool = tool("board_request_configured_handoff",
   "Send the single card and destination preselected by the board owner. Takes no arguments and can hand over this card only once.", {}, []);
 const senderTools = [configuredTool, tool("board_configured_handoff_status",
   "Read the approved card's request ID, state and result. After an uncertain send, read here before taking any other action.", {}, [])];
+
+const receiverFence = { request_id: text("Request from the receipt"), generation: { type: "integer", minimum: 1 } };
+const receiverTools = [
+  tool("board_receiver_status", "Read the single approved card and its stop conditions.", {}, []),
+  tool("board_receiver_accept", "Request and take the approved card once. Start only if changed is true and stop is false.", {}, []),
+  tool("board_receiver_heartbeat", "Renew the approved run's live lease if still permitted.", receiverFence, ["request_id", "generation"]),
+  tool("board_receiver_complete", "Record a bounded outcome on the approved run.", {
+    ...receiverFence, outcome: { type: "string", enum: ["done", "stopped"] },
+  }, ["request_id", "generation", "outcome"]),
+];
 
 export const TOOLS: Json[] = [
   tool(
@@ -323,6 +333,7 @@ function argumentsMatchSchema(definition: Json, args: Json): boolean {
 }
 
 function toolsFor(policy: ToolPolicy, configured: boolean): Json[] {
+  if (policy === "single-receiver") return receiverTools;
   if (policy === "single-sender") return senderTools;
   if (policy === "interactive") return interactiveTools;
   if (policy === "restricted") return TOOLS.filter(t => RESTRICTED_TOOLS.has(t.name as string));
@@ -358,7 +369,7 @@ export async function handle(request: unknown, run: ToolRunner, policy: ToolPoli
         protocolVersion: version,
         capabilities: { tools: { listChanged: false } },
         serverInfo: SERVER_INFO,
-        instructions: policy === "single-sender" ? "Send the owner-approved card once. If the reply is lost, read board_configured_handoff_status." : policy === "interactive" ? "Use board_my_work to see your identity and available cards. Claim only the card the user chose with that response's new_attempt_id. Keep it in this conversation and reuse it for run updates. A changed:false reply is a retry, not a new start." : policy === "restricted"
+        instructions: policy === "single-receiver" ? "Read board_receiver_status. Start only on a fresh acceptance. Stop on a stop flag, expired lease, failed check or expired grant." : policy === "single-sender" ? "Send the owner-approved card once. If the reply is lost, read board_configured_handoff_status." : policy === "interactive" ? "Use board_my_work to see your identity and available cards. Claim only the card the user chose with that response's new_attempt_id. Keep it in this conversation and reuse it for run updates. A changed:false reply is a retry, not a new start." : policy === "restricted"
           ? "Use board_my_work for your assigned work. If paused or empty, do not start. Accept a requested item with its item_id and request_id; use the returned generation with board_heartbeat_handoff, board_progress_handoff and board_complete_handoff."
           : "Many Iris board. Read with board_list. Work you take with board_accept_handoff is reported with the fenced tools (board_progress_handoff, board_complete_handoff); plain writes with board_upsert_item and board_add_event stay for everything else (board_close_item folds an item to done or stopped), and for your own writes on an item you are running they must carry the run's request_id and generation. Your name on the board comes from your key.",
       });

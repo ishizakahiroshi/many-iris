@@ -141,13 +141,14 @@ const statusOnly = { schema_version: 1, status_only: [{ project: "quiet", actor:
 const interactiveTokens = Object.fromEntries(["local-codex-chat", "local-claude-chat", "local-devin-chat"].map(actor => [actor, "iris-dialog-" + key()]));
 const interactiveRegistry = { schema_version: 1, project: "dialog-test", writers: Object.entries(interactiveTokens).map(([actor, token]) =>
   ({ actor, token_sha256: sha(token), enabled: true, policy: "restricted" })) };
-function writeTestEnv(handoff = null, leaseMs = 2000, singleSender = null) {
+function writeTestEnv(handoff = null, leaseMs = 2000, singleSender = null, receiver = null) {
   writeFileSync(join(temp, "test.env"),
     `PUSH_OWNER_EMAIL=${OWNER}\nPUSH_VAPID_JWK='${JSON.stringify(generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({format:"jwk"}))}'\n` +
     `IRIS_REVIEW_KEY_HASH=${sha(reviewKey)}\n` +
     `BOARD_MUSE_SIBLINGS='${JSON.stringify(siblingWriters)}'\n` +
     `BOARD_MUSE_MAIN='${JSON.stringify(personalWriters)}'\n` +
     `BOARD_SINGLE_SENDER='${JSON.stringify(singleSender)}'\n` +
+    `BOARD_SINGLE_RECEIVER='${JSON.stringify(receiver)}'\n` +
     `BOARD_SENDER_PATH=${senderPath}\nBOARD_SENDER_AUD=${senderAudience}\nBOARD_SENDER_CLIENT=${senderClient}\n` +
     `BOARD_INTERACTIVE_CLAIM='${JSON.stringify(interactiveRegistry)}'\nBOARD_CONFIGURED_HANDOFF='${JSON.stringify(handoff)}'\nBOARD_WRITERS='${JSON.stringify(writers)}'\nBOARD_STATUS_ONLY='${JSON.stringify(statusOnly)}'\nBOARD_POLL_INTERVALS='{"muse":600}'\nBOARD_CI_OWNER=ishizakahiroshi\nACCESS_TEAM_DOMAIN=${team}\nACCESS_AUD=${AUD}\nBOARD_OWNERS=other@example.com, ${OWNER.toUpperCase()}\nBOARD_LIMIT_ITEMS=${handoff ? 48 : 36}\nBOARD_LEASE_MS=${leaseMs}\nBOARD_PUBLIC_ORIGIN=${base}\n`);
 }
@@ -1678,10 +1679,117 @@ async function testSingleSender() {
   check("unresolved receipt cannot trigger a new submission", code(await call(otherToken, send, {})) === "FORBIDDEN");
 }
 
+async function testSingleReceiver() {
+  mkdirSync(temp, { recursive: true });
+  await new Promise(resolve => certsServer.listen(certsPort, "127.0.0.1", resolve));
+  const token = "iris-receiver-" + key(), impostor = key(), actor = "task-receiver";
+  // A duplicate hash or actor in the broad registry must not grant broad access or impersonation.
+  writers.writers.push({actor: "duplicate-hash", token_sha256: sha(token), enabled: true},
+    {actor, token_sha256: sha(impostor), enabled: true});
+  writeTestEnv();
+  await start();
+  const seed = (item_id, project, extra = {}) => call(K.alpha, "board_upsert_item", {
+    item_id, project, kind: "task", state: "planned", title: "Example", ...extra,
+  });
+  const { item } = await seed("fixture-card", "fixture-work");
+  const other = (await seed("second-card", "fixture-work")).item;
+  const grant = { actor, project: item.project, item_id: item.item_id, created_at: item.created_at,
+    revision: item.revision, repositories: ["example/widget", "example/other"], token_sha256: sha(token),
+    not_before: Date.now() - 1000, expires_at: Date.now() + 300000 };
+  const restart = async (g, lease = 60000) => {
+    stop();
+    await new Promise(resolve => setTimeout(resolve, 1100));
+    writeTestEnv(null, lease, null, g);
+    await start();
+  };
+  const status = "board_receiver_status", take = "board_receiver_accept", beat = "board_receiver_heartbeat", end = "board_receiver_complete";
+  const invoke = (name, args = {}) => call(token, name, args);
+  const pause = async paused => {
+    const r = await fetch(base + "/api/board/item", {method:"POST", headers:{...asOwner(), origin:base, "content-type":"application/json"},
+      body:JSON.stringify({op:"pause", paused})});
+    if (!r.ok) throw Error("local pause fixture failed");
+  };
+  const close = id => call(K.alpha, "board_close_item", { item_id: id, outcome: "done" });
+  check("unset grant rejects duplicate broad hash", (await rpc(token,"tools/list")).status === 401);
+  await restart({...grant, repositories:[]});
+  check("unbounded repository scope is refused", (await rpc(token,"tools/list")).status === 401);
+  await restart({...grant, not_before:Date.now() + 60000});
+  check("before not_before rejects every receiver operation", (await rpc(token,"tools/list")).status === 401);
+  await restart({...grant, not_before:Date.now() - 60000, expires_at:Date.now() - 1});
+  check("expired credential cannot fall back to broad writer", (await rpc(token,"tools/list")).status === 401);
+  await restart({...grant, revision:grant.revision + 1});
+  check("wrong revision cannot create request", code(await invoke(take)) === "HANDOFF_CONFLICT");
+  await restart(grant);
+  check("only four receiver tools discovered", (await rpc(token,"tools/list")).body.result?.tools.map(t=>t.name).join() === [status,take,beat,end].join());
+  check("general writer cannot impersonate reserved actor", (await rpc(impostor,"tools/list")).status === 403);
+  check("receiver token cannot access other board API", (await fetch(base + "/api/board", {headers:{authorization:"Bearer " + token}})).status === 403);
+  check("receiver token cannot open watch path", (await mcpRaw(token,{},{},"/board/mcp/watch")).status === 403);
+  check("cross-origin receiver request rejected", (await mcpRaw(token,{}, {origin:"https://invalid.example"})).status === 403);
+  check("review header cannot switch APIs", (await mcpRaw(token,{op:"status"},{"x-iris-review":"1"})).status !== 200);
+  for (const name of ["board_my_work","board_accept_handoff","board_list","board_upsert_item","iris_request_confirmation"])
+    check("receiver denied " + name, code(await invoke(name)) === -32602);
+  check("receiver tool unavailable to general writer", code(await call(K.alpha,take,{})) === -32602);
+  check("cannot choose another card", code(await invoke(take,{item_id:other.item_id})) === -32602);
+  check("ordinary explicit handoff cannot route to dedicated actor",
+    code(await call(K.alpha,"board_request_handoff",{item_id:other.item_id,to:actor})) === "INVALID");
+  await seed("busy","unrelated",{source_ref:"https://github.com/Example/Widget/pull/7"});
+  check("source_ref collision discloses aggregate only", (await invoke(status)).other_work === true &&
+    !JSON.stringify(await invoke(status)).includes("/pull/7") && code(await invoke(take)) === "HANDOFF_CONFLICT");
+  await close("busy");
+  await seed("busy-project","oThEr");
+  check("bare project name collision blocks taking", code(await invoke(take)) === "HANDOFF_CONFLICT");
+  await close("busy-project");
+  await pause(true);
+  check("board pause blocks acceptance", (await invoke(status)).stop === true && code(await invoke(take)) === "PAUSED");
+  await pause(false);
+  check("clean grant reports ready", (await invoke(status)).stage === "ready");
+  const takes = await Promise.all([invoke(take),invoke(take)]);
+  check("concurrent accepts produce one real start", takes.filter(x=>x.changed === true && x.stage === "accepted").length === 1 &&
+    takes.filter(x=>x.changed === false && x.stage === "accepted").length === 1, JSON.stringify(takes));
+  const receipt = await invoke(status);
+  const fence = {request_id:receipt.request_id,generation:receipt.generation};
+  check("real board exposes the same request", (await call(K.alpha,"board_request_status",{item_id:item.item_id})).request_id === fence.request_id);
+  check("wrong generation cannot finish", code(await invoke(end,{...fence,generation:99,outcome:"done"})) === "STALE_GENERATION");
+  check("free text cannot be submitted", code(await invoke(end,{...fence,outcome:"done",text:"example"})) === -32602);
+  check("heartbeat renews live lease", (await invoke(beat,fence)).changed === true);
+  await pause(true);
+  check("paused heartbeat does not renew lease", (await invoke(beat,fence)).stop && !(await invoke(beat,fence)).changed);
+  check("paused completion cannot assert success", code(await invoke(end,{...fence,outcome:"done"})) === "PAUSED");
+  await pause(false);
+  await seed("busy-after-accept","Example/Widget");
+  check("work appearing after accept stops heartbeat and completion", (await invoke(beat,fence)).other_work &&
+    code(await invoke(end,{...fence,outcome:"done"})) === "HANDOFF_CONFLICT");
+  await close("busy-after-accept");
+  const completes = await Promise.all([invoke(end,{...fence,outcome:"done"}),invoke(end,{...fence,outcome:"done"})]);
+  check("one terminal mutation", completes.every(x=>x.stage==="completed" && x.outcome==="done") &&
+    completes.filter(x=>x.changed).length === 1, JSON.stringify(completes));
+  await restart(grant);
+  check("restarted receipt cannot restart job", (await invoke(take)).changed === false && (await invoke(status)).request_id === fence.request_id);
+  check("completed retry stays idempotent after restart", (await invoke(end,{...fence,outcome:"done"})).changed === false);
+  check("contradictory outcome refused", code(await invoke(end,{...fence,outcome:"stopped"})) === "STALE_GENERATION");
+  await restart({...grant, item_id:other.item_id, created_at:other.created_at, revision:other.revision}, 500);
+  const short = await invoke(take);
+  const old = {request_id:short.request_id,generation:short.generation};
+  await new Promise(resolve=>setTimeout(resolve,650));
+  check("expired real lease reports unknown", (await invoke(status)).stage === "unknown" && (await invoke(take)).changed === false);
+  check("expired lease cannot renew or complete", code(await invoke(beat,old)) === "STALE_GENERATION" &&
+    code(await invoke(end,{...old,outcome:"done"})) === "STALE_GENERATION");
+  const third = (await seed("stopped-card", "fixture-work")).item;
+  await restart({...grant, item_id:third.item_id, created_at:third.created_at, revision:third.revision});
+  check("another outstanding run for the same actor blocks admission", (await invoke(status)).other_work && code(await invoke(take)) === "HANDOFF_CONFLICT");
+  await call(K.alpha, "board_mark_handoff_unknown", {item_id:other.item_id,request_id:old.request_id});
+  await call(K.alpha, "board_release_handoff", {item_id:other.item_id,request_id:old.request_id,stopped_confirmed:true});
+  const stopRun = await invoke(take);
+  await pause(true);
+  const stopped = await invoke(end,{request_id:stopRun.request_id,generation:stopRun.generation,outcome:"stopped"});
+  check("paused run can durably acknowledge stopping", stopped.changed && stopped.stage === "completed" && stopped.outcome === "stopped");
+}
+
 let crashed = null;
 try {
   if (process.argv[2] === "--codex-claim") await testNativeCodex();
   else if (process.argv[2] === "--single-sender") await testSingleSender();
+  else if (process.argv[2] === "--single-receiver") await testSingleReceiver();
   else await main();
 } catch (e) {
   crashed = e;

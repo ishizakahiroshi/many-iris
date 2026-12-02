@@ -13,6 +13,7 @@ import {
 } from "./attachments";
 import { deriveLifecycle, type LifecycleInput } from "./lifecycle";
 import type { ConfiguredHandoff } from "./configured-handoff";
+import { matchesRepository, type ReceiverGrant } from "./single-receiver";
 import { pollView } from "./poll";
 import { MUSE_DEV, ALIVE_MS, DEFAULT_ORDER, ORDERABLE, isAlive, isLocalTarget, parseOrder, parseVersions } from "./route";
 import {
@@ -370,6 +371,7 @@ export class Store {
     this.addColumn("handoff_request", "TEXT");
     // Private receipt on the approved card. Withdrawals and later runs leave it intact.
     this.addColumn("single_sender_receipt", "TEXT");
+    this.addColumn("single_receiver_receipt", "TEXT");
     this.addColumn("handoff_at", "INTEGER");
     this.addColumn("handoff_actor", "TEXT");
     this.addColumn("handoff_accepted_at", "INTEGER");
@@ -1729,6 +1731,97 @@ export class Store {
         return { ok: true, ...receipt, stage: "unknown" };
       const lifecycle = deriveLifecycle({ item, handoff: h, dispatch: null, refs: [] }, Date.now());
       return { ok: true, ...receipt, stage: lifecycle.stage, accepted_at: h.accepted_at };
+    });
+  }
+
+  /** Check admission, the real request/lease and its durable receipt in one SQLite transaction. */
+  singleReceiver(grant: ReceiverGrant, tool: string, args: Record<string, unknown>,
+    newId: (day: string | null, prefix?: string) => string): Record<string, unknown> {
+    const status = tool === "board_receiver_status", accept = tool === "board_receiver_accept";
+    const heartbeat = tool === "board_receiver_heartbeat", complete = tool === "board_receiver_complete";
+    if (!status && !accept && !heartbeat && !complete) throw new BoardError("FORBIDDEN", "Unknown receiver operation");
+    onlyKeys(args, status || accept ? [] : complete ? ["request_id", "generation", "outcome"] : ["request_id", "generation"]);
+    if (complete && args.outcome !== "done" && args.outcome !== "stopped") throw invalid("Unknown outcome");
+    const { item_id, actor, project } = grant;
+    return this.tx(() => {
+      const now = Date.now();
+      const item = this.loadItem(item_id);
+      if (now < grant.not_before || now >= grant.expires_at || !item || item.project !== project ||
+          item.created_at !== grant.created_at || item.kind !== "task" || this.statusOnlyFor(project))
+        throw new BoardError("FORBIDDEN", "Approved card unavailable");
+      this.checkScope(project, actor);
+      const binding = JSON.stringify([grant.revision, grant.not_before, grant.expires_at, ...grant.repositories.slice().sort()]);
+      const row = this.sql.exec("SELECT single_receiver_receipt FROM board_items WHERE item_id=?", item_id).one();
+      let receipt = row.single_receiver_receipt === null ? null : JSON.parse(String(row.single_receiver_receipt)) as
+        { binding: string; request_id: string; generation: number; outcome: string | null };
+      if (receipt && receipt.binding !== binding) throw new BoardError("FORBIDDEN", "Receipt belongs to another approval");
+      let handoff = this.loadHandoff(item_id);
+      if (!receipt && (handoff || this.loadGeneration(item_id) !== null || item.revision !== grant.revision || item.state !== "planned"))
+        throw new BoardError("HANDOFF_CONFLICT", "The approved card changed");
+      // Only an aggregate leaves the DO. Planned and waiting cards also count when explicitly
+      // linked to a repository; an outstanding handoff counts even after an inconsistent item edit.
+      const others = this.sql.exec(
+        "SELECT project,source_ref,handoff_to,handoff_actor FROM board_items WHERE item_id<>? AND (state NOT IN ('done','stopped') OR handoff_state IN ('requested','accepted','unknown'))",
+        item_id).toArray();
+      const other_work = others.some(r => r.handoff_to === actor || r.handoff_actor === actor ||
+        matchesRepository(String(r.project), r.source_ref, grant.repositories));
+      const pauseSetting = this.setting("paused");
+      const paused = this.pauseState().paused || (pauseSetting !== null && typeof pauseSetting.value !== "boolean");
+      const scope = this.setting("project_scopes");
+      if (scope && (scope.bad || !scope.value || typeof scope.value !== "object" || Array.isArray(scope.value) ||
+          Object.values(scope.value).some(v => v !== "local")))
+        throw new BoardError("FORBIDDEN", "Cannot verify project scope");
+      const stageOf = () => {
+        if (!receipt) return "ready";
+        if (!handoff || handoff.request_id !== receipt.request_id || handoff.generation !== receipt.generation ||
+            handoff.to !== actor || handoff.accepted_by !== actor) return "unknown";
+        if (handoff.state === "completed" && receipt.outcome !== null) return "completed";
+        if (handoff.state === "accepted" && !handoff.lease_expired && item.revision === grant.revision + 1 &&
+            typeof handoff.lease_until === "number" && handoff.lease_until > Date.now()) return "accepted";
+        return "unknown";
+      };
+      const stage = stageOf();
+      let changed = false;
+      if (accept && stage === "ready") {
+        if (paused || other_work) throw new BoardError(paused ? "PAUSED" : "HANDOFF_CONFLICT", "Receiver must wait");
+        this.handOver("configured-receiver", item, null, actor, newId);
+        const pending = this.loadHandoff(item_id)!;
+        this.acceptHandoff(actor, { item_id, request_id: pending.request_id }, true);
+        receipt = { binding, request_id: String(pending.request_id), generation: Number(pending.generation), outcome: null };
+        changed = true;
+      } else if (heartbeat || complete) {
+        if (!receipt || args.request_id !== receipt.request_id || args.generation !== receipt.generation)
+          throw new BoardError("STALE_GENERATION", "Different request or generation");
+        if (stage === "completed" && complete && args.outcome === receipt.outcome) {
+          // A repeated terminal write is a receipt read, including after a lost response or restart.
+        } else {
+          if (stage !== "accepted") throw new BoardError("STALE_GENERATION", "Run is no longer active");
+          const fence = { item_id, request_id: receipt.request_id, generation: receipt.generation };
+          if (complete) {
+            if ((paused || other_work) && args.outcome !== "stopped")
+              throw new BoardError(paused ? "PAUSED" : "HANDOFF_CONFLICT", "Receiver must stop");
+            this.completeHandoff(actor, { ...fence, outcome: args.outcome }, true);
+            receipt.outcome = String(args.outcome);
+            changed = true;
+          } else if (!paused && !other_work) {
+            this.heartbeatHandoff(actor, fence, true);
+            changed = true;
+          }
+        }
+      }
+      if (changed && !heartbeat)
+        this.sql.exec("UPDATE board_items SET single_receiver_receipt=? WHERE item_id=?", JSON.stringify(receipt), item_id);
+      // Re-read the real handoff after writes; accepting increments the item revision.
+      if (changed) {
+        handoff = this.loadHandoff(item_id);
+        item.revision = this.loadItem(item_id)!.revision;
+      }
+      const finalStage = stageOf();
+      return { ok: true, actor, project, item_id, repositories: grant.repositories,
+        request_id: receipt?.request_id ?? null, generation: receipt?.generation ?? null,
+        stage: finalStage, paused, other_work, stop: paused || other_work || finalStage === "unknown" || finalStage === "completed",
+        lease_until: finalStage === "accepted" ? handoff?.lease_until : null, expires_at: grant.expires_at,
+        outcome: finalStage === "completed" ? receipt?.outcome : null, changed };
     });
   }
 
