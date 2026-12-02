@@ -687,9 +687,12 @@ export class Store {
   private projectIsLocal(project: string): boolean {
     return this.projectScopes()[project] === "local";
   }
+  private goesOutsideLocalScope(to: string | null): boolean {
+    return to !== null && !UNTAKEN_TARGETS.has(to) && !isLocalTarget(to);
+  }
   /** Refuses a destination outside a 手元だけ project's range (owner and hold are not takers, so they stay allowed). */
   private checkScope(project: string, to: string | null): void {
-    if (to === null || UNTAKEN_TARGETS.has(to) || isLocalTarget(to) || !this.projectIsLocal(project)) return;
+    if (!this.goesOutsideLocalScope(to) || !this.projectIsLocal(project)) return;
     throw new BoardError("FORBIDDEN", `Project ${project} is 手元だけ: only the owner's PC (local-*) takes its work, not ${to}`);
   }
 
@@ -1734,6 +1737,26 @@ export class Store {
     });
   }
 
+  /** A project can use a display name: a GitHub source on any of its cards establishes its link
+   * to a repository even if that card is closed. Keep the actual project names inside the board. */
+  private receiverLocalOnly(grant: ReceiverGrant): boolean {
+    const setting = this.setting("project_scopes");
+    if (!setting) return false;
+    if (setting.bad || !setting.value || typeof setting.value !== "object" || Array.isArray(setting.value) ||
+        Object.values(setting.value).some(scope => scope !== "local"))
+      throw new BoardError("FORBIDDEN", "Cannot verify project scope");
+    if (!this.goesOutsideLocalScope(grant.actor)) return false;
+    const restricted = Object.keys(setting.value).map(name => name.trim().toLowerCase());
+    if (restricted.length === 0) return false;
+    if (restricted.some(name => name === grant.project.trim().toLowerCase() || matchesRepository(name, null, grant.repositories)))
+      return true;
+    const names = new Set(restricted);
+    for (const row of this.sql.exec("SELECT project,source_ref FROM board_items WHERE source_ref IS NOT NULL")) {
+      if (names.has(String(row.project).trim().toLowerCase()) && matchesRepository("", row.source_ref, grant.repositories)) return true;
+    }
+    return false;
+  }
+
   /** Check admission, the real request/lease and its durable receipt in one SQLite transaction. */
   singleReceiver(grant: ReceiverGrant, tool: string, args: Record<string, unknown>,
     newId: (day: string | null, prefix?: string) => string): Record<string, unknown> {
@@ -1749,7 +1772,7 @@ export class Store {
       if (now < grant.not_before || now >= grant.expires_at || !item || item.project !== project ||
           item.created_at !== grant.created_at || item.kind !== "task" || this.statusOnlyFor(project))
         throw new BoardError("FORBIDDEN", "Approved card unavailable");
-      this.checkScope(project, actor);
+      const local_only = this.receiverLocalOnly(grant);
       const binding = JSON.stringify([grant.revision, grant.not_before, grant.expires_at, ...grant.repositories.slice().sort()]);
       const row = this.sql.exec("SELECT single_receiver_receipt FROM board_items WHERE item_id=?", item_id).one();
       let receipt = row.single_receiver_receipt === null ? null : JSON.parse(String(row.single_receiver_receipt)) as
@@ -1767,10 +1790,6 @@ export class Store {
         matchesRepository(String(r.project), r.source_ref, grant.repositories));
       const pauseSetting = this.setting("paused");
       const paused = this.pauseState().paused || (pauseSetting !== null && typeof pauseSetting.value !== "boolean");
-      const scope = this.setting("project_scopes");
-      if (scope && (scope.bad || !scope.value || typeof scope.value !== "object" || Array.isArray(scope.value) ||
-          Object.values(scope.value).some(v => v !== "local")))
-        throw new BoardError("FORBIDDEN", "Cannot verify project scope");
       const stageOf = () => {
         if (!receipt) return "ready";
         if (!handoff || handoff.request_id !== receipt.request_id || handoff.generation !== receipt.generation ||
@@ -1783,6 +1802,7 @@ export class Store {
       const stage = stageOf();
       let changed = false;
       if (accept && stage === "ready") {
+        if (local_only) throw new BoardError("FORBIDDEN", "The work requires a local receiver");
         if (paused || other_work) throw new BoardError(paused ? "PAUSED" : "HANDOFF_CONFLICT", "Receiver must wait");
         this.handOver("configured-receiver", item, null, actor, newId);
         const pending = this.loadHandoff(item_id)!;
@@ -1798,12 +1818,14 @@ export class Store {
           if (stage !== "accepted") throw new BoardError("STALE_GENERATION", "Run is no longer active");
           const fence = { item_id, request_id: receipt.request_id, generation: receipt.generation };
           if (complete) {
+            if (local_only && args.outcome !== "stopped")
+              throw new BoardError("FORBIDDEN", "The work requires a local receiver");
             if ((paused || other_work) && args.outcome !== "stopped")
               throw new BoardError(paused ? "PAUSED" : "HANDOFF_CONFLICT", "Receiver must stop");
             this.completeHandoff(actor, { ...fence, outcome: args.outcome }, true);
             receipt.outcome = String(args.outcome);
             changed = true;
-          } else if (!paused && !other_work) {
+          } else if (!paused && !other_work && !local_only) {
             this.heartbeatHandoff(actor, fence, true);
             changed = true;
           }
@@ -1819,7 +1841,7 @@ export class Store {
       const finalStage = stageOf();
       return { ok: true, actor, project, item_id, repositories: grant.repositories,
         request_id: receipt?.request_id ?? null, generation: receipt?.generation ?? null,
-        stage: finalStage, paused, other_work, stop: paused || other_work || finalStage === "unknown" || finalStage === "completed",
+        stage: finalStage, paused, other_work, local_only, stop: paused || other_work || local_only || finalStage === "unknown" || finalStage === "completed",
         lease_until: finalStage === "accepted" ? handoff?.lease_until : null, expires_at: grant.expires_at,
         outcome: finalStage === "completed" ? receipt?.outcome : null, changed };
     });

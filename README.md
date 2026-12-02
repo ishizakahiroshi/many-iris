@@ -76,7 +76,7 @@
 
 受信機には `iris-receiver-` と暗号学的乱数32バイトの小文字16進表現をつないだ Bearer を渡します。`token_sha256` は接頭辞を含む全文の SHA-256 です。この Bearer で通常の `POST /board/mcp` を使います。
 
-1. `board_receiver_status({})` で `stage: "ready"`、`stop: false` と対象を確認します。`other_work` は同じ受信者、または対象リポジトリに紐づく他の未完了カードの有無です。照合には看板の project と GitHub の source_ref を使います。
+1. `board_receiver_status({})` で `stage: "ready"`、`stop: false` と対象を確認します。`other_work` は同じ受信者、または対象リポジトリに紐づく他の未完了カードの有無です。`local_only` は承認カードまたは対象リポジトリに対応するプロジェクトの「手元だけ」設定です。照合には看板の project と GitHub の source_ref を使い、プロジェクト設定の照合には完了済みカードのリンクも含めます。
 2. `board_receiver_accept({})` が1回のトランザクションで委任と受領を記録します。`stage: "accepted"`、`changed: true`、`stop: false` の応答で1回だけ開始し、返った `request_id` と `generation` を保持します。応答を失った場合は status で照会します。
 3. 作業前と作業中に `board_receiver_heartbeat({request_id,generation})` を確認します。停止、他作業、期限、リース切れ、照会失敗のいずれでも作業を止めます。
 4. `board_receiver_complete({request_id,generation,outcome})` で `done` または `stopped` を返します。完了の再送は保存済みの同じ結果を返します。認証期間が終わった後は管理者が看板で確認できます。

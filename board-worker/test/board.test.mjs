@@ -1710,6 +1710,11 @@ async function testSingleReceiver() {
     if (!r.ok) throw Error("local pause fixture failed");
   };
   const close = id => call(K.alpha, "board_close_item", { item_id: id, outcome: "done" });
+  const setScope = async (project, scope) => {
+    const reply = await fetch(base + "/api/board/item", {method:"POST", headers:{...asOwner(), origin:base, "content-type":"application/json"},
+      body:JSON.stringify({op:"scope", project, scope})});
+    if (!reply.ok) throw Error("local scope fixture failed");
+  };
   check("unset grant rejects duplicate broad hash", (await rpc(token,"tools/list")).status === 401);
   await restart({...grant, repositories:[]});
   check("unbounded repository scope is refused", (await rpc(token,"tools/list")).status === 401);
@@ -1739,6 +1744,20 @@ async function testSingleReceiver() {
   await seed("busy-project","oThEr");
   check("bare project name collision blocks taking", code(await invoke(take)) === "HANDOFF_CONFLICT");
   await close("busy-project");
+  await seed("closed-full", "EXAMPLE/Widget");
+  await close("closed-full");
+  await setScope("EXAMPLE/Widget", "local");
+  await setScope("oThEr", "local");
+  const denied = await invoke(status);
+  check("closed cards in local-only repositories still prevent requests", denied.stop && denied.local_only && !denied.other_work &&
+    code(await invoke(take)) === "FORBIDDEN" && denied.request_id === null);
+  await setScope("EXAMPLE/Widget", "any");
+  check("one remaining bare-name restriction wins", (await invoke(status)).local_only && code(await invoke(take)) === "FORBIDDEN");
+  await setScope("oThEr", "any");
+  await setScope("unrelated", "local");
+  check("local-only project explicitly linked by historical source blocks admission without leaking its name",
+    (await invoke(status)).local_only && !JSON.stringify(await invoke(status)).includes("unrelated") && code(await invoke(take)) === "FORBIDDEN");
+  await setScope("unrelated", "any");
   await pause(true);
   check("board pause blocks acceptance", (await invoke(status)).stop === true && code(await invoke(take)) === "PAUSED");
   await pause(false);
@@ -1752,6 +1771,12 @@ async function testSingleReceiver() {
   check("wrong generation cannot finish", code(await invoke(end,{...fence,generation:99,outcome:"done"})) === "STALE_GENERATION");
   check("free text cannot be submitted", code(await invoke(end,{...fence,outcome:"done",text:"example"})) === -32602);
   check("heartbeat renews live lease", (await invoke(beat,fence)).changed === true);
+  await setScope("EXAMPLE/Widget", "local");
+  const leaseBefore = (await invoke(status)).lease_until;
+  const blockedBeat = await invoke(beat,fence);
+  check("new local-only scope stops a live lease before another check", blockedBeat.stop && blockedBeat.local_only &&
+    !blockedBeat.changed && blockedBeat.lease_until === leaseBefore && code(await invoke(end,{...fence,outcome:"done"})) === "FORBIDDEN");
+  await setScope("EXAMPLE/Widget", "any");
   await pause(true);
   check("paused heartbeat does not renew lease", (await invoke(beat,fence)).stop && !(await invoke(beat,fence)).changed);
   check("paused completion cannot assert success", code(await invoke(end,{...fence,outcome:"done"})) === "PAUSED");
@@ -1770,19 +1795,24 @@ async function testSingleReceiver() {
   await restart({...grant, item_id:other.item_id, created_at:other.created_at, revision:other.revision}, 500);
   const short = await invoke(take);
   const old = {request_id:short.request_id,generation:short.generation};
+  await setScope(item.project, "local");
   await new Promise(resolve=>setTimeout(resolve,650));
-  check("expired real lease reports unknown", (await invoke(status)).stage === "unknown" && (await invoke(take)).changed === false);
+  check("expired real lease reports unknown even after a scope change", (await invoke(status)).stage === "unknown" &&
+    (await invoke(status)).local_only && (await invoke(take)).changed === false);
   check("expired lease cannot renew or complete", code(await invoke(beat,old)) === "STALE_GENERATION" &&
     code(await invoke(end,{...old,outcome:"done"})) === "STALE_GENERATION");
+  await setScope(item.project, "any");
   const third = (await seed("stopped-card", "fixture-work")).item;
   await restart({...grant, item_id:third.item_id, created_at:third.created_at, revision:third.revision});
   check("another outstanding run for the same actor blocks admission", (await invoke(status)).other_work && code(await invoke(take)) === "HANDOFF_CONFLICT");
   await call(K.alpha, "board_mark_handoff_unknown", {item_id:other.item_id,request_id:old.request_id});
   await call(K.alpha, "board_release_handoff", {item_id:other.item_id,request_id:old.request_id,stopped_confirmed:true});
   const stopRun = await invoke(take);
+  await setScope("unrelated", "local");
   await pause(true);
   const stopped = await invoke(end,{request_id:stopRun.request_id,generation:stopRun.generation,outcome:"stopped"});
-  check("paused run can durably acknowledge stopping", stopped.changed && stopped.stage === "completed" && stopped.outcome === "stopped");
+  check("scope tightening and pause allow a fenced stopped receipt", stopped.changed && stopped.local_only && stopped.paused &&
+    stopped.stage === "completed" && stopped.outcome === "stopped");
 }
 
 let crashed = null;
