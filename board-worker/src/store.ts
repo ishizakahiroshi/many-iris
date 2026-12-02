@@ -269,7 +269,7 @@ const HANDOFF_COLUMNS = [
   "handoff_versions", "handoff_result_ref", "handoff_result_commit", "handoff_phase", "handoff_phase_at", "handoff_declined_at", "handoff_route_revision", "handoff_verify_via",
 ];
 // Only exact notes from the current, fenced run can change its reported phase.
-const PHASE_NOTE = /^工程：(作業コマンド起動|担当AI起動|調査中|実装中|テスト中|回答待ち|提出前検査中)$/u;
+const PHASE_NOTE = /^工程：(作業コマンド起動|担当AI起動|調査中|実装中|テスト中|回答待ち|提出前検査中|成果検収待ち)$/u;
 /** A finished run's result link and commit, or null when it gave neither. */
 function resultOf(r: Row, prefix: string): { ref: string | null; commit: string | null } | null {
   const ref = r[prefix + "handoff_result_ref"] ?? null;
@@ -1678,14 +1678,7 @@ export class Store {
         ref, commit, itemId,
       );
       const base = text ?? `completed ${request} (${outcome})`;
-      this.sql.exec(
-        `UPDATE board_items SET single_sender_receipt=json_set(single_sender_receipt,
-           '$.completed_at', ?, '$.accepted_at', handoff_accepted_at, '$.outcome', ?, '$.result', ?)
-         WHERE item_id=? AND json_extract(single_sender_receipt,'$.request_id')=?
-           AND json_extract(single_sender_receipt,'$.generation')=?
-           AND json_extract(single_sender_receipt,'$.to')=?`,
-        now, outcome, text, itemId, request, generation, actor,
-      );
+      this.settleSenderReceipt(itemId, request, generation, actor, outcome, text, now);
       this.insertEvent(itemId, now, actor, "note", commit !== null && !base.includes(commit) ? truncateLine(`${base} (commit ${commit})`) : base, ref);
       // The item's state in the same transaction: the completion lands whole or not at all.
       const item = this.loadItem(itemId);
@@ -1693,6 +1686,18 @@ export class Store {
     });
     const item = this.loadItem(itemId);
     return { ok: true, changed: true, item: restricted && item ? withoutParent(item) : item, handoff: this.loadHandoff(itemId) };
+  }
+
+  private settleSenderReceipt(itemId: string, request: string, generation: number, recipient: string,
+    outcome: string, text: string | null, now: number): void {
+    this.sql.exec(
+      `UPDATE board_items SET single_sender_receipt=json_set(single_sender_receipt,
+         '$.completed_at', ?, '$.accepted_at', handoff_accepted_at, '$.outcome', ?, '$.result', ?)
+       WHERE item_id=? AND json_extract(single_sender_receipt,'$.request_id')=?
+         AND json_extract(single_sender_receipt,'$.generation')=?
+         AND json_extract(single_sender_receipt,'$.to')=?`,
+      now, outcome, text, itemId, request, generation, recipient,
+    );
   }
 
   /** Marks an accepted run `unknown`. Shared by the tool and the page. */
@@ -2262,6 +2267,36 @@ export class Store {
   ownerWrite(actor: string, input: unknown, newId: (day: string | null, prefix?: string) => string, browser = "unknown"): Record<string, unknown> {
     const obj = asObject(input);
     const op = requiredStr(obj, "op");
+    if (op === "review_done") {
+      onlyKeys(obj, ["op", "item_id", "request_id", "generation", "expected_revision", "evidence", "stopped_confirmed"]);
+      const { itemId, request, generation } = this.fenced(obj);
+      const evidence = requiredStr(obj, "evidence").trim();
+      if (!validLine(evidence, 1500, true) || !evidence || obj.stopped_confirmed !== true || !nonNegativeInteger(obj.expected_revision))
+        throw invalid("Review needs the observed revision, confirmation that the worker stopped, and a description of the checked evidence");
+      return this.tx(() => {
+        const item = this.loadItem(itemId);
+        if (!item) throw new BoardError("NOT_FOUND", "No such item");
+        const handoff = this.loadHandoff(itemId);
+        if (item.kind !== "task" || this.statusOnlyFor(item.project)) throw new BoardError("FORBIDDEN", "This item does not support artifact review");
+        if (!handoff || handoff.request_id !== request || handoff.generation !== generation)
+          throw new BoardError("HANDOFF_CONFLICT", "The request or its generation has changed");
+        if (item.state === "done" && handoff.state === "completed" && handoff.phase === "検収済み")
+          return { ok: true, changed: false, item, handoff };
+        if (item.revision !== obj.expected_revision) throw new BoardError("REVISION_CONFLICT", "The reviewed item has changed");
+        const held = (item.state === "stopped" && handoff.state === "completed")
+          || (item.state === "waiting" && (handoff.state === "accepted" || handoff.state === "unknown"));
+        if (!held || handoff.phase !== "成果検収待ち")
+          throw new BoardError("HANDOFF_CONFLICT", "The run has not reported an artifact awaiting review");
+        const now = Date.now();
+        this.sql.exec("UPDATE board_items SET handoff_state='completed',handoff_lease_until=NULL,handoff_phase='検収済み',handoff_phase_at=? WHERE item_id=?", now, itemId);
+        if (handoff.state !== "completed") {
+          this.settleSenderReceipt(itemId, request, generation, String(handoff.accepted_by), "done", evidence, now);
+        }
+        this.insertEvent(itemId, now, actor, "note", `成果検収（${request} / ${generation}）：${evidence}`, null);
+        const changed = this.upsertItem(actor, { item_id: itemId, state: "done" }, true);
+        return { ...changed, handoff: this.loadHandoff(itemId) };
+      });
+    }
     // The owner's recovery path from the page, for a run whose outcome is
     // unknown: {op:"mark_unknown", item_id, request_id} quarantines an
     // accepted run whose lease expired; then {op:"release", item_id,

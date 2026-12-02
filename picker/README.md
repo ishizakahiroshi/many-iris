@@ -223,6 +223,17 @@ and one project named by the operator (`PICKER_CORE_PROJECT`). It calls
 uses only the generated fixture and checks the entire receipt before reporting
 success. Choosing this worker does not register a taker or activate AI runs.
 
+### Reviewing held work
+
+When a run reports `成果検収待ち`, open its card in the signed-in owner's board.
+Check the actual artifact or test output, confirm that the worker has exited,
+and use **成果を検収する** to record what you checked. The board checks the
+item revision, request ID and generation and records one completion even on retry.
+An older stopped card can still be closed through the revision-aware owner
+`close` action after inspecting the work. For an older waiting run without
+the fenced review marker, inspect the worker and use the existing owner
+recovery controls according to its actual state.
+
 ### Local fixture capacity
 
 The optional `core-fixture` executor requires Node 22.13+ (node:sqlite), an

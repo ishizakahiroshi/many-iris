@@ -877,6 +877,18 @@ async function main() {
   check("an accepted item cannot be folded either", code(await call(K.alpha, "board_close_item", { item_id: "close2" })) === "FORBIDDEN");
   check("the page cannot fold it while it is run", (await ownerCode({ op: "close", item_id: "close2" })) === "403 FORBIDDEN");
 
+  const legacyFence = { item_id: "close2", request_id: closeReq, generation: (await handoffOf("close2")).generation };
+  await call(K.muse, "board_upsert_item", { ...legacyFence, state: "waiting", waiting_reason: "成果の確認待ち" });
+  const legacyItem = async () => (await call(K.alpha, "board_list", {})).items.find(i => i.item_id === "close2");
+  check("a legacy waiting run cannot be verified from an unscoped hold alone",
+    (await ownerCode({ ...legacyFence, op: "review_done", expected_revision: (await legacyItem()).revision,
+      evidence: "fixture inspected", stopped_confirmed: true })) === "409 HANDOFF_CONFLICT");
+  await call(K.muse, "board_complete_handoff", { ...legacyFence, outcome: "stopped", text: "legacy output" });
+  const legacyStopped = await legacyItem();
+  check("the owner can close a legacy stopped result against its observed revision",
+    legacyStopped.state === "stopped" && (await ownerCode({ op: "close", item_id: "close2", outcome: "done",
+      expected_revision: legacyStopped.revision })) === "200 OK" && (await legacyItem()).state === "done");
+
   // --- the owner's order for "おまかせ" (op order) and who is picking up
   const routeOf = async () => (await (await fetch(`${base}/api/board`, { headers: jar })).json()).route;
   let route = await routeOf();
@@ -1386,6 +1398,9 @@ check("every element the chat page's script looks up is on the page", chatScript
   const fence = { ...quietFence, generation: quietAccepted.handoff?.generation };
   const quietBaseline = (await call(K.alpha, "board_list", {})).items.find(i => i.item_id === quietJob);
   const quietEventsBefore = (await call(K.alpha, "board_list", { since_seq: 0 })).events.filter(e => e.item_id === quietJob).length;
+  check("owner review preserves the status-only report boundary",
+    (await ownerCode({ ...fence, op: "review_done", expected_revision: quietBaseline.revision,
+      evidence: "fixture detail", stopped_confirmed: true })) === "403 FORBIDDEN");
   check("another writer cannot append free text to a restricted card", code(await call(K.alpha, "board_add_event", { item_id: quietJob, kind: "note", text: "fixture detail" })) === "FORBIDDEN");
   check("the status-only taker cannot use a generic write for its report", code(await call(K.muse, "board_upsert_item", { ...fence, title: "fixture detail" })) === "FORBIDDEN");
   check("a stopped status cannot close the card as done", code(await call(K.muse, "board_complete_handoff", { ...fence, outcome: "done", text: "状態：要確認" })) === "FORBIDDEN");
@@ -1707,6 +1722,7 @@ async function testSingleSender() {
   });
   const { item } = await seed("approved-card", "Sum 37 and 58");
   const { item: other } = await seed("other-card", "A separate withdrawal fixture");
+  const { item: reviewItem } = await seed("review-card", "Inspect synthetic artifact");
   const token = "iris-sender-" + key();
   const grant = { actor: "sender-trial", project: item.project, item_id: item.item_id,
     created_at: item.created_at, revision: item.revision, to: "muse-main", token_sha256: sha(token),
@@ -1796,6 +1812,26 @@ async function testSingleSender() {
   const unknown = await call(otherToken, status, {});
   check("unresolved receipt retains the original ID", unknown.stage === "unknown" && unknown.request_id === open.request_id);
   check("unresolved receipt cannot trigger a new submission", code(await call(otherToken, send, {})) === "FORBIDDEN");
+  const reviewToken = "iris-sender-" + key();
+  await restart({ ...grant, to: "muse", item_id: reviewItem.item_id, created_at: reviewItem.created_at,
+    revision: reviewItem.revision, token_sha256: sha(reviewToken) });
+  const sentReview = await call(reviewToken, send, {});
+  const reviewArgs = { item_id: reviewItem.item_id, request_id: sentReview.request_id };
+  const taken = await call(K.muse, "board_accept_handoff", reviewArgs);
+  const reviewFence = { ...reviewArgs, generation: taken.handoff.generation };
+  await call(K.muse, "board_progress_handoff", { ...reviewFence, kind: "note", text: "工程：成果検収待ち" });
+  const waiting = await call(K.muse, "board_upsert_item", { ...reviewFence, state: "waiting", waiting_reason: "artifact" });
+  const evidence = "Confirmed 95 from the synthetic artifact";
+  const acceptReview = await fetch(base + "/api/board/item", { method: "POST", headers: { ...asOwner(), origin: base,
+    "content-type": "application/json" }, body: JSON.stringify({ op: "review_done", ...reviewFence,
+    expected_revision: waiting.item.revision, evidence, stopped_confirmed: true }) });
+  const reviewed = await call(reviewToken, status, {});
+  check("owner review settles the original sender receipt and fences the old worker",
+    acceptReview.ok && reviewed.stage === "completed" && reviewed.request_id === reviewFence.request_id &&
+    reviewed.generation === reviewFence.generation && reviewed.outcome === "done" && reviewed.result === evidence &&
+    reviewed.requested_at <= reviewed.accepted_at && reviewed.accepted_at <= reviewed.completed_at &&
+    code(await call(K.muse, "board_complete_handoff", { ...reviewFence, outcome: "done" })) === "HANDOFF_CONFLICT");
+
 }
 
 let crashed = null;

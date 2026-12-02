@@ -223,7 +223,7 @@ export function runResult(result) {
   if (parsed !== null) {
     if (typeof parsed.summary === "string") text = parsed.summary;
     // Keep an unverified report readable; its claimed PR/commit is not evidence.
-    if (parsed.review_required === true && result?.outcome === "stopped") return { text: boardText(text).trim(), ref: null, commit: null };
+    if (parsed.review_required === true && result?.outcome === "stopped") return { text: boardText(text).trim(), ref: null, commit: null, reviewRequired: true };
     if (boardHttpsUrl(parsed.ref)) ref = parsed.ref;
     if (typeof parsed.commit === "string" && COMMIT.test(parsed.commit)) commit = parsed.commit;
   }
@@ -472,6 +472,16 @@ export async function runPass({ client, config, executor, state, log = () => {},
     completion.text = outcome === "done" ? STATUS_DONE : STATUS_ATTENTION;
   } else {
     const found = runResult(result);
+    if (found.reviewRequired) {
+      try {
+        await client.call("board_progress_handoff", { ...fence, kind: "note", text: "工程：成果検収待ち" });
+      } catch (error) {
+        if (isFenceRefusal(error)) return { kind: "fenced-out", itemId: chosen.itemId };
+        if (error instanceof BoardUnreachable) return { kind: "unreachable", itemId: chosen.itemId };
+        if (!(error instanceof BoardRefusal)) throw error;
+        log(`review phase refused: ${error.code}; reporting the stopped run`);
+      }
+    }
     completion.text = truncate(found.text) || undefined;
     if (found.ref !== null) completion.ref = found.ref;
     if (found.commit !== null) completion.commit = found.commit;

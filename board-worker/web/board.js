@@ -207,6 +207,38 @@ import { mountConfirmations } from './confirmations.js';
     box.append(row);
     return box;
   }
+  function awaitsReview(item) {
+    return item.kind === 'task' && item.handoff?.phase === '成果検収待ち'
+      && ((item.state === 'stopped' && item.handoff.state === 'completed')
+        || (item.state === 'waiting' && ['accepted', 'unknown'].includes(item.handoff.state)));
+  }
+  function reviewControl(item) {
+    const box = el('details', 'board-write');
+    box.append(el('summary', null, '成果を検収する'));
+    const evidence = el('input');
+    evidence.placeholder = '確認したファイル・テスト結果など';
+    evidence.setAttribute('aria-label', '確認した成果');
+    evidence.maxLength = 1500;
+    const stopped = el('input');
+    stopped.type = 'checkbox';
+    const label = el('label');
+    label.append(stopped, ' 担当の作業終了を確認した');
+    const status = el('span', 'board-write-status');
+    status.setAttribute('role', 'status');
+    const button = el('button', 'quiet', '検収して完了にする');
+    button.type = 'button';
+    button.addEventListener('click', async () => {
+      if (!evidence.value.trim() || !stopped.checked) {
+        status.textContent = '成果の確認内容を記入し、担当の作業終了を確認してください。';
+        return;
+      }
+      if (await write({ op: 'review_done', item_id: item.item_id, request_id: item.handoff.request_id,
+        generation: item.handoff.generation, expected_revision: item.revision,
+        evidence: evidence.value.trim(), stopped_confirmed: true }, status, button)) load(true);
+    });
+    box.append(evidence, label, button, status);
+    return box;
+  }
   // Up and down within the pile: the planned work next to this one.
   function orderControl(item) {
     const row = el('div', 'board-order');
@@ -865,16 +897,19 @@ import { mountConfirmations } from './confirmations.js';
       box.append(last);
     }
     if (canWrite && item.kind === 'task' && item.state === 'planned') box.append(orderControl(item));
+    const reviewHeld = awaitsReview(item);
+    if (reviewHeld) box.append(el('p', 'board-wait', '成果の検収待ちです。成果物と担当の作業終了を確認したら「成果を検収する」を開いてください。'));
     if (item.handoff && item.handoff.state === 'accepted') {
       box.append(el('p', 'board-wait', '受けた担当：' + item.handoff.accepted_by + '（' + when(item.handoff.accepted_at) + '、依頼の番号 ' + item.handoff.request_id + '）'));
       if (item.handoff.generation) box.append(el('p', 'board-wait', '実行の世代：' + item.handoff.generation + '　最後の連絡：' + when(item.handoff.heartbeat_at) + '　連絡の期限：' + when(item.handoff.lease_until)));
       if (item.handoff.versions) box.append(versionsLine(item.handoff.versions));
-      if (item.handoff.lease_expired) box.append(el('p', 'board-wait', '連絡の期限を過ぎています。自動では再実行されません。担当の状態を確かめてから「状態不明にする」を押してください。'));
+      if (item.handoff.lease_expired && !reviewHeld) box.append(el('p', 'board-wait', '連絡の期限を過ぎています。自動では再実行されません。担当の状態を確かめてから「状態不明にする」を押してください。'));
     }
     if (item.handoff && item.handoff.state === 'completed' && item.handoff.result) box.append(resultLine(item.handoff.result));
     if (item.handoff && item.handoff.state === 'completed' && item.handoff.versions) box.append(versionsLine(item.handoff.versions));
-    if (item.handoff && item.handoff.state === 'unknown')
+    if (item.handoff && item.handoff.state === 'unknown' && !reviewHeld)
       box.append(el('p', 'board-wait', '状態不明：担当（' + item.handoff.accepted_by + '）の結果が確認できていません。勝手には再実行されません。停止を確認できたら「停止を確認したので戻す」、まだ作業中と確認できたら「まだ作業中なので続ける」を押してください。'));
+    if (canWrite && reviewHeld) box.append(reviewControl(item));
     if (canWrite && item.kind === 'task' && item.handoff && (item.handoff.state === 'unknown' || (item.handoff.state === 'accepted' && item.handoff.lease_expired))) box.append(recoveryControl(item));
     if (canWrite && item.kind === 'task' && (item.handoff ? item.handoff.state === 'requested' : item.state === 'planned')) box.append(handControl(item));
     if (canWrite && item.kind === 'task' && sessionItem.test(item.item_id)) box.append(continueControl(item, peers));
@@ -1275,6 +1310,7 @@ import { mountConfirmations } from './confirmations.js';
       else if (identityWait(h)) turn = { kind: '本人確認待ち', at: h.requested_at, chat: h.identity_reply_via !== 'slack', todo: identityWait(h) };
       else if (h?.state === 'requested' && h.to === 'hold') turn = { kind: '保留', at: h.requested_at, todo: 'おまかせの順番の相手が、だれも拾いませんでした。カードで行き先を選んでください。' };
       else if (h?.requester_declined_at) turn = { kind: '見送り', at: h.requester_declined_at, todo: '担当が受付条件により見送りました。カードで取り下げて、任せ直してください。' };
+      else if (awaitsReview(item)) turn = { kind: '成果検収待ち', at: h.phase_at, todo: '成果物と担当の作業終了を確認し、カードで検収してください。' };
       // Same rule as resume.ts leaseExpired, also between two revisions.
       else if (h?.state === 'unknown' || (h?.state === 'accepted' && (h.lease_expired === true || (Number.isFinite(h.lease_until) && now > h.lease_until))))
         turn = { kind: '状態不明', at: h.lease_until ?? h.heartbeat_at ?? h.requested_at, todo: '担当からの連絡が途絶えました。カードで、止まったか続いているかを選んでください。' };
