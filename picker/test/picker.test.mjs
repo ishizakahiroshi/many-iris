@@ -5,7 +5,7 @@
 //
 //   node test/picker.test.mjs
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -622,6 +622,18 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     check("the take and the answer name the same run", typeof took.attempt === "string" && took.attempt === board.replies[0].attempt);
     check("only the configured projects are asked for and taken", took.item_id === "task1" && took.projects?.join() === "mine" && board.seen[0].args.projects?.join() === "mine");
     check("the kept answer is removed once the board has it", readdirSync(dir).length === 0, readdirSync(dir).join());
+    // The board answers everything else, but this one answer never gets through.
+    turns.push({ item_id: "task2", seq: 42, text: "y", project: "mine" });
+    turns.splice(0, 2);
+    down = true;
+    await runChatPass({ client: board, executor: worker, config });
+    turns.splice(0, 1, { item_id: "task3", seq: 43, text: "z", project: "mine" });
+    check("a recent answer is tried again before other turns", (await runChatPass({ client: board, executor: worker, config })).kind === "nothing" && worker.jobs.length === 2);
+    const old = new Date(Date.now() - 11 * 60 * 1000);
+    utimesSync(join(dir, "state.json.answer"), old, old);
+    await runChatPass({ client: board, executor: worker, config });
+    check("an answer that never gets through is kept aside and the next turn runs", worker.jobs.length === 3 && worker.jobs[2].itemId === "task3" &&
+      JSON.parse(readFileSync(join(dir, "state.json.answer-42"), "utf8")).text === "answer", readdirSync(dir).join());
     rmSync(dir, { recursive: true, force: true });
   }
   {
