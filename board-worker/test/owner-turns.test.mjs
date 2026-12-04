@@ -111,3 +111,69 @@ test('a failed owner review rolls back the handoff, review note and item change 
   assert.equal(write(review).changed, true);
   assert.equal(current().state, 'done');
 });
+
+// --- who may read a turn, and which run may answer it ------------------
+const uuid = (n) => `00000000-0000-4000-8000-00000000000${n}`;
+const refused = (fn) => { try { fn(); return null; } catch (e) { return e.code; } };
+const later = (t, ms) => t.mock.timers.setTime(Date.now() + ms);
+
+test('a conversation of a project that became 手元だけ is not read outside the PC', () => {
+  const { store, write, add, send } = fixture();
+  const item_id = add('sent before the mark');
+  const file = store.attachmentAdd(item_id, 'a'.repeat(32), 'note.txt', 10, 10, 'head').attachment.id;
+  const seq = send(item_id, 'body', { attachments: [file] });
+  assert.equal(store.chatPending(worker).turns.length, 1);
+  write({ op: 'scope', project: 'chat', scope: 'local' });
+  assert.deepEqual(store.chatPending(worker).turns, []);
+  assert.equal(refused(() => store.chatTake(worker, { item_id, seq })), 'FORBIDDEN');
+  assert.equal(refused(() => store.attachmentForWorker(worker, { attachment_id: file })), 'FORBIDDEN');
+  write({ op: 'scope', project: 'chat', scope: 'any' });
+  assert.equal(store.chatTake(worker, { item_id, seq }).turn.text.startsWith('body'), true, 'the turn waited');
+});
+
+test('only the run that took a turn repeats the take and answers it, once', () => {
+  const { store, add, send } = fixture();
+  const item_id = add('two runs');
+  const seq = send(item_id, 'do it');
+  store.chatTake(worker, { item_id, seq, attempt: uuid(1) });
+  assert.equal(store.chatTake(worker, { item_id, seq, attempt: uuid(1) }).turn.seq, seq, 'a lost answer is repeated');
+  assert.equal(refused(() => store.chatTake(worker, { item_id, seq, attempt: uuid(2) })), 'HANDOFF_CONFLICT');
+  assert.equal(refused(() => store.chatTake(worker, { item_id, seq })), 'HANDOFF_CONFLICT');
+  assert.equal(refused(() => store.chatReply(worker, { item_id, seq, text: 'other run', attempt: uuid(2) })), 'HANDOFF_CONFLICT');
+  assert.equal(store.chatReply(worker, { item_id, seq, text: 'done', attempt: uuid(1) }).changed, true);
+  assert.equal(store.chatReply(worker, { item_id, seq, text: 'done', attempt: uuid(1) }).changed, false);
+  assert.deepEqual(store.chatView(item_id).messages.map((m) => m.text), ['do it', 'done']);
+});
+
+test('a turn whose run never answered is not run again, and the owner can go on', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, add, send, pageWait } = fixture();
+  const item_id = add('lost run');
+  const seq = send(item_id, 'do it');
+  store.chatTake(worker, { item_id, seq, attempt: uuid(1) });
+  later(t, 41 * 60 * 1000);
+  assert.deepEqual(store.chatPending(worker).turns, []);
+  assert.equal(refused(() => store.chatTake(worker, { item_id, seq, attempt: uuid(2) })), 'HANDOFF_CONFLICT');
+  assert.equal(pageWait(item_id).kind, 'unknown');
+  const next = send(item_id, 'once more');
+  assert.equal(pageWait(item_id), undefined);
+  // The first run was alive after all: its result is kept, on its own turn.
+  assert.equal(store.chatReply(worker, { item_id, seq, text: 'late', attempt: uuid(1) }).changed, true);
+  assert.deepEqual(store.chatPending(worker).turns.map((x) => x.seq), [next]);
+});
+
+test('turns of other projects do not hide the ones this worker takes', () => {
+  const { store, write, add, send } = fixture();
+  for (let i = 0; i < 20; i++) send(add('other ' + i), 'x');
+  const mine = write({ op: 'add', project: 'mine', title: 'behind them', new_repository: true }).item.item_id;
+  const seq = send(mine, 'y');
+  assert.deepEqual(store.chatPending(worker, { projects: ['mine'] }).turns.map((x) => x.seq), [seq]);
+  const other = store.chatPending(worker).turns[0];
+  assert.equal(refused(() => store.chatTake(worker, { item_id: other.item_id, seq: other.seq, projects: ['mine'] })), 'FORBIDDEN');
+});
+
+test('an upload says how much room the conversation has left', () => {
+  const { store, add } = fixture();
+  const left = store.attachmentAdd(add('files'), 'b'.repeat(32), 'a.txt', 1024, 10, 'head').left;
+  assert.deepEqual(left, { count: 19, bytes: 20 * 1024 * 1024 - 1024 });
+});

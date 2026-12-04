@@ -141,9 +141,10 @@ const SCHEMA = [
 /** Conversations with the server's AI workers ("話す"), kept apart from the
  * events: a message may be far longer than an event (CHAT_TEXT_MAX), and the
  * events keep the Rust board's limits. Owner messages are turns waiting for
- * an answer (status waiting → taken → answered | failed, or context_waiting
- * when the owner must confirm a new turn); agent messages
- * are the answers. Never deleted. */
+ * an answer (status waiting → taken → answered | failed, context_waiting
+ * when the owner must confirm a new turn, or unknown when the run that took it
+ * never answered); agent messages are the answers. Never deleted.
+ * `attempt` names the one run that took a turn: only that run answers it. */
 const CHAT_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS chat_messages(
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -158,7 +159,8 @@ const CHAT_SCHEMA = [
     taken_by TEXT,
     taken_at INTEGER,
     context_confirmed INTEGER NOT NULL DEFAULT 0,
-    owner_reply_marker TEXT
+    owner_reply_marker TEXT,
+    attempt TEXT
   )`,
   `CREATE INDEX IF NOT EXISTS chat_messages_item ON chat_messages(item_id, seq)`,
   `CREATE INDEX IF NOT EXISTS chat_messages_open ON chat_messages(status, to_target)`,
@@ -252,6 +254,12 @@ const MAX_CHAT_MESSAGES = 100000;
 const CHAT_TRANSCRIPT_CHARS = 120000;
 const CHAT_RESULT_LINKS = 10;
 const isChatTarget = (v: unknown): v is string => typeof v === "string" && (CHAT_TARGETS as readonly string[]).includes(v);
+/** The run that takes a turn names itself with a UUID of its own (optional: a person's AI client has none). */
+const chatAttempt = (obj: Record<string, unknown>): string | null => {
+  const attempt = optionalStr(obj, "attempt");
+  if (attempt !== null && !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(attempt)) throw invalid("attempt must be a UUID");
+  return attempt;
+};
 const isServerWorker = (v: unknown): boolean => typeof v === "string" && (SERVER_CHAT_TARGETS as readonly string[]).includes(v);
 
 /** writer_seen is written at most this often per writer, not on every call. */
@@ -388,6 +396,9 @@ export class Store {
     }
     try { this.sql.exec("SELECT owner_reply_marker FROM chat_messages LIMIT 0"); } catch {
       this.sql.exec("ALTER TABLE chat_messages ADD COLUMN owner_reply_marker TEXT");
+    }
+    try { this.sql.exec("SELECT attempt FROM chat_messages LIMIT 0"); } catch {
+      this.sql.exec("ALTER TABLE chat_messages ADD COLUMN attempt TEXT");
     }
     try { this.sql.exec("SELECT browser FROM chat_messages LIMIT 0"); } catch {
       this.sql.exec("ALTER TABLE chat_messages ADD COLUMN browser TEXT");
@@ -775,6 +786,12 @@ export class Store {
   private projectIsLocal(project: string): boolean {
     return this.projectScopes()[project] === "local";
   }
+  /** Every conversation partner runs outside the owner's PC, so nothing of a 手元だけ project's
+   * conversation is handed out, also when the project was marked after the owner sent the message. */
+  private refuseLocalConversation(project: string): void {
+    if (this.projectIsLocal(project))
+      throw new BoardError("FORBIDDEN", `Project ${project} is 手元だけ: its conversation is not read outside the PC`);
+  }
   /** Refuses a destination outside a 手元だけ project's range (owner and hold are not takers, so they stay allowed). */
   private checkScope(project: string, to: string | null): void {
     if (to === null || UNTAKEN_TARGETS.has(to) || isLocalTarget(to) || !this.projectIsLocal(project)) return;
@@ -860,7 +877,10 @@ export class Store {
       if (num(sums.b) + bytes > ATTACHMENT_TOTAL_BYTES) throw new BoardError("BOARD_EVENT_LIMIT", "The attachments of this conversation are full");
       if (num(sums.u) >= ATTACHMENT_MAX_UNSENT) throw new BoardError("BOARD_EVENT_LIMIT", "Too many attachments wait to be sent");
       this.sql.exec("INSERT INTO chat_attachments(att_id,item_id,seq,at,name,bytes,chars,head,mime) VALUES(?,?,NULL,?,?,?,?,?,?)", id, itemId, at, name, bytes, chars, head, mime);
-      return { ok: true, attachment: { id, name, bytes, chars, head, mime, at } };
+      return {
+        ok: true, attachment: { id, name, bytes, chars, head, mime, at },
+        left: { count: ATTACHMENT_MAX_COUNT - num(sums.n) - 1, bytes: ATTACHMENT_TOTAL_BYTES - num(sums.b) - bytes },
+      };
     });
   }
   /** Forget an attachment that was not sent yet (the owner took the card away, or the R2 write failed). */
@@ -892,7 +912,9 @@ export class Store {
     const meta = this.attachmentMeta(requiredStr(obj, "attachment_id"));
     if (!isServerWorker(actor) && !this.talkedTo(meta.item_id, actor))
       throw new BoardError("FORBIDDEN", `${actor} reads only the attachments of the conversations it was talked to in`);
-    this.requireChatAllowed(this.loadItem(meta.item_id)?.project ?? null);
+    const project = this.loadItem(meta.item_id)?.project ?? null;
+    this.requireChatAllowed(project);
+    if (project !== null) this.refuseLocalConversation(project);
     const offset = has(obj, "offset") ? obj.offset : 0;
     const limit = has(obj, "limit") ? obj.limit : READ_MAX_CHARS;
     if (!nonNegativeInteger(offset)) throw invalid("offset must be a non-negative integer");
@@ -946,20 +968,23 @@ export class Store {
    * `owner_wait` says that the conversation waits for the owner, with the same rules as the chat page:
    * "reply" when the newest message asks for the owner's reply, "context" when the owner's newest
    * message was held because earlier conversation would be omitted (one open turn per item, so a
-   * held newest owner message leaves no open turn). Absent when nothing waits for the owner. */
-  chatSummary(): Map<string, { messages: number; open: boolean; last_at: number; owner_wait?: { kind: "reply" | "context"; at: number } }> {
-    const out = new Map<string, { messages: number; open: boolean; last_at: number; owner_wait?: { kind: "reply" | "context"; at: number } }>();
+   * held newest owner message leaves no open turn), "unknown" when the run that took that message
+   * never answered. Absent when nothing waits for the owner. */
+  chatSummary(): Map<string, { messages: number; open: boolean; last_at: number; owner_wait?: { kind: "reply" | "context" | "unknown"; at: number } }> {
+    const out = new Map<string, { messages: number; open: boolean; last_at: number; owner_wait?: { kind: "reply" | "context" | "unknown"; at: number } }>();
     for (const r of this.sql.exec(
       "SELECT item_id,COUNT(*) AS n,SUM(CASE WHEN status IN ('waiting','taken') THEN 1 ELSE 0 END) AS o,MAX(at) AS last_at FROM chat_messages GROUP BY item_id",
     ).toArray() as Row[]) out.set(str(r.item_id), { messages: num(r.n), open: num(r.o) > 0, last_at: num(r.last_at) });
-    // Both statuses stay on old rows, so only the newest (owner) message counts.
+    // These statuses stay on old rows, so only the newest (owner) message counts.
     for (const r of this.sql.exec(
       `SELECT m.item_id,m.status,m.at FROM chat_messages m
-       WHERE m.status IN ('owner_reply_required','context_waiting')
+       WHERE m.status IN ('owner_reply_required','context_waiting','unknown')
          AND m.seq=(SELECT MAX(seq) FROM chat_messages WHERE item_id=m.item_id AND (m.status='owner_reply_required' OR role='owner'))`,
     ).toArray() as Row[]) {
       const summary = out.get(str(r.item_id));
-      if (summary) summary.owner_wait = { kind: r.status === "owner_reply_required" ? "reply" : "context", at: num(r.at) };
+      if (summary) summary.owner_wait = {
+        kind: r.status === "owner_reply_required" ? "reply" : r.status === "unknown" ? "unknown" : "context", at: num(r.at),
+      };
     }
     return out;
   }
@@ -1020,40 +1045,64 @@ export class Store {
       return this.chatView(itemId);
     });
   }
-  /** The `board_chat_pending` tool: turns waiting for this worker, oldest first (and its own turns whose run died). */
-  chatPending(actor: string): Record<string, unknown> {
+  /** The projects a partner limits itself to (its own setting), or null for all. */
+  private chatProjects(obj: Record<string, unknown>): string[] | null {
+    if (!has(obj, "projects")) return null;
+    const projects = obj.projects;
+    if (!Array.isArray(projects) || projects.length < 1 || projects.length > 64 || !projects.every((p) => typeof p === "string" && p.length > 0 && p.length <= 80))
+      throw invalid("projects must be 1 to 64 project names");
+    return projects as string[];
+  }
+  /**
+   * The `board_chat_pending` tool: turns waiting for this worker, oldest first. A turn whose run has
+   * not answered for CHAT_TAKE_MS is not offered again: whether its work was done is not known, so it
+   * becomes `unknown` and the owner decides. An answer that still arrives from that run is kept.
+   */
+  chatPending(actor: string, input: unknown = {}): Record<string, unknown> {
     if (!isChatTarget(actor)) return { ok: true, turns: [] };
     if (this.pauseState().paused) return { ok: true, turns: [], paused: true };
-    const stale = Date.now() - CHAT_TAKE_MS;
+    const projects = this.chatProjects(asObject(input));
+    const local = this.projectScopes();
+    this.sql.exec("UPDATE chat_messages SET status='unknown' WHERE status='taken' AND taken_at<?", Date.now() - CHAT_TAKE_MS);
+    // Filtered before the limit: turns this worker does not take must not hide the ones behind them.
     const turns = (this.sql.exec(
       `SELECT c.seq,c.item_id,c.at,i.project,i.title FROM chat_messages c JOIN board_items i ON i.item_id=c.item_id
-       WHERE c.role='owner' AND c.to_target=? AND (c.status='waiting' OR (c.status='taken' AND c.taken_by=? AND c.taken_at<?))
+       WHERE c.role='owner' AND c.to_target=? AND c.status='waiting'
        AND NOT EXISTS (SELECT 1 FROM status_only_projects p WHERE p.project=i.project)
-       ORDER BY c.seq LIMIT 20`,
-      actor, actor, stale,
-    ).toArray() as Row[]).map((r) => ({ item_id: str(r.item_id), seq: num(r.seq), at: num(r.at), project: str(r.project), title: str(r.title) }));
-    return { ok: true, turns };
+       ORDER BY c.seq`,
+      actor,
+    ).toArray() as Row[])
+      .map((r) => ({ item_id: str(r.item_id), seq: num(r.seq), at: num(r.at), project: str(r.project), title: str(r.title) }))
+      .filter((t) => local[t.project] !== "local" && (projects === null || projects.includes(t.project)))
+      .slice(0, 20);
+    return { ok: true, turns, attempts: true };
   }
   /** The `board_chat_take` tool: take one turn (atomically) and get the conversation so far. */
   chatTake(actor: string, input: unknown, offerTextReplyMarker = false): Record<string, unknown> {
     const obj = asObject(input);
-    onlyKeys(obj, ["item_id", "seq"]);
+    onlyKeys(obj, ["item_id", "seq", "attempt", "projects"]);
     const itemId = requiredStr(obj, "item_id");
     if (!nonNegativeInteger(obj.seq)) throw invalid("seq must be the turn's number");
     const seq = obj.seq as number;
+    const attempt = chatAttempt(obj);
+    const projects = this.chatProjects(obj);
     if (!isChatTarget(actor)) throw new BoardError("FORBIDDEN", "Only the conversation partners answer conversations");
     return this.tx(() => {
       this.refuseWhilePaused();
       const rows = this.sql.exec(
-        "SELECT role,to_target,status,taken_by,context_confirmed FROM chat_messages WHERE seq=? AND item_id=?", seq, itemId,
+        "SELECT role,to_target,status,taken_by,context_confirmed,attempt FROM chat_messages WHERE seq=? AND item_id=?", seq, itemId,
       ).toArray() as Row[];
       if (!rows.length || rows[0].role !== "owner") throw new BoardError("NOT_FOUND", "No such turn");
       const r = rows[0];
       if (r.to_target !== actor) throw new BoardError("FORBIDDEN", `This turn is for ${String(r.to_target)}, not for ${actor}`);
-      const mine = r.status === "taken" && r.taken_by === actor;
+      // A lost answer to a take may be asked for again by the run that took the turn, and by no other run.
+      const mine = r.status === "taken" && r.taken_by === actor && strOrNull(r.attempt ?? null) === attempt;
       if (!(r.status === "waiting" || mine)) throw new BoardError("HANDOFF_CONFLICT", "This turn is not open");
       const item = this.loadItem(itemId) as Item;
       this.requireChatAllowed(item.project);
+      this.refuseLocalConversation(item.project);
+      if (projects !== null && !projects.includes(item.project))
+        throw new BoardError("FORBIDDEN", `Project ${item.project} is not one this worker takes`);
       const handoff = this.loadHandoff(itemId);
       // The conversation so far, oldest first: the work as handed over, what
       // the workers reported on the item, and the messages. The newest
@@ -1065,7 +1114,7 @@ export class Store {
       for (const m of messages) {
         const text = this.withMarkers(m);
         entries.push({ at: m.at as number, who: m.role as string, actor: m.actor as string,
-          text: m.status === "context_waiting" ? `［判断待ちだった発言］${text}` : text, ref: m.ref as string | null });
+          text: m.status === "context_waiting" ? `［判断待ちだった発言］${text}` : m.status === "unknown" ? `［実行されたか不明な発言］${text}` : text, ref: m.ref as string | null });
       }
       entries.sort((a, b) => a.at - b.at);
       let total = 0;
@@ -1082,7 +1131,7 @@ export class Store {
         // Return, rather than throw, so the wait is committed with the refusal.
         return { ok: false, error: { code: "CHAT_CONFIRMATION_REQUIRED", detail: "Earlier conversation was omitted. The owner must confirm a new turn." } };
       }
-      this.sql.exec("UPDATE chat_messages SET status='taken',taken_by=?,taken_at=? WHERE seq=?", actor, Date.now(), seq);
+      this.sql.exec("UPDATE chat_messages SET status='taken',taken_by=?,taken_at=?,attempt=? WHERE seq=?", actor, Date.now(), attempt, seq);
       // Text-only executors can explicitly request a reply without changing
       // the owner's message or guessing intent from punctuation.
       if (offerTextReplyMarker) {
@@ -1117,10 +1166,12 @@ export class Store {
       };
     });
   }
-  /** The `board_chat_reply` tool: answer the turn this worker took. */
+  /** The `board_chat_reply` tool: answer the turn this worker took. The run that named itself at the
+   * take (`attempt`) may send the same answer again after a lost reply: it is written once. */
   chatReply(actor: string, input: unknown): Record<string, unknown> {
     const obj = asObject(input);
-    onlyKeys(obj, ["item_id", "seq", "text", "ref", "failed", "owner_reply_required"]);
+    onlyKeys(obj, ["item_id", "seq", "text", "ref", "failed", "owner_reply_required", "attempt"]);
+    const attempt = chatAttempt(obj);
     const itemId = requiredStr(obj, "item_id");
     this.requireChatAllowed(this.loadItem(itemId)?.project ?? null);
     if (!nonNegativeInteger(obj.seq)) throw invalid("seq must be the turn's number");
@@ -1135,9 +1186,13 @@ export class Store {
       throw invalid("owner_reply_required must be true or false");
     if (obj.owner_reply_required === true && failed) throw invalid("A failed turn cannot request a reply");
     return this.tx(() => {
-      const rows = this.sql.exec("SELECT role,status,taken_by,owner_reply_marker FROM chat_messages WHERE seq=? AND item_id=?", seq, itemId).toArray() as Row[];
+      const rows = this.sql.exec("SELECT role,status,taken_by,owner_reply_marker,attempt FROM chat_messages WHERE seq=? AND item_id=?", seq, itemId).toArray() as Row[];
       if (!rows.length || rows[0].role !== "owner") throw new BoardError("NOT_FOUND", "No such turn");
-      if (rows[0].status !== "taken" || rows[0].taken_by !== actor) throw new BoardError("HANDOFF_CONFLICT", "This worker has not taken this turn");
+      const { status } = rows[0];
+      if (rows[0].taken_by !== actor || strOrNull(rows[0].attempt ?? null) !== attempt)
+        throw new BoardError("HANDOFF_CONFLICT", "This run has not taken this turn");
+      if (attempt !== null && (status === "answered" || status === "failed")) return { ok: true, changed: false, seq };
+      if (status !== "taken" && status !== "unknown") throw new BoardError("HANDOFF_CONFLICT", "This worker has not taken this turn");
       const marker = rows[0].owner_reply_marker;
       const trimmed = text.trimEnd();
       const marked = typeof marker === "string" && trimmed.endsWith("\n" + marker);

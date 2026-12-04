@@ -730,6 +730,7 @@ import { mountConfirmations } from './confirmations.js';
       ? 'Claude Duet が次に Iris を見に来たとき（数時間おき）に拾います。急ぐときは Duet のチャンネルで「Iris を見て」と頼んでください。'
       : talkerLabel(open.to) + ' が 1 分以内に拾います。');
     else if (open && open.status === 'taken') state.textContent = talkerLabel(open.to) + ' が受けました。考えています（' + Math.max(1, Math.round((Date.now() - open.at) / 60000)) + ' 分）。';
+    else if ((data.messages || []).findLast((m) => m.role === 'owner')?.status === 'unknown') state.textContent = '返事が届いていません。実行されたか分からないので、自動ではやり直しません。必要なら送り直してください。';
     else if (identityWait(data.handoff)) state.textContent = identityWait(data.handoff);
     else if (data.handoff?.requester_declined_at) state.textContent = '担当が受付条件により見送りました。取り下げて、許可された依頼元から任せ直してください。';
     else if (data.handoff && ['requested', 'accepted'].includes(data.handoff.state)) state.textContent = '任せた仕事を進めています。終わると、ここに結果が出ます。';
@@ -1307,6 +1308,7 @@ import { mountConfirmations } from './confirmations.js';
       let turn = null;
       if (wait?.kind === 'reply') turn = { kind: '返信待ち', at: wait.at, chat: true, todo: '担当があなたの返信を待っています。会話で返信してください。' };
       else if (wait?.kind === 'context') turn = { kind: '判断待ち', at: wait.at, chat: true, todo: '会話の前半が担当に渡らないため、作業を始めていません。前の会話を確かめ、指示を書いて送り直してください。' };
+      else if (wait?.kind === 'unknown') turn = { kind: '状態不明', at: wait.at, chat: true, todo: '会話の返事が届いていません。実行されたか分からないので、自動ではやり直しません。会話を見て、必要なら送り直してください。' };
       else if (identityWait(h)) turn = { kind: '本人確認待ち', at: h.requested_at, chat: h.identity_reply_via !== 'slack', todo: identityWait(h) };
       else if (h?.state === 'requested' && h.to === 'hold') turn = { kind: '保留', at: h.requested_at, todo: 'おまかせの順番の相手が、だれも拾いませんでした。カードで行き先を選んでください。' };
       else if (h?.requester_declined_at) turn = { kind: '見送り', at: h.requester_declined_at, todo: '担当が受付条件により見送りました。カードで取り下げて、任せ直してください。' };

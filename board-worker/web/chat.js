@@ -61,7 +61,7 @@
   const attachErrors = {
     TOO_LARGE: '1 ファイルは 1 MB までです。',
     CONTENT_TYPE: 'テキストとして送れませんでした。',
-    BOARD_EVENT_LIMIT: 'この会話の添付が上限に達しています。',
+    BOARD_EVENT_LIMIT: 'この会話の添付が上限（20 件・20 MB）に達しています。「＋ 新しいチャット」で始めると、続けて添付できます。',
     FORBIDDEN: 'この会話には添付できません。',
   };
   const limits = () => (shown && shown.attachment_limits) || { max_bytes: 1048576, image_max_bytes: 5242880, per_message: 5 };
@@ -238,6 +238,7 @@
     for (const e of entries) {
       log.append(bubble(e.role, e.who, e.at, e.text, e.ref, e.attachments));
       if (e.status === 'context_waiting') log.append(el('div', 'chat-typing', '判断待ち · 会話の一部が作業役に渡らないため、作業は開始していません。'));
+      if (e.status === 'unknown') log.append(el('div', 'chat-typing', '返事が届いていません。実行されたか分からないので、自動ではやり直しません。必要なら送り直してください。'));
     }
     const open = data.open;
     let wait = '';
@@ -453,7 +454,7 @@
       });
       let answer = null;
       try { answer = await response.json(); } catch { answer = null; }
-      if (response.ok && answer && answer.ok === true) return { ok: true, attachment: answer.attachment };
+      if (response.ok && answer && answer.ok === true) return { ok: true, attachment: answer.attachment, left: answer.left };
       return { ok: false, text: attachErrors[answer && answer.code] || errors[answer && answer.code] || '添付できませんでした。' };
     } catch {
       return { ok: false, text: '接続できません。通信を確かめてください。' };
@@ -483,7 +484,9 @@
       pending.push({ id: a.id, itemId, name: a.name, bytes: a.bytes, chars: a.chars, type: file.type, thumb: file.thumb });
       freshId = a.id;
       renderPending();
-      status.textContent = '';
+      const left = stored.left;
+      const low = left && (left.count < limits().per_message || left.bytes < limits().image_max_bytes);
+      status.textContent = low ? 'この会話に添付できる残り: ' + left.count + ' 件・' + kb(left.bytes) : '';
       return true;
     } finally {
       uploading -= 1;

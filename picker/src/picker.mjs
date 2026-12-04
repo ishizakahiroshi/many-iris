@@ -39,7 +39,8 @@
 // - One run per pass, and a daily cap, bound what an unattended
 //   picker can do before a person looks.
 
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BoardRefusal, BoardUnreachable } from "./board-client.mjs";
 import { takeoverRef } from "./takeover.mjs";
@@ -431,7 +432,16 @@ export async function runPass({ client, config, executor, state, log = () => {},
     timers.clearInterval(timer);
   }
 
-  if (stopReason === "paused") {
+  if (result?.exitConfirmed === false) {
+    // The work may still be going on: it is neither finished nor given back.
+    // The lease lapses into the unknown quarantine, where a person looks.
+    log(`run of ${chosen.itemId} was stopped but its end could not be confirmed; leaving it for a person`);
+    return { kind: "exit-unconfirmed", itemId: chosen.itemId };
+  }
+
+  // Work that had finished before the stop reached it is reported below like
+  // any other: its result is real, and giving it back would run it again.
+  if (stopReason === "paused" && result?.outcome !== "done") {
     // The owner stopped everything: this run is still the current one, so it
     // gives the work back to the pile itself (fenced), and the owner hands it
     // over again after resuming. If the board cannot be told, the lease
@@ -446,7 +456,7 @@ export async function runPass({ client, config, executor, state, log = () => {},
     return { kind: "paused", itemId: chosen.itemId };
   }
 
-  if (stopReason !== null) {
+  if (stopReason !== null && stopReason !== "paused") {
     // Replaced, or the board went away mid-run: the run was aborted
     // and its outcome must not be written over whatever the board
     // holds now. No completion is attempted.
@@ -455,7 +465,8 @@ export async function runPass({ client, config, executor, state, log = () => {},
   }
 
   // Before finishing, prove the fence once more: a heartbeat that is
-  // refused (or unanswered) means this run may no longer complete.
+  // refused (or unanswered) means this run may no longer complete. A stop
+  // (全部止める) in its answer comes after the work: the result is still written.
   try {
     await client.call("board_heartbeat_handoff", fence);
   } catch (error) {
@@ -612,19 +623,95 @@ export function privateTurnDir(base, prefix) {
   }
 }
 
-export async function runChatPass({ client, executor, log = () => {}, attachDir = null, config = {} }) {
+/**
+ * The answer that has not been confirmed by the board yet, in one private file
+ * beside the state file. A lost connection then means sending the answer again,
+ * never running the turn again. There is at most one: a kept answer is sent
+ * before another turn is taken.
+ */
+function answerBox(config) {
+  const path = config.stateFile ? `${config.stateFile}.answer` : null;
+  return {
+    read() {
+      if (path === null) return null;
+      let text;
+      try { text = readFileSync(path, "utf8"); } catch (error) {
+        if (error?.code === "ENOENT") return null;
+        throw error;
+      }
+      return JSON.parse(text);
+    },
+    keep(args) {
+      if (path === null) return;
+      writeFileSync(`${path}.tmp`, JSON.stringify(args), { mode: 0o600 });
+      renameSync(`${path}.tmp`, path);
+    },
+    drop() { if (path !== null) rmSync(path, { force: true }); },
+  };
+}
+
+/** Sends one answer and keeps it until the board has it or refuses it. */
+async function sendAnswer({ client, args, box, log }) {
+  const where = `chat turn ${args.seq} on ${args.item_id}`;
+  let answer = args;
+  for (;;) {
+    box.keep(answer);
+    try {
+      await client.call("board_chat_reply", answer);
+      box.drop();
+      log(`answered ${where} (${answer.failed ? "failed" : "done"})`);
+      return { kind: "chatted", itemId: args.item_id, finished: !answer.failed };
+    } catch (error) {
+      if (error instanceof BoardUnreachable) {
+        log(`answer to ${where} may not have reached the board; it is sent again at the next pass`);
+        return { kind: "unreachable", itemId: args.item_id };
+      }
+      if (!(error instanceof BoardRefusal)) throw error;
+      if (error.code === "INVALID" && answer.text !== CHAT_REPLY_REFUSED_TEXT) {
+        // The board checks the form before anything else: the turn is still this
+        // writer's. It is closed as failed with a fixed text.
+        log(`answer to ${where} refused: INVALID; closing the turn as failed`);
+        answer = { item_id: args.item_id, seq: args.seq, text: CHAT_REPLY_REFUSED_TEXT, failed: true, ...(args.attempt ? { attempt: args.attempt } : {}) };
+        continue;
+      }
+      box.drop();
+      log(`answer to ${where} refused: ${error.code}`);
+      return { kind: "chat-refused", itemId: args.item_id, code: error.code };
+    }
+  }
+}
+
+/** What the owner sees when 全部止める ended the answer to their message. */
+export const CHAT_STOPPED_TEXT = "[停止] 「全部止める」で、返事の途中で止めました。続けるときは、再開してからもう一度送ってください";
+
+export async function runChatPass({ client, executor, log = () => {}, attachDir = null, config = {}, timers = globalThis }) {
+  const box = answerBox(config);
+  const kept = box.read();
+  if (kept !== null) return sendAnswer({ client, args: kept, box, log });
+  const projects = config.projects?.length > 0 ? config.projects : null;
+  const filter = projects === null ? {} : { projects };
   let pending;
   try {
-    pending = await client.call("board_chat_pending", {});
+    pending = await client.call("board_chat_pending", filter);
   } catch (error) {
     if (error instanceof BoardUnreachable || error instanceof BoardRefusal) return { kind: "nothing" };
     throw error;
   }
-  const turn = Array.isArray(pending?.turns) ? pending.turns.find(t => !statusOnlyFor(t.project, config)) : undefined;
+  const turn = Array.isArray(pending?.turns)
+    ? pending.turns.find((t) => !statusOnlyFor(t.project, config) && (projects === null || projects.includes(t.project))) : undefined;
   if (!turn || typeof turn.item_id !== "string" || !Number.isSafeInteger(turn.seq)) return { kind: "nothing" };
+  // An older board does not know attempts and refuses the extra fields.
+  const attempt = pending.attempts === true ? randomUUID() : null;
+  const takeArgs = { item_id: turn.item_id, seq: turn.seq, ...(attempt ? { attempt, ...filter } : {}) };
   let taken;
   try {
-    taken = await client.call("board_chat_take", { item_id: turn.item_id, seq: turn.seq });
+    try {
+      taken = await client.call("board_chat_take", takeArgs);
+    } catch (error) {
+      // The take may have landed. Nothing has run yet, and only this run can repeat it.
+      if (!(error instanceof BoardUnreachable) || attempt === null) throw error;
+      taken = await client.call("board_chat_take", takeArgs);
+    }
   } catch (error) {
     if (error instanceof BoardRefusal) {
       log(`chat turn ${turn.seq} on ${turn.item_id} refused: ${error.code}`);
@@ -652,6 +739,11 @@ export async function runChatPass({ client, executor, log = () => {}, attachDir 
   const wantFiles = Boolean(attachDir && sent.length && typeof client.readAttachment === "function");
   let turnDir = null;
   let result;
+  // 全部止める also ends the answer being written: the board says so when it is asked for turns.
+  const abort = new AbortController();
+  const watch = config.heartbeatMs > 0 ? timers.setInterval(() => {
+    client.call("board_chat_pending", {}).then((answer) => { if (answer?.paused === true) abort.abort(); }, () => {});
+  }, config.heartbeatMs) : null;
   try {
     if (wantFiles) {
       turnDir = privateTurnDir(attachDir, `${turn.item_id.replace(/[^A-Za-z0-9_-]/g, "_")}-${turn.seq}`);
@@ -663,49 +755,24 @@ export async function runChatPass({ client, executor, log = () => {}, attachDir 
         log(`attachment folder ${attachDir} is a link, not a folder, or not this user's; chat turn ${turn.seq} gets no files`);
       }
     }
-    result = await executor.run(job, { progress: async () => {} });
+    result = await executor.run(job, { signal: abort.signal, progress: async () => {} });
   } catch (error) {
     result = { outcome: "stopped", text: `[失敗] executor failed: ${error instanceof Error ? error.message : String(error)}` };
   } finally {
+    if (watch !== null) timers.clearInterval(watch);
     if (turnDir) rmSync(turnDir, { recursive: true, force: true });
   }
-  const answer = chatAnswer(result);
+  if (result?.exitConfirmed === false) {
+    // The worker may still be at it: the turn is neither answered nor offered again.
+    log(`chat turn ${turn.seq} on ${turn.item_id} was stopped but its end could not be confirmed; leaving it for the owner`);
+    return { kind: "exit-unconfirmed", itemId: turn.item_id };
+  }
+  const stopped = abort.signal.aborted && result?.outcome !== "done";
+  const answer = stopped ? { reply: CHAT_STOPPED_TEXT, failed: true } : chatAnswer(result);
   const args = { item_id: turn.item_id, seq: turn.seq, text: answer.reply };
+  if (attempt) args.attempt = attempt;
   if (answer.ref) args.ref = answer.ref;
   if (answer.failed) args.failed = true;
   if (answer.owner_reply_required) args.owner_reply_required = true;
-  let replyError = null;
-  try {
-    await client.call("board_chat_reply", args);
-  } catch (error) {
-    replyError = error;
-  }
-  if (replyError instanceof BoardRefusal && replyError.code === "INVALID") {
-    // The board checks the form before anything else: the turn is still this
-    // writer's. It is closed as failed with a fixed text, so the board does
-    // not hand the same turn out again for the worker to run once more.
-    log(`answer to chat turn ${turn.seq} refused: INVALID; closing the turn as failed`);
-    answer.failed = true;
-    replyError = null;
-    try {
-      await client.call("board_chat_reply", { item_id: turn.item_id, seq: turn.seq, text: CHAT_REPLY_REFUSED_TEXT, failed: true });
-    } catch (error) {
-      replyError = error;
-    }
-  }
-  if (replyError !== null) {
-    const error = replyError;
-    if (error instanceof BoardRefusal) {
-      log(`answer to chat turn ${turn.seq} refused: ${error.code}`);
-      return { kind: "chat-refused", itemId: turn.item_id, code: error.code };
-    }
-    if (error instanceof BoardUnreachable) {
-      // The turn stays taken; after a while this writer may take it again.
-      log(`answer to chat turn ${turn.seq} may not have reached the board`);
-      return { kind: "unreachable", itemId: turn.item_id };
-    }
-    throw error;
-  }
-  log(`answered chat turn ${turn.seq} on ${turn.item_id} (${answer.failed ? "failed" : "done"})`);
-  return { kind: "chatted", itemId: turn.item_id, finished: !answer.failed };
+  return sendAnswer({ client, args, box, log });
 }

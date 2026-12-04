@@ -2,7 +2,9 @@
 // piece of work" and "something does the work". An executor gets the
 // job ({ itemId, project, requestId, title }) plus { signal, progress }
 // and resolves { outcome: "done" | "stopped", text } (a command that exited
-// non-zero also gives its last output line as lastLine).
+// non-zero also gives its last output line as lastLine). After a stop, the
+// answer waits until the command has ended; exitConfirmed: false says that it
+// could not be confirmed, so the work may still be going on.
 //
 // The title is the name of the work — data handed over on the board —
 // never instructions to the picker itself. Executors that pass it on
@@ -81,33 +83,39 @@ async function reportPhases(input, progress, signal) {
 // children still end with it (node keeps them in a job that closes with it;
 // seen 2026-11-23), but a worker that is not node would leave its `claude`
 // working, so the whole tree is ended with taskkill.
-export function stopTree(child, { platform = process.platform, run = spawn } = {}) {
+export function stopTree(child, { platform = process.platform, run = spawn, signal = "SIGTERM" } = {}) {
   if (platform === "win32" && child.pid) {
     try {
       const killer = run("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
-      killer.on?.("error", () => child.kill("SIGTERM"));
+      killer.on?.("error", () => child.kill(signal));
       return;
     } catch {
       /* fall back to the plain kill */
     }
   }
-  child.kill("SIGTERM");
+  child.kill(signal);
 }
+
+/** After a stop: how long the command may end by itself, and how long its end is awaited once it is killed. */
+const STOP_GRACE_MS = 10_000;
+const STOP_CONFIRM_MS = 5_000;
 
 export class CommandExecutor {
   /**
-   * @param {{ command: string, args?: string[], cwd?: string, timeoutMs?: number }} opts
+   * @param {{ command: string, args?: string[], cwd?: string, timeoutMs?: number, stopGraceMs?: number, stopConfirmMs?: number }} opts
    * The command is a single executable path from the operator's
    * configuration; it is spawned directly (no shell), the job is
    * given to it as one JSON line on stdin, and its last stdout line
    * (truncated) becomes the reported result text.
    */
-  constructor({ command, args = [], cwd, timeoutMs = 30 * 60 * 1000 }) {
+  constructor({ command, args = [], cwd, timeoutMs = 30 * 60 * 1000, stopGraceMs = STOP_GRACE_MS, stopConfirmMs = STOP_CONFIRM_MS }) {
     if (typeof command !== "string" || command.length === 0) throw new Error("command executor needs a command");
     this.command = command;
     this.args = args;
     this.cwd = cwd;
     this.timeoutMs = timeoutMs;
+    this.stopGraceMs = stopGraceMs;
+    this.stopConfirmMs = stopConfirmMs;
   }
 
   async run(job, { signal, progress } = {}) {
@@ -128,28 +136,33 @@ export class CommandExecutor {
       }
       let output = "";
       let settled = false;
+      let stopText = null;
+      let stopTimer;
       const finish = (value) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        clearTimeout(stopTimer);
         signal?.removeEventListener("abort", onAbort);
         resolve(value);
       };
-      const onAbort = () => {
+      // Asking a command to stop does not end it. The answer is given when its
+      // output has closed (nothing it started still holds it), by force if it
+      // does not end by itself, and says so when the end is not seen.
+      const stop = (text) => {
+        if (settled || stopText !== null) return;
+        stopText = text;
+        clearTimeout(timer);
         stopTree(child);
-        finish({ outcome: "stopped", text: "run aborted (the picker was fenced out or lost the board)" });
+        stopTimer = setTimeout(() => {
+          stopTree(child, { signal: "SIGKILL" });
+          stopTimer = setTimeout(() => {
+            finish({ outcome: "stopped", text: `${text}; its end could not be confirmed`, exitConfirmed: false });
+          }, this.stopConfirmMs);
+        }, this.stopGraceMs);
       };
-      const timer = setTimeout(() => {
-        stopTree(child);
-        finish({ outcome: "stopped", text: `command did not finish within ${Math.round(this.timeoutMs / 1000)}s and was stopped` });
-      }, this.timeoutMs);
-      if (signal) {
-        if (signal.aborted) {
-          onAbort();
-          return;
-        }
-        signal.addEventListener("abort", onAbort, { once: true });
-      }
+      const onAbort = () => stop("run aborted (the picker was fenced out, stopped or lost the board)");
+      const timer = setTimeout(() => stop(`command did not finish within ${Math.round(this.timeoutMs / 1000)}s and was stopped`), this.timeoutMs);
       // Decoded as one stream, so a character split between two reads stays whole.
       child.stdout.setEncoding("utf8");
       child.stdout.on("data", (chunk) => {
@@ -159,13 +172,15 @@ export class CommandExecutor {
       let reported = Promise.resolve();
       if (report) child.once("spawn", () => {
         reported = forwardPhases(child.stdio[3], progress, signal).catch(() => {
-          if (settled) return;
-          stopTree(child);
-          finish({ outcome: "stopped", text: "工程を看板に報告できなかったため停止しました" });
+          stop("工程を看板に報告できなかったため停止しました");
         });
       });
-      child.on("error", (error) => finish({ outcome: "stopped", text: `command failed to run: ${error.message}` }));
+      child.on("error", (error) => {
+        // Also raised when a kill fails: then the command's end is still awaited.
+        if (stopText === null) finish({ outcome: "stopped", text: `command failed to run: ${error.message}` });
+      });
       child.on("close", async (code) => {
+        if (stopText !== null) return finish({ outcome: "stopped", text: stopText });
         await reported;
         const lastLine = output.trim().split("\n").filter((line) => line.trim().length > 0).at(-1) ?? "";
         if (code === 0) finish({ outcome: "done", text: lastLine || "command finished without output" });
@@ -174,6 +189,8 @@ export class CommandExecutor {
       });
       child.stdin.on("error", () => {});
       child.stdin.end(`${JSON.stringify(job)}\n`);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (signal?.aborted) onAbort();
     });
   }
 }
