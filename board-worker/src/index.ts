@@ -26,7 +26,7 @@ import { ConfirmationInbox } from "./confirmations";
 import { Improvements } from "./improvement";
 import improvementHtml from "../web/improvements.html";
 import { authenticate } from "./keys";
-import { handle, type ToolPolicy } from "./mcp";
+import { handle, writesOwnCards, type ToolPolicy } from "./mcp";
 import { interactiveConfig, interactivePrincipal } from "./interactive";
 import { isInteractiveTarget, MUSE_MAIN, MUSE_SIBLINGS } from "./route";
 import { SCOPE, authorize } from "./oauth";
@@ -188,7 +188,9 @@ export class BoardStore extends DurableObject<Env> {
     const result = guarded(() => {
       switch (tool) {
         case "board_upsert_item":
-          return this.store.upsertItem(actor, args);
+          if (policy !== "restricted") return this.store.upsertItem(actor, args);
+          if (!writesOwnCards(actor)) return { ok: false, error: { code: "FORBIDDEN", detail: "Operation unavailable" } };
+          return this.store.upsertOwnCard(actor, args);
         case "board_add_event":
           return this.store.addEvent(actor, args);
         case "board_close_item":
@@ -613,7 +615,7 @@ const mcpHandler = {
     const stub = boardStub(env);
     const source = typeof props?.confirmationSource === "string" ? props.confirmationSource : null;
     const configured = policy === "trusted" && props?.writerKey !== true && !!configuredHandoff(env.BOARD_CONFIGURED_HANDOFF, actor);
-    const result = await handle(body.value, (tool, args) => stub.run(tool, actor, args, policy, source), policy, configured);
+    const result = await handle(body.value, (tool, args) => stub.run(tool, actor, args, policy, source), policy, configured, actor);
     if (result === null) return respond(202, null, "text/plain");
     return json(result.status, result.body);
   },

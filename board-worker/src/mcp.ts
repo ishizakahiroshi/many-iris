@@ -1,6 +1,7 @@
 // MCP over plain HTTP POST (JSON responses, no sessions, no streaming).
 // Accepts the usual `initialize` handshake used by today's clients and the
 // per-request `_meta` form the Rust board speaks; the tools are the same.
+import { MUSE_MAIN } from "./route.ts";
 import { HANDOFF_TARGETS, KINDS, STATES, WRITER_EVENT_KINDS } from "./rules";
 
 /** Newest first. */
@@ -327,16 +328,22 @@ function argumentsMatchSchema(definition: Json, args: Json): boolean {
   });
 }
 
-function toolsFor(policy: ToolPolicy, configured: boolean): Json[] {
+/** Restricted takers that may also create and update their own cards
+ * (store.upsertOwnCard keeps the writes to those). */
+export function writesOwnCards(actor: string): boolean {
+  return actor === MUSE_MAIN;
+}
+
+function toolsFor(policy: ToolPolicy, configured: boolean, actor: string): Json[] {
   if (policy === "single-sender") return senderTools;
   if (policy === "interactive") return interactiveTools;
-  if (policy === "restricted") return TOOLS.filter(t => RESTRICTED_TOOLS.has(t.name as string));
+  if (policy === "restricted") return TOOLS.filter(t => RESTRICTED_TOOLS.has(t.name as string) || (t.name === "board_upsert_item" && writesOwnCards(actor)));
   return configured ? [...TOOLS, configuredTool] : TOOLS;
 }
 
 /** Handles one JSON-RPC message. Returns `null` for a notification (the HTTP
  * layer answers 202 with no body), otherwise the HTTP status and body. */
-export async function handle(request: unknown, run: ToolRunner, policy: ToolPolicy = "trusted", configured = false): Promise<{ status: number; body: Json } | null> {
+export async function handle(request: unknown, run: ToolRunner, policy: ToolPolicy = "trusted", configured = false, actor = ""): Promise<{ status: number; body: Json } | null> {
   if (request === null || typeof request !== "object" || Array.isArray(request))
     return { status: 400, body: errorResponse(null, -32600, "Invalid JSON-RPC request") };
   const r = request as Json;
@@ -364,7 +371,7 @@ export async function handle(request: unknown, run: ToolRunner, policy: ToolPoli
         capabilities: { tools: { listChanged: false } },
         serverInfo: SERVER_INFO,
         instructions: policy === "single-sender" ? "Send the owner-approved card once. If the reply is lost, read board_configured_handoff_status." : policy === "interactive" ? "Use board_my_work to see your identity and available cards. Claim only the card the user chose with that response's new_attempt_id. Keep it in this conversation and reuse it for run updates. A changed:false reply is a retry, not a new start." : policy === "restricted"
-          ? "Use board_my_work for your assigned work. If paused or empty, do not start. Accept a requested item with its item_id and request_id; use the returned generation with board_heartbeat_handoff, board_progress_handoff and board_complete_handoff."
+          ? "Use board_my_work for your assigned work. If paused or empty, do not start. Accept a requested item with its item_id and request_id; use the returned generation with board_heartbeat_handoff, board_progress_handoff and board_complete_handoff." + (writesOwnCards(actor) ? ` board_upsert_item creates and updates your own cards only; their item_id starts with ${actor}/.` : "")
           : "Many Iris board. Read with board_list. Work you take with board_accept_handoff is reported with the fenced tools (board_progress_handoff, board_complete_handoff); plain writes with board_upsert_item and board_add_event stay for everything else (board_close_item folds an item to done or stopped), and for your own writes on an item you are running they must carry the run's request_id and generation. Your name on the board comes from your key.",
       });
     }
@@ -374,10 +381,10 @@ export async function handle(request: unknown, run: ToolRunner, policy: ToolPoli
       return ok({});
     case "tools/list":
       if ("cursor" in p) return { status: 200, body: errorResponse(r.id, -32602, "Pagination cursor is not supported") };
-      return ok({ tools: toolsFor(policy, configured) });
+      return ok({ tools: toolsFor(policy, configured, actor) });
     case "tools/call": {
       const name = p.name;
-      const definition = toolsFor(policy, configured).find(t => t.name === name);
+      const definition = toolsFor(policy, configured, actor).find(t => t.name === name);
       if (typeof name !== "string" || definition === undefined)
         return { status: 200, body: errorResponse(r.id, -32602, "Unknown or invalid tool") };
       const args = p.arguments === undefined ? {} : p.arguments;

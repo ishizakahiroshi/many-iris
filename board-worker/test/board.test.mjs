@@ -1271,6 +1271,22 @@ check("every element the chat page's script looks up is on the page", chatScript
     check(`${actor} cannot list the full board`, (await call(token, "board_list", {})).rpcError !== undefined);
     check(`take back from ${actor}`, (await ownerCode({ op: "take_back", item_id: "stop1" })) === "200 OK");
   }
+  const own = { item_id: "muse-main/note-1", project: "demo", kind: "task", title: "Own card", state: "planned" };
+  const toolNames = async (token) => (await rpc(token, "tools/list")).body.result.tools.map((t) => t.name);
+  check("only the personal connector is offered card writes", (await toolNames(mainKey)).includes("board_upsert_item") &&
+    !(await toolNames(siblingKeys.get("muse-dev"))).includes("board_upsert_item"));
+  check("a sibling cannot write a card", (await call(siblingKeys.get("muse-dev"), "board_upsert_item", { ...own, item_id: `muse-dev/x` })).rpcError !== undefined);
+  check("it creates its own card", (await call(mainKey, "board_upsert_item", own)).item?.updated_by === "muse-main");
+  check("it updates its own card", (await call(mainKey, "board_upsert_item", { item_id: own.item_id, title: "Renamed" })).item?.title === "Renamed");
+  check("an id outside its name is refused", code(await call(mainKey, "board_upsert_item", { ...own, item_id: "free-id" })) === "FORBIDDEN");
+  check("another writer's card is refused", code(await call(mainKey, "board_upsert_item", { item_id: "stop1", title: "x" })) === "FORBIDDEN");
+  await call(K.alpha, "board_upsert_item", { ...own, item_id: "muse-main/planted" });
+  check("a card someone else made under its name is refused", code(await call(mainKey, "board_upsert_item", { item_id: "muse-main/planted", title: "x" })) === "FORBIDDEN");
+  check("hanging under another's card is refused", code(await call(mainKey, "board_upsert_item", { item_id: own.item_id, parent_id: "stop1" })) === "FORBIDDEN");
+  check("the owner can hand the new card on", (await ownerCode({ op: "hand", item_id: own.item_id, to: "dots" })) === "200 OK");
+  check("a card handed to someone else cannot be rewritten", code(await call(mainKey, "board_upsert_item", { item_id: own.item_id, title: "swapped" })) === "FORBIDDEN");
+  await ownerPost({ op: "take_back", item_id: own.item_id });
+  check("it can fold its own card once taken back", (await call(mainKey, "board_upsert_item", { item_id: own.item_id, state: "done" })).item?.state === "done");
   await ownerPost({ op: "hand", item_id: "stop1", to: "muse-main" });
   const personalItem = (await call(mainKey, "board_my_work", {})).items[0];
   const personalRequest = { item_id: personalItem.item_id, request_id: personalItem.handoff.request_id };

@@ -59,6 +59,9 @@ const SESSION_ITEM = /^session\/\d+(?:\/\d+)?$/;
 const handedText = (request: string, to: string | null) => (to === null ? `handed over ${request}` : `handed over ${request} to ${to}`);
 
 const SCHEMA = [
+  // Who created a card through the own-cards permission (upsertOwnCard).
+  // updated_by cannot say this: it changes with every later writer.
+  `CREATE TABLE IF NOT EXISTS card_owners(item_id TEXT PRIMARY KEY, actor TEXT NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS interactive_claims(
     item_id TEXT PRIMARY KEY, request_id TEXT NOT NULL, actor TEXT NOT NULL, attempt_hash TEXT NOT NULL
   )`,
@@ -1334,6 +1337,37 @@ export class Store {
     if (view === null) return;
     const verdict = checkGenericWrite(view, actor, fence);
     if (!verdict.ok) throw new BoardError(verdict.code, verdict.detail);
+  }
+
+  private ownsCard(actor: string, itemId: string): boolean {
+    return this.sql.exec("SELECT 1 FROM card_owners WHERE item_id=? AND actor=?", itemId, actor).toArray().length === 1;
+  }
+
+  /** upsertItem for a taker that may write only the cards it made: ids under
+   * its own name, parents among its own cards, and no rewriting a card whose
+   * request is open with someone else. */
+  upsertOwnCard(actor: string, input: unknown): { ok: boolean; changed: boolean; item: Item } {
+    const obj = asObject(input);
+    const itemId = requiredStr(obj, "item_id");
+    const refuse = (detail: string) => new BoardError("FORBIDDEN", detail);
+    if (!itemId.startsWith(`${actor}/`)) throw refuse(`item_id must start with ${actor}/`);
+    return this.tx(() => {
+      const existing = this.loadItem(itemId);
+      if (existing !== null) {
+        if (!this.ownsCard(actor, itemId)) throw refuse("Only cards you created can be updated");
+        const open = this.loadHandoff(itemId);
+        if (open !== null && ["requested", "accepted", "unknown"].includes(String(open.state)) && open.accepted_by !== actor)
+          throw refuse("A request on this card is open with someone else");
+      }
+      const parent = obj.parent_id;
+      if (typeof parent === "string" && !this.ownsCard(actor, parent)) throw refuse("parent_id must be a card you created");
+      const written = this.upsertItem(actor, input);
+      if (existing === null) this.sql.exec("INSERT INTO card_owners(item_id,actor) VALUES(?,?)", itemId, actor);
+      // A parent someone else attached is theirs: do not hand its id back.
+      const item = written.item.parent_id !== null && !this.ownsCard(actor, written.item.parent_id)
+        ? { ...written.item, parent_id: null } : written.item;
+      return { ...written, item };
+    });
   }
 
   /** Creates or updates one item. `actor` comes from the writer's key.
