@@ -151,6 +151,17 @@ JSON 1 行で標準入力に渡します。題名は作業の「名前（デー�
 - 書き手の鍵・`env_file`・`board.json` は、claude のファイルの道具から読めないようにし
   （Windows では `//c/...` の形で書く）、picker の設定（`PICKER_*`）は claude の環境に渡しません。
 - 続き（takeover）は扱いません。
+- Claude の起動引数を固定版 Core から受け取るには、`LOCAL_WORKER_CLAUDE_PLANNER=core`、
+  `PICKER_CORE_BINARY`（運用者が管理する実行ファイルの絶対パス）、`PICKER_CORE_SHA256`（小文字の SHA-256）を設定します。
+  バイナリとリンク解決先を含む親フォルダには作業者の書き込み権限を与えず、更新は仕事の停止中に行います。
+  起動時には契約の版、課金方式、出力形式、権限モード、認証・接続先に関係する環境変数の名前を渡します。
+  Core モードは直接の API キー課金と競合する接続先・認証指定が環境にあれば、起動前に終了します。
+  `legacy` は従来のホストの経路設定を引き継ぎます。Core を選ぶと、終了時にも固定版を確認し、
+  成否と結果メッセージの種類・形式を照合します。鍵・会話・結果本文・添付・作業パスは Core に渡しません。
+  起動前の照合に失敗すると仕事を開始せず終了します。起動後に実行ファイルが入れ替わった場合は結果を失敗として返します。
+  Core 経由の作業で担当が正常終了しても、成果物と案件固有の検査が照合待ちの間は、看板に「要確認」と報告し、その依頼を停止状態で閉じます。
+  担当の申告文にある PR は結果リンクに採用しません。会話への返答は従来どおりです。
+  作業が止まっているときに `LOCAL_WORKER_CLAUDE_PLANNER=legacy`（初期値）へ戻せます。
 - 止めるのは看板の「全部止める」か `PICKER_STOP_FILE` です。Windows で実行を止めるときは、
   作業役の下のプロセスまで `taskkill /T` で止めます。
 
@@ -182,3 +193,110 @@ npm test   # 単体（フェイク看板）+ 実看板（wrangler dev）での e
 ```
 
 e2e は `../board-worker` の依存（`npm install` 済み）を使います。
+
+### Resource-limited routing
+
+An optional `DISPATCH_CAPACITY` KV binding adds a read-only admission check to
+the normal dispatcher. The trusted receiver supplies the row keyed by
+`JSON.stringify([project, target, request_id])` after evaluating that exact
+handoff. Its value is the v1 object in `src/capacity.ts`. Times are Unix
+milliseconds, both amounts use millionths of the same currency, and remaining
+and required quota must use the same unit. A receiver must enforce capacity
+and cost atomically when taking the job before asserting `hardLimitsEnforced`.
+The receiver must pre-reserve the stated quota, cost and capacity for this
+single request until expiry. Report the allowance allocated to this reservation,
+including its reserved slot. Its stable opaque reservationId is unique on this
+board. Set reserved=true only after committing the allocation. A resource-limited
+board rereads it at acceptance and consumes it once in the same transaction
+that grants the handoff. A missing binding after initialization holds unattended
+work. Human-driven interactive claims and previously accepted runs retain their
+existing flows. Work with insufficient or
+unconfirmed capacity remains pending for the next tick. With the binding the
+dispatcher never starts a cloud session via its prompt-only Devin API call.
+
+To preview without connecting anything, pipe a JSON object with `order`,
+`project`, `request`, `scope` (`local` or `any`), `paused`, `seen` (actor to
+heartbeat timestamp), and `capacity` (actor to snapshot) into
+`node board-worker/scripts/preview-capacity.mjs`.
+
+### Checking a Core candidate without a provider account
+
+With the existing command executor, the optional `workers/core-fixture.mjs`
+worker accepts only the synthetic title `Check the provider contract fixture`
+and one project named by the operator (`PICKER_CORE_PROJECT`). It calls
+`classify-capture --request-stdin` on a trusted local Core binary. Configure
+`PICKER_CORE_BINARY` as an absolute path in an operator-owned directory and
+`PICKER_CORE_SHA256` as the pinned SHA-256 of its reviewed build. The worker
+uses only the generated fixture and checks the entire receipt before reporting
+success. Choosing this worker does not register a taker or activate AI runs.
+
+### Reviewing held work
+
+When a run reports `成果検収待ち`, open its card in the signed-in owner's board.
+Check the actual artifact or test output, confirm that the worker has exited,
+and use **成果を検収する** to record what you checked. The board checks the
+item revision, request ID and generation and records one completion even on retry.
+An older stopped card can still be closed through the revision-aware owner
+`close` action after inspecting the work. For an older waiting run without
+the fenced review marker, inspect the worker and use the existing owner
+recovery controls according to its actual state.
+
+### Local fixture capacity
+
+The optional `core-fixture` executor requires Node 22.13+ (node:sqlite), an
+absolute `PICKER_CAPACITY_DB` in a receiver-owned directory, one authorized
+`PICKER_PROJECTS`, the same `PICKER_CORE_PROJECT`, and the owner-only gate
+with no trusted-requester overrides. Use one database for all processes of a
+receiver. The operator initializes it once, with JSON on stdin to
+`node picker/scripts/fixture-capacity.mjs init /absolute/path/receiver.db`:
+
+```json
+{"project":"example","target":"local-claude","slots":1,"startsPerDay":2,"quotaPerDay":2,"cooldownMs":0}
+```
+
+Set the executor, writer, project, database and reviewed Core binary/digest as
+above before invoking `reserve` with the same path. Its input identifies one
+trusted synthetic job:
+
+```json
+{"project":"example","target":"local-claude","title":"Check the provider contract fixture","requestId":"synthetic-01"}
+```
+
+Reservation and consumption each use BEGIN IMMEDIATE. The fixture uses one
+quota unit, one slot and no provider credits. Limits apply over the last 24h.
+The grant has a five-minute expiry; a repeated request returns the same open
+grant. A trusted transport can deliver its JSON to the board at the previously
+documented key. Publication to a live binding is a separate operation. The
+board returns the consumed ID with a successful new fenced accept. Only that
+receipt can start the fixture on this receiver. The local claim precedes the
+command. A crash or unconfirmed result retains the slot and blocks replay.
+An operator must reconcile that run with the receiver before retiring the
+trial database. Real provider jobs require their own verified cost and
+containment enforcement; this adapter accepts only the fixture.
+
+この無課金fixtureは認証不要のローカル処理。予約行の authenticated はその条件を
+表す。看板の鍵の有効性は看板が受付時に確認する。予約発行はProviderのログインや
+本番の看板認証が通ったことを示さない。受付応答を失った場合、既存受付を読み直すと
+同じ世代と changed=false が返る。消費済み予約IDを再発行せず、実行を始めない。
+
+With the board-worker dependencies installed, the following check starts a
+loopback board with a local reservation namespace and disposable credentials.
+Supply the path and SHA-256 of a separately reviewed Core build. Run from the
+repository root.
+
+```text
+node picker/test/core-fixture-e2e.mjs <absolute-core-binary> <lowercase-sha256>
+node picker/test/core-fixture-e2e.mjs <absolute-fixture-enabled-core> <lowercase-sha256> process
+```
+
+The test sends two owner inputs with the same Issue source through the normal
+improvement API. Their original texts survive review and promotion onto one
+card. A fresh picker leaves that card alone until a writer explicitly requests
+the handoff. The test checks missing receiver capacity, missing board
+authorization and one verified result on the original card and request.
+Replaying the inputs and restarting the picker adds no card, event or run.
+
+The default `capture` mode verifies a recorded response. With a Core built
+with its synthetic runtime feature, `PICKER_CORE_FIXTURE_MODE=process`
+exercises Core's fixed local child process. Both modes require the configured
+binary digest. The board item supplies only the run identity.

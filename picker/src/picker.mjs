@@ -223,6 +223,8 @@ export function runResult(result) {
   const parsed = jsonObject(result?.lastLine) ?? jsonObject(text);
   if (parsed !== null) {
     if (typeof parsed.summary === "string") text = parsed.summary;
+    // Keep an unverified report readable; its claimed PR/commit is not evidence.
+    if (parsed.review_required === true && result?.outcome === "stopped") return { text: boardText(text).trim(), ref: null, commit: null, reviewRequired: true };
     if (boardHttpsUrl(parsed.ref)) ref = parsed.ref;
     if (typeof parsed.commit === "string" && COMMIT.test(parsed.commit)) commit = parsed.commit;
   }
@@ -307,6 +309,7 @@ export async function runPass({ client, config, executor, state, log = () => {},
         held.push(run.itemId);
         continue;
       }
+      if (executor.canAccept && !(await executor.canAccept(run))) continue;
       chosen = run;
       break;
     }
@@ -412,6 +415,13 @@ export async function runPass({ client, config, executor, state, log = () => {},
     await progress(restricted ? STATUS_STARTED : `開始（picker、${config.writer}。任された仕事 ${chosen.requestId} を受けた）`);
     if (!abort.signal.aborted) {
       const job = { itemId: chosen.itemId, project: chosen.project, requestId: chosen.requestId, title: chosen.title };
+      if (accepted.capacity_required === true) {
+        if (!executor.supportsCapacity || typeof accepted.capacity_reservation !== "string") {
+          throw new Error("Receiver reservation missing or unsupported by this executor");
+        }
+        job.reservationId = accepted.capacity_reservation;
+        job.generation = generation;
+      }
       const takeover = await lookUpTakeover(client, job, listed);
       if (takeover !== null) job.takeover = takeover;
       result = await executor.run(job, { signal: abort.signal, progress });
@@ -473,6 +483,16 @@ export async function runPass({ client, config, executor, state, log = () => {},
     completion.text = outcome === "done" ? STATUS_DONE : STATUS_ATTENTION;
   } else {
     const found = runResult(result);
+    if (found.reviewRequired) {
+      try {
+        await client.call("board_progress_handoff", { ...fence, kind: "note", text: "工程：成果検収待ち" });
+      } catch (error) {
+        if (isFenceRefusal(error)) return { kind: "fenced-out", itemId: chosen.itemId };
+        if (error instanceof BoardUnreachable) return { kind: "unreachable", itemId: chosen.itemId };
+        if (!(error instanceof BoardRefusal)) throw error;
+        log(`review phase refused: ${error.code}; reporting the stopped run`);
+      }
+    }
     completion.text = truncate(found.text) || undefined;
     if (found.ref !== null) completion.ref = found.ref;
     if (found.commit !== null) completion.commit = found.commit;

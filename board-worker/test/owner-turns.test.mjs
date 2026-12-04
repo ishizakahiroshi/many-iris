@@ -38,7 +38,7 @@ function fixture() {
   const send = (item_id, text, extra = {}) => write({ op: 'chat_send', item_id, text, to: worker, ...extra }).open.seq;
   // The owner's wait as the board page gets it (pageData → item.chat.owner_wait).
   const pageWait = (item_id) => store.pageData().items.find((i) => i.item_id === item_id)?.chat?.owner_wait;
-  return { store, write, add, send, pageWait };
+  return { db, store, write, add, send, pageWait };
 }
 
 test('a reply that asks for the owner waits until the owner writes again', () => {
@@ -91,6 +91,27 @@ test('a conversation without messages has no chat summary and no wait', () => {
   assert.equal(store.chatSummary().has(item_id), false);
   assert.equal(pageWait(item_id), undefined);
 });
+
+test('a failed owner review rolls back the handoff, review note and item change together', () => {
+  const { db, store, add, write } = fixture();
+  const item_id = add('Review synthetic work');
+  const { request_id } = write({ op: 'hand', item_id, to: worker }).handoff;
+  const { generation } = store.acceptHandoff(worker, { item_id, request_id }).handoff;
+  const fence = { item_id, request_id, generation };
+  store.progressHandoff(worker, { ...fence, kind: 'note', text: '工程：成果検収待ち' });
+  const { item } = store.upsertItem(worker, { ...fence, state: 'waiting', waiting_reason: 'inspect artifact' });
+  const review = { op: 'review_done', ...fence, expected_revision: item.revision, evidence: 'fixture inspected', stopped_confirmed: true };
+  const current = () => store.pageData().items.find(row => row.item_id === item_id);
+  const before = current();
+  db.exec("CREATE TRIGGER fail_review BEFORE UPDATE OF state ON board_items WHEN NEW.state='done' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END");
+  assert.throws(() => write(review), /fixture failure/);
+  assert.deepEqual(current(), before);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM board_events WHERE text LIKE '成果検収（%'").get().n, 0);
+  db.exec('DROP TRIGGER fail_review');
+  assert.equal(write(review).changed, true);
+  assert.equal(current().state, 'done');
+});
+
 // --- who may read a turn, and which run may answer it ------------------
 const uuid = (n) => `00000000-0000-4000-8000-00000000000${n}`;
 const refused = (fn) => { try { fn(); return null; } catch (e) { return e.code; } };

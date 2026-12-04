@@ -94,6 +94,8 @@ export interface Env {
    * not send their work to devin). Unset, only the owner's own requests do
    * (dispatch.ts). */
   DISPATCH_TRUSTED_REQUESTERS?: string;
+  /** Optional read-only receiver capacity snapshots. Missing/stale rows hold work. */
+  DISPATCH_CAPACITY?: KVNamespace;
 }
 
 function pushOwner(env: Env) {
@@ -137,7 +139,7 @@ export class BoardStore extends DurableObject<Env> {
       if (!origin?.startsWith("https://") || !this.pushEnabled()) return;
       this.push.enqueue({ id: kind + ":" + seq, body: "Irisの会話で返信を待っています。", url: conversationURL(origin, item) });
       this.pushPending = true;
-    }, GITHUB_OWNER.test(ciOwner) ? ciOwner : null);
+    }, GITHUB_OWNER.test(ciOwner) ? ciOwner : null, Boolean(env.DISPATCH_CAPACITY));
     this.inbox = new ConfirmationInbox(ctx.storage);
     this.improvements = new Improvements(ctx.storage, this.store, newBacklogId);
     ctx.blockConcurrencyWhile(async () => {
@@ -185,6 +187,15 @@ export class BoardStore extends DurableObject<Env> {
       try { this.store.noteSeen(actor, Date.now()); } catch { /* the call goes on */ }
     }
     if (tool === "board_chat_attachment") return this.readAttachmentTool(actor, args);
+    let reservation: unknown = null;
+    if (tool === "board_accept_handoff" && this.env.DISPATCH_CAPACITY) {
+      const project = this.store.reservationProject(actor, args.item_id, args.request_id);
+      if (project !== null) {
+        try {
+          reservation = await this.env.DISPATCH_CAPACITY.get(JSON.stringify([project, actor, args.request_id]), "json");
+        } catch { /* The transaction refuses new takes without the reserved grant. */ }
+      }
+    }
     const result = guarded(() => {
       switch (tool) {
         case "board_upsert_item":
@@ -213,7 +224,7 @@ export class BoardStore extends DurableObject<Env> {
           return this.store.requestHandoff(actor, { item_id: grant.item_id, to: grant.to }, newBacklogId, grant);
         }
         case "board_accept_handoff":
-          return this.store.acceptHandoff(actor, args, policy === "restricted");
+          return this.store.acceptHandoff(actor, args, policy === "restricted", reservation);
         case "board_route_handoff":
           return this.store.routeForTool(actor, args);
         case "board_take_back_handoff":
@@ -633,6 +644,9 @@ function dispatcherDeps(env: Env): DispatchDeps {
       ? (prompt) => spawnDevinSession((url, init) => fetch(url, init), env.DEVIN_SESSIONS_URL ?? DEVIN_SESSIONS_URL, devinKey, prompt)
       : null,
     trustedRequesters: parseTrustedRequesters(env.DISPATCH_TRUSTED_REQUESTERS),
+    readCapacity: env.DISPATCH_CAPACITY
+      ? (project, target, request) => env.DISPATCH_CAPACITY!.get(JSON.stringify([project, target, request]), "json")
+      : undefined,
   };
 }
 

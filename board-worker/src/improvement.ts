@@ -5,6 +5,15 @@ import type { Store } from "./store";
 const PROJECT = "iris-improvements";
 const CHOICES = ["未判断", "やる", "観測待ち", "凍結", "完了"];
 const ID = /^[a-z0-9-]{1,80}$/;
+// A bare #number has no repository context. Keep it as text.
+function singleIssueRef(body: string): string | null {
+  const refs = new Set<string>();
+  const tokens = /(?:^|[\s([{<「（：])((?:https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:issues|pull)\/[1-9]\d*)(?:#issuecomment-\d+)?|[\w.-]+\/[\w.-]+#[1-9]\d*)(?=$|[\s)\]}>。、）」,;!]|\.(?:\s|$))/gi;
+  for (const match of body.matchAll(tokens)) {
+    refs.add(match[1].replace(/#issuecomment-\d+$/i, "").toLowerCase());
+  }
+  return refs.size === 1 ? [...refs][0] : null;
+}
 type Row = { id: string; title: string; body: string; source: string; rev: number; result_rev: number; result: string; choice: string; reason: string; changed: number; models: number; imported: number };
 function line(value: unknown, max: number, optional = false): string {
   if (typeof value !== "string" || value.length > max || (!optional && !value.trim())) throw invalid("Invalid review text");
@@ -26,6 +35,12 @@ function readClosure(value:unknown, source:string):Closure {
 }
 export class Improvements {
   constructor(private storage: DurableObjectStorage, private board: Store, private newId: (day: string | null, prefix?: string) => string) {}
+  private cardsForRoot(root: string) {
+    const prefix = "improve/"+root+"-r";
+    return this.storage.sql.exec<{id:string,state:string|null,handoff_state:string|null,request_id:string|null,generation:number|null}>(
+      "SELECT c.id,b.state,b.handoff_state,b.handoff_request AS request_id,b.handoff_generation AS generation FROM improvement_cards c LEFT JOIN board_items b ON b.item_id=c.id WHERE c.id >= ? AND c.id < ? ORDER BY c.id",
+      prefix+"0",prefix+":").toArray().filter(row => /^[1-9]\d*$/.test(row.id.slice(prefix.length)));
+  }
   init() {
     this.storage.sql.exec(`CREATE TABLE IF NOT EXISTS improvement_inputs(id TEXT PRIMARY KEY,title TEXT NOT NULL,body TEXT NOT NULL,source TEXT NOT NULL,rev INTEGER NOT NULL,result_rev INTEGER NOT NULL DEFAULT 0,result TEXT NOT NULL DEFAULT '',choice TEXT NOT NULL DEFAULT '未判断',reason TEXT NOT NULL DEFAULT '',changed INTEGER NOT NULL,models INTEGER NOT NULL DEFAULT 0,imported INTEGER NOT NULL DEFAULT 0,entry TEXT NOT NULL DEFAULT '')`);
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_status(slot INTEGER PRIMARY KEY,payload TEXT NOT NULL)");
@@ -40,6 +55,32 @@ export class Improvements {
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_pilot(slot INTEGER PRIMARY KEY,expires INTEGER NOT NULL,granted_by TEXT NOT NULL)");
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_pairs(day TEXT NOT NULL,actor TEXT NOT NULL,input TEXT NOT NULL,card TEXT NOT NULL,PRIMARY KEY(day,actor),UNIQUE(input,actor))");
     this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_cards(id TEXT PRIMARY KEY)");
+    this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_threads(input TEXT PRIMARY KEY, root TEXT NOT NULL, received INTEGER NOT NULL, entry TEXT NOT NULL, original_source TEXT NOT NULL, original_title TEXT NOT NULL, original_body TEXT NOT NULL, cited TEXT)");
+    this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_card_notes(input TEXT NOT NULL, rev INTEGER NOT NULL, card TEXT NOT NULL, PRIMARY KEY(input,rev))");
+    this.storage.sql.exec("CREATE INDEX IF NOT EXISTS improvement_input_by_source ON improvement_inputs(source COLLATE NOCASE)");
+    const migrated = this.storage.sql.exec("SELECT name FROM sqlite_master WHERE type='table' AND name='improvement_pending_refs'").toArray().length;
+    this.storage.transactionSync(() => {
+      this.storage.sql.exec("CREATE TABLE IF NOT EXISTS improvement_pending_refs(input TEXT PRIMARY KEY, ref TEXT NOT NULL)");
+      if (!migrated) {
+        const receipts = this.storage.sql.exec<{input:string,original_body:string}>("SELECT input,original_body FROM improvement_threads WHERE input=root AND cited IS NULL AND original_source='' AND entry<>'VPS · GitHub'").toArray();
+        for (const receipt of receipts) {
+          const ref = singleIssueRef(receipt.original_body);
+          if (ref) this.storage.sql.exec("INSERT INTO improvement_pending_refs VALUES(?,?)",receipt.input,ref);
+        }
+      }
+    });
+  }
+  private matchingInput(ref: string, exclude: string): {root:string, cited:string|null} | null {
+    const short = /^([\w.-]+\/[\w.-]+)#([1-9]\d*)$/i.exec(ref);
+    const issues = short ? "https://github.com/"+short[1]+"/issues/"+short[2] : ref;
+    const pulls = short ? "https://github.com/"+short[1]+"/pull/"+short[2] : ref;
+    const matches = this.storage.sql.exec<{id:string,root:string}>("SELECT i.id,COALESCE(t.root,i.id) AS root FROM improvement_inputs i LEFT JOIN improvement_threads t ON t.input=i.id WHERE i.source COLLATE NOCASE IN (?,?) AND i.id<>?",issues,pulls,exclude).toArray();
+    const root = matches[0]?.root;
+    if (!root || root === exclude || matches.some(row=>row.root!==root)) return null;
+    // A linked child can cite a different Issue from its parent. Keep the
+    // original source-bearing receipt for a citation when it can be identified.
+    const cited = matches.length === 1 ? matches[0].id : matches.find(row=>row.id===root)?.id ?? null;
+    return {root,cited};
   }
   private pairReports() {
     return this.storage.sql.exec<{actor:string,input:string,card:string,day:string}>("SELECT actor,input,card,day FROM improvement_pairs ORDER BY day DESC LIMIT 14").toArray().map(row=>{
@@ -81,6 +122,15 @@ export class Improvements {
         const last = stored ? JSON.parse(stored.payload) as {at:number,count:number,failedAt:number} : {at:0,count:0,failedAt:0};
         let next = {...last, failedAt:now};
         if (args.outcome==="ok") {
+          if (!this.board.pauseState().paused) {
+            for (const row of sql.exec<{input:string,ref:string}>("SELECT input,ref FROM improvement_pending_refs").toArray()) {
+              const cited = this.matchingInput(row.ref, row.input)?.cited;
+              if (cited) {
+                sql.exec("UPDATE improvement_threads SET cited=? WHERE input=? AND cited IS NULL",cited,row.input);
+                sql.exec("DELETE FROM improvement_pending_refs WHERE input=?",row.input);
+              }
+            }
+          }
           const actionable = sql.exec<{payload:string}>("SELECT c.payload FROM improvement_inputs i JOIN improvement_closures c ON c.id=i.id WHERE i.choice='やる'").toArray();
           next = {at:now, count:actionable.filter(row=>(JSON.parse(row.payload) as Closure).kind==="missing").length, failedAt:0};
         }
@@ -124,7 +174,10 @@ export class Improvements {
       if (!ID.test(id)) throw invalid("Invalid id");
       const old = sql.exec<Row>("SELECT * FROM improvement_inputs WHERE id=?",id).toArray()[0];
       if (!agent && args.op === "history") {
-        return {ok:true,versions:sql.exec("SELECT rev,title,body FROM improvement_versions WHERE id=? ORDER BY rev DESC LIMIT 10",id).toArray(),items:sql.exec("SELECT rev,choice,reason,at FROM improvement_decisions WHERE id=? ORDER BY seq DESC LIMIT 50",id).toArray()};
+        const receipt=sql.exec("SELECT root,received,entry,original_source,original_title,original_body,cited FROM improvement_threads WHERE input=?",id).toArray()[0] ?? null;
+        // Only promoted work in this thread. A citation is never a handoff.
+        const work = old ? this.cardsForRoot(String(receipt?.root ?? id)) : [];
+        return {ok:true,receipt,work,versions:sql.exec("SELECT rev,title,body FROM improvement_versions WHERE id=? ORDER BY rev DESC LIMIT 10",id).toArray(),items:sql.exec("SELECT rev,choice,reason,at FROM improvement_decisions WHERE id=? ORDER BY seq DESC LIMIT 50",id).toArray()};
       }
       const discover = agent && args.op === "discover";
       if (args.op === "submit" || discover) {
@@ -133,6 +186,26 @@ export class Improvements {
         const title=line(args.title,160), body=line(args.body,5000), source=line(args.source,500,true);
         if (source && !/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:issues\/\d+|pull\/\d+|commit\/[0-9a-f]{40})$/.test(source)) throw invalid("Expected a GitHub source link");
         const unchanged = Boolean(old && old.title===title && old.body===body && old.source===source);
+        // A link in prose is evidence. An explicit source field identifies the work.
+        const relatedInput=args.related_input;
+        const ref = !agent && !old && relatedInput === undefined && !source ? singleIssueRef(body) : null;
+        const cited = ref ? this.matchingInput(ref,id)?.cited ?? null : null;
+        let thread=id;
+        if (!agent && !old && relatedInput === undefined && /\/(?:issues|pull)\/[1-9]\d*$/.test(source)) {
+          thread=this.matchingInput(source,id)?.root ?? id;
+        }
+        if (relatedInput !== undefined) {
+          if (agent) throw invalid("Only the owner can relate inputs");
+          const related = line(relatedInput,80);
+          if (related === id || !sql.exec("SELECT 1 FROM improvement_inputs WHERE id=?",related).toArray().length)
+            throw invalid("Unknown related input");
+          const root = sql.exec<{root:string}>("SELECT root FROM improvement_threads WHERE input=?",related).toArray()[0]?.root ?? related;
+          if (old) {
+            if (sql.exec<{root:string}>("SELECT root FROM improvement_threads WHERE input=?",id).toArray()[0]?.root !== root)
+              throw invalid("Input already belongs to another thread");
+          }
+          thread=root;
+        }
         const closure = discover && args.state==="closed" && args.closure!=null ? readClosure(args.closure,source) : null;
         if (discover) {
           if (!/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(issues|pull)\/\d+$/.test(source)) throw invalid("Invalid GitHub item");
@@ -164,6 +237,8 @@ export class Improvements {
         if (old && !unchanged) sql.exec("UPDATE improvement_inputs SET title=?,body=?,source=?,rev=rev+1,models=0,imported=?,changed=? WHERE id=?",title,body,source,Number(discover),now,id);
         else if (!old) sql.exec("INSERT INTO improvement_inputs(id,title,body,source,rev,changed,imported) VALUES(?,?,?,?,1,?,?)",id,title,body,source,now,Number(discover));
         const entry = agent ? "VPS · GitHub" : String(args.browserFamily ?? "その他")+" · "+(args.voice===true ? "音声入力" : "テキスト入力");
+        if (!old) sql.exec("INSERT INTO improvement_threads VALUES(?,?,?,?,?,?,?,?)",id,thread,now,entry,source,title,body,cited);
+        if (ref && !cited) sql.exec("INSERT INTO improvement_pending_refs VALUES(?,?)",id,ref);
         const deployed=typeof args.deployedGit==="string" && /^[0-9a-f]{40}$/.test(args.deployedGit) && !agent ? " · 本番 "+args.deployedGit.slice(0,8) : "";
         sql.exec("UPDATE improvement_inputs SET entry=? WHERE id=?",entry+deployed,id);
         const rev = (old?.rev ?? 0) + (unchanged ? 0 : 1);
@@ -220,17 +295,41 @@ export class Improvements {
         return {ok:true};
       }
       if (!agent && args.op === "card") {
+        if (this.board.pauseState().paused) throw invalid("Board paused");
         if (old.choice!=="やる") throw invalid("Select actionable first");
         const stored = sql.exec<{payload:string}>("SELECT payload FROM improvement_closures WHERE id=?",id).toArray()[0];
         const closure:Closure|null = stored ? JSON.parse(stored.payload) : null;
         if (old.result_rev!==old.rev && !closure) throw invalid("Review is not ready");
         const evidence=closure ? [closure.reason,closure.evidence,...closure.targets].join("\n") : old.result;
-        const card="improve/"+id+"-r"+old.rev;
-        if (sql.exec("SELECT id FROM improvement_cards WHERE id=?",card).toArray().length) return {ok:true,id:card};
-        const created=this.board.upsertItem("page:owner",{item_id:card,kind:"task",state:"planned",project:PROJECT,title:old.title,...(old.source ? {source_ref:old.source}:{}),expected_revision:0});
-        this.board.addEvent("page:owner",{item_id:card,kind:"note",text:old.body.slice(0,550)+"\n\n"+evidence.slice(0,1250)+"\n\n判断："+old.choice+" "+old.reason.slice(0,130)});
-        sql.exec("INSERT INTO improvement_cards VALUES(?)",card);
-        return {ok:true,id:created.item.item_id};
+        const root = sql.exec<{root:string}>("SELECT root FROM improvement_threads WHERE input=?",id).toArray()[0]?.root ?? id;
+        const parent = root === id ? old : sql.exec<Row>("SELECT * FROM improvement_inputs WHERE id=?",root).one();
+        if (parent.choice !== "やる") throw invalid("Related input is not actionable");
+        // Look up cards from earlier versions too. A legacy ambiguity needs reconciliation.
+        const existing = this.cardsForRoot(root);
+        if (existing.length > 1 || (existing.length && !existing[0].state)) throw invalid("Review existing cards");
+        const card = existing[0]?.id ?? "improve/"+root+"-r"+parent.rev;
+        if (existing.length === 0) {
+          if (root !== id && parent.result_rev !== parent.rev &&
+              !sql.exec("SELECT 1 FROM improvement_closures WHERE id=?",root).toArray().length) throw invalid("Parent review is not ready");
+          this.board.upsertItem("page:owner",{item_id:card,kind:"task",state:"planned",project:PROJECT,title:parent.title,...(parent.source ? {source_ref:parent.source}:{}),expected_revision:0});
+          sql.exec("INSERT INTO improvement_cards VALUES(?)",card);
+          if (root !== id) {
+            this.board.addEvent("page:owner",{item_id:card,kind:"note",text:"受付 "+root+" v"+parent.rev+"\n"+parent.body.slice(0,1100)+"\n"+parent.reason.slice(0,500)});
+            sql.exec("INSERT INTO improvement_card_notes VALUES(?,?,?)",root,parent.rev,card);
+          }
+        } else if (existing[0].handoff_state === "unknown") {
+          return {ok:true,id:card,state:"unknown",changed:false};
+        } else if (existing[0].state === "done" || existing[0].state === "stopped") {
+          return {ok:true,id:card,state:existing[0].state,changed:false};
+        }
+        if (sql.exec("SELECT 1 FROM improvement_card_notes WHERE input=? AND rev=?",id,old.rev).toArray().length)
+          return {ok:true,id:card,changed:false};
+        // An original, pre-migration promotion already wrote its note.
+        if (!(existing.length && card === "improve/"+id+"-r"+old.rev)) {
+          this.board.addEvent("page:owner",{item_id:card,kind:"note",text:"受付 "+id+" v"+old.rev+"\n"+old.body.slice(0,530)+"\n\n"+evidence.slice(0,1150)+"\n\n判断："+old.choice+" "+old.reason.slice(0,130)});
+        }
+        sql.exec("INSERT INTO improvement_card_notes VALUES(?,?,?)",id,old.rev,card);
+        return {ok:true,id:card,changed:true};
       }
       throw invalid("Unknown review operation");
     });

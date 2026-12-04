@@ -825,6 +825,13 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   check("no completion is attempted after a refused heartbeat", board.callsOf("board_complete_handoff").length === 0);
 }
 
+{
+  const board = new FakeBoard([item()]);
+  const result = await runPass({client:board,config:baseConfig,state:state(),executor:{
+    canAccept:async()=>false, run:async()=>{throw Error("unreserved job was executed");}
+  }});
+  check("a receiver without a local reservation does not take the job", result.kind === "nothing" && board.callsOf("board_accept_handoff").length === 0);
+}
 console.log(`picker.test: ${passed} passed, ${failures.length} failed`);
 for (const failure of failures) console.log(`  FAIL ${failure}`);
 process.exitCode = failures.length === 0 ? 0 : 1;

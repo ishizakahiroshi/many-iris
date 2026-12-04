@@ -11,15 +11,16 @@ registerHooks({ resolve(specifier, context, next) {
   return next(specifier, context);
 } });
 const { Store, DEFAULT_LIMITS } = await import('../src/store.ts');
+const { Improvements } = await import('../src/improvement.ts');
 const { latestSlot, nextSlot, parseRepeat, slotLabel, slotDay } = await import('../src/routine.ts');
 
 const owner = 'page:owner';
 const MIN = 60000;
-function fixture() {
+function fixture(capacityRequired = false) {
   const db = new DatabaseSync(':memory:');
   let n = 0;
   let depth = 0;
-  const store = new Store({
+  const storage = {
     sql: { exec(sql, ...args) {
       const stmt = db.prepare(sql);
       const rows = stmt.columns().length ? stmt.all(...args) : (stmt.run(...args), []);
@@ -32,7 +33,8 @@ function fixture() {
       catch (e) { db.exec('ROLLBACK TO ' + id); db.exec('RELEASE ' + id); throw e; }
       finally { --depth; }
     },
-  }, DEFAULT_LIMITS, null, [], new Map());
+  };
+  const store = new Store(storage, DEFAULT_LIMITS, null, [], new Map(), undefined, null, capacityRequired);
   store.init();
   const newId = (day, prefix) => (prefix || 'backlog/') + (day ?? 'x') + '-' + String(++n).padStart(8, '0');
   const write = (obj) => store.ownerWrite(owner, obj, newId);
@@ -42,8 +44,32 @@ function fixture() {
   const notes = (item) => store.list('demo', 0, 1000, false).events.filter((e) => e.item_id === item && e.kind === 'note').map((e) => e.text);
   const page = (item) => store.pageData().items.find((i) => i.item_id === item);
   const run = (now) => store.runRoutines(owner, newId, now);
-  return { store, write, children, notes, page, run };
+  return { store, storage, write, children, notes, page, run };
 }
+
+test('grouping keeps old source receipts and leaves unknown work untouched', () => {
+  const {storage, store} = fixture();
+  const inbox = new Improvements(storage,store,()=>{throw Error('unexpected handoff')});
+  inbox.init();
+  const id='memo-'+crypto.randomUUID();
+  const memo={op:'submit',id,rev:0,title:'Original',body:'First request',source:'https://github.com/example/demo/issues/1'};
+  inbox.run(false,memo);
+  inbox.run(false,{...memo,rev:1,body:'Correction',source:'https://github.com/example/demo/issues/2'});
+  const {receipt}=inbox.run(false,{op:'history',id});
+  assert.equal(receipt.original_source,memo.source);
+  assert.equal(receipt.original_body,memo.body);
+  inbox.run(true,{op:'result',id,rev:2,text:'checked'});
+  inbox.run(false,{op:'decide',id,rev:2,previousChoice:'未判断',previousReason:'',choice:'やる',reason:'reviewed'});
+  storage.sql.exec('INSERT INTO improvement_cards VALUES(?)','improve/'+id+'-r1-extra-r1');
+  const promotion={op:'card',id,rev:2};
+  const card=inbox.run(false,promotion).id;
+  assert.equal(card,'improve/'+id+'-r2');
+  storage.sql.exec("UPDATE board_items SET handoff_state='unknown' WHERE item_id=?",card);
+  const count=()=>storage.sql.exec('SELECT count(*) AS n FROM board_events WHERE item_id=?',card).one().n;
+  const previous=count();
+  assert.deepEqual(inbox.run(false,promotion),{ok:true,id:card,state:'unknown',changed:false});
+  assert.equal(count(),previous);
+});
 // Every day at one time: the next slot is at most a day away, whatever the clock says.
 const everyDay = (time) => ({ days: [0, 1, 2, 3, 4, 5, 6], time });
 
@@ -177,4 +203,56 @@ test('the page refuses a destination without a repeat, and a repeat for a new re
   assert.throws(() => write({ op: 'add', project: 'demo2', title: 'x', repeat: everyDay('09:00'), new_repository: true }), { code: 'INVALID' });
   assert.throws(() => write({ op: 'add', project: 'demo', title: 'x', repeat: everyDay('09:00'), to: 'nobody' }), { code: 'INVALID' });
   assert.throws(() => write({ op: 'routine', item_id: 'backlog/none', paused: true }), { code: 'NOT_FOUND' });
+});
+
+test('automatic handoffs consume a committed receiver reservation in the acceptance transaction', () => {
+  const {store, write} = fixture(true);
+  const actor = 'vps-claude';
+  const hand = (to) => {
+    const item_id = write({op: 'add', project: 'demo', title: 'fixture'}).item.item_id;
+    const {handoff} = write({op: 'hand', item_id, to});
+    return {item_id, request_id: handoff.request_id};
+  };
+  const current = Date.now();
+  const proof = (request, expiresAt = current + 60000) => ({version: 1, project: 'demo', request, target: actor,
+    reserved: true, reservationId: 'capacity_fixture_01', observedAt: current, expiresAt, cooldownUntil: 0,
+    authorized: true, authenticated: true, capable: true, accepting: true, hardLimitsEnforced: true,
+    slotsRemaining: 1, startsRemainingToday: 1, quotaRemaining: 1, quotaRequired: 1, budgetRemainingMicros: 0, maxCostMicros: 0});
+  const waiting = hand(null);
+  assert.throws(() => store.acceptHandoff(actor, waiting, false, proof(waiting.request_id)), {code: 'FORBIDDEN'});
+  const one = hand(actor);
+  assert.equal(store.reservationProject(actor, one.item_id, one.request_id), 'demo');
+  for (const invalid of [null, proof(one.request_id, current), proof(waiting.request_id), {...proof(one.request_id), reserved: false}]) {
+    assert.throws(() => store.acceptHandoff(actor, one, false, invalid), {code: 'FORBIDDEN'});
+  }
+  const accepted = store.acceptHandoff(actor, one, false, proof(one.request_id));
+  assert.equal(accepted.handoff.accepted_by, actor);
+  assert.equal(accepted.capacity_required, true);
+  assert.equal(accepted.capacity_reservation, proof(one.request_id).reservationId);
+  const repeated = store.acceptHandoff(actor, one, false, null);
+  assert.equal(repeated.changed, false, 'idempotent retry after loss of the answer');
+  assert.equal(repeated.handoff.generation, accepted.handoff.generation);
+  assert.equal(repeated.capacity_reservation, null, 'a readback can never start another receiver command');
+  const two = hand(actor);
+  assert.throws(() => store.acceptHandoff(actor, two, false, proof(two.request_id)), {code: 'HANDOFF_CONFLICT'});
+});
+test('receiver reservation and board acceptance bind the same request, actor, grant and generation', async () => {
+  const {initializeCapacity, reserve, take, settle, fixtureTitle} = await import('../../picker/src/fixture-capacity.mjs');
+  const db = new DatabaseSync(':memory:');
+  try {
+    const {store,write} = fixture(true);
+    const target = 'local-claude';
+    const item = write({op:'add', project:'demo', title:fixtureTitle}).item.item_id;
+    const requestId = write({op:'hand', item_id:item, to:target}).handoff.request_id;
+    initializeCapacity(db,{project:'demo', target, slots:1, startsPerDay:1, quotaPerDay:1, cooldownMs:0});
+    const job = {project:'demo', target, requestId, title:fixtureTitle};
+    const grant = reserve(db,job);
+    const answer = store.acceptHandoff(target,{item_id:item,request_id:requestId},false,grant);
+    const run = {...job, reservationId:answer.capacity_reservation, generation:answer.handoff.generation};
+    assert.ok(answer.capacity_required);
+    assert.equal(take(db,run),true);
+    assert.equal(take(db,run),false);
+    assert.equal(settle(db,run,true),true);
+    assert.equal(reserve(db,{...job,requestId:'another'}),null);
+  } finally { db.close(); }
 });
