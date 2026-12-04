@@ -38,7 +38,7 @@ function fixture() {
   const send = (item_id, text, extra = {}) => write({ op: 'chat_send', item_id, text, to: worker, ...extra }).open.seq;
   // The owner's wait as the board page gets it (pageData → item.chat.owner_wait).
   const pageWait = (item_id) => store.pageData().items.find((i) => i.item_id === item_id)?.chat?.owner_wait;
-  return { store, add, send, pageWait };
+  return { store, write, add, send, pageWait };
 }
 
 test('a reply that asks for the owner waits until the owner writes again', () => {
