@@ -40,7 +40,7 @@
 //   picker can do before a person looks.
 
 import { randomUUID } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BoardRefusal, BoardUnreachable } from "./board-client.mjs";
 import { takeoverRef } from "./takeover.mjs";
@@ -627,15 +627,23 @@ function answerBox(config) {
       renameSync(`${path}.tmp`, path);
     },
     drop() { if (path !== null) rmSync(path, { force: true }); },
+    /** Puts an answer that has not gone through for a while in a file of its own; false while it is recent. */
+    setAside(seq) {
+      if (Date.now() - statSync(path).mtimeMs < ANSWER_RETRY_MS) return false;
+      renameSync(path, `${path}-${seq}`);
+      return true;
+    },
   };
 }
 
-/** Sends one answer and keeps it until the board has it or refuses it. */
+/** How long one answer is sent again while the board answers everything else. */
+const ANSWER_RETRY_MS = 10 * 60 * 1000;
+
+/** Sends one kept answer, and drops it once the board has it or refuses it. */
 async function sendAnswer({ client, args, box, log }) {
   const where = `chat turn ${args.seq} on ${args.item_id}`;
   let answer = args;
   for (;;) {
-    box.keep(answer);
     try {
       await client.call("board_chat_reply", answer);
       box.drop();
@@ -652,6 +660,7 @@ async function sendAnswer({ client, args, box, log }) {
         // writer's. It is closed as failed with a fixed text.
         log(`answer to ${where} refused: INVALID; closing the turn as failed`);
         answer = { item_id: args.item_id, seq: args.seq, text: CHAT_REPLY_REFUSED_TEXT, failed: true, ...(args.attempt ? { attempt: args.attempt } : {}) };
+        box.keep(answer);
         continue;
       }
       box.drop();
@@ -667,7 +676,10 @@ export const CHAT_STOPPED_TEXT = "[停止] 「全部止める」で、返事の�
 export async function runChatPass({ client, executor, log = () => {}, attachDir = null, config = {}, timers = globalThis }) {
   const box = answerBox(config);
   const kept = box.read();
-  if (kept !== null) return sendAnswer({ client, args: kept, box, log });
+  if (kept !== null) {
+    const sent = await sendAnswer({ client, args: kept, box, log });
+    if (sent.kind !== "unreachable") return sent;
+  }
   const projects = config.projects?.length > 0 ? config.projects : null;
   const filter = projects === null ? {} : { projects };
   let pending;
@@ -676,6 +688,12 @@ export async function runChatPass({ client, executor, log = () => {}, attachDir 
   } catch (error) {
     if (error instanceof BoardUnreachable || error instanceof BoardRefusal) return { kind: "nothing" };
     throw error;
+  }
+  // The board is there, but this one answer does not get through (something on the way
+  // refuses its text, say): it must not hold up everything after it.
+  if (kept !== null) {
+    if (!box.setAside(kept.seq)) return { kind: "nothing" };
+    log(`answer to chat turn ${kept.seq} on ${kept.item_id} does not get through; it stays in a file beside the state file`);
   }
   const turn = Array.isArray(pending?.turns)
     ? pending.turns.find((t) => !statusOnlyFor(t.project, config) && (projects === null || projects.includes(t.project))) : undefined;
@@ -754,5 +772,6 @@ export async function runChatPass({ client, executor, log = () => {}, attachDir 
   if (answer.ref) args.ref = answer.ref;
   if (answer.failed) args.failed = true;
   if (answer.owner_reply_required) args.owner_reply_required = true;
+  box.keep(args);
   return sendAnswer({ client, args, box, log });
 }
