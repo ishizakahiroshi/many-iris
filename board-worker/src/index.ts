@@ -63,6 +63,10 @@ export interface Env {
   BOARD_MUSE_SIBLINGS?: string;
   /** Independent registration for the personal connector. */
   BOARD_MUSE_MAIN?: string;
+  /** "trusted" gives the personal connector the whole board (read, write, hand
+   * over), like the owner's other conversational clients. Any other value, or
+   * none, keeps it to its assigned work and its own cards. */
+  BOARD_MUSE_MAIN_POLICY?: string;
   /** JSON: {"schema_version":1,"status_only":[{"project","actor"}]} — work in these
    * projects may only be taken by the registered actor as its named destination,
    * and its runs report the fixed status words (status-only.ts, #50). */
@@ -895,7 +899,12 @@ function providerFor(origin: string): OAuthProvider<Env> {
       }
       if (!who.ok && who.reason === "unknown" && env.BOARD_MUSE_MAIN) {
         const personal = await authenticate(env.BOARD_MUSE_MAIN, token);
-        if (personal.ok && personal.actor === MUSE_MAIN && personal.policy === "restricted") who = personal;
+        // The key list always reads muse-main as restricted (keys.ts), so no
+        // list can widen it. Only the board's own setting gives this one
+        // connector the whole board; the taker-side gates (picker, dispatcher)
+        // still decide whose requests start unattended work.
+        if (personal.ok && personal.actor === MUSE_MAIN && personal.policy === "restricted")
+          who = env.BOARD_MUSE_MAIN_POLICY === "trusted" ? { ...personal, policy: "trusted" } : personal;
         if (!personal.ok && personal.reason === "disabled") who = personal;
       }
       if (who.ok) return { props: { actor: who.actor, policy: who.policy, writerKey: true, confirmationSource: who.confirmationSource }, audience: resource };

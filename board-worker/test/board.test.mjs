@@ -145,8 +145,10 @@ const interactiveRegistry = { schema_version: 1, project: "dialog-test", writers
 // it. The last section of main() restarts with room for a few more items and a
 // small event limit (`items`, `events`: BOARD_LIMIT_EVENTS). `unsentMs`
 // (BOARD_UNSENT_ATTACHMENT_MS) shortens how long an unsent attachment keeps its
-// place (the restarts only).
-function writeTestEnv(handoff = null, leaseMs = 2000, singleSender = null, { items = null, events = null, unsentMs = null } = {}) {
+// place (the restarts only). `mainPolicy` (BOARD_MUSE_MAIN_POLICY) is the
+// board's setting for the personal connector: "restricted" unless the last
+// restart asks for "trusted".
+function writeTestEnv(handoff = null, leaseMs = 2000, singleSender = null, { items = null, events = null, unsentMs = null, mainPolicy = null } = {}) {
   writeFileSync(join(temp, "test.env"),
     `PUSH_OWNER_EMAIL=${OWNER}\nPUSH_VAPID_JWK='${JSON.stringify(generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({format:"jwk"}))}'\n` +
     `IRIS_REVIEW_KEY_HASH=${sha(reviewKey)}\n` +
@@ -156,7 +158,10 @@ function writeTestEnv(handoff = null, leaseMs = 2000, singleSender = null, { ite
     `BOARD_SENDER_PATH=${senderPath}\nBOARD_SENDER_AUD=${senderAudience}\nBOARD_SENDER_CLIENT=${senderClient}\n` +
     `BOARD_INTERACTIVE_CLAIM='${JSON.stringify(interactiveRegistry)}'\nBOARD_CONFIGURED_HANDOFF='${JSON.stringify(handoff)}'\nBOARD_WRITERS='${JSON.stringify(writers)}'\nBOARD_STATUS_ONLY='${JSON.stringify(statusOnly)}'\nBOARD_POLL_INTERVALS='{"muse":600}'\nBOARD_CI_OWNER=ishizakahiroshi\nACCESS_TEAM_DOMAIN=${team}\nACCESS_AUD=${AUD}\nBOARD_OWNERS=other@example.com, ${OWNER.toUpperCase()}\nBOARD_LIMIT_ITEMS=${items ?? (handoff ? 48 : 36)}\nBOARD_LEASE_MS=${leaseMs}\nBOARD_PUBLIC_ORIGIN=${base}\n` +
     (events === null ? "" : `BOARD_LIMIT_EVENTS=${events}\n`) +
-    (unsentMs === null ? "" : `BOARD_UNSENT_ATTACHMENT_MS=${unsentMs}\n`));
+    (unsentMs === null ? "" : `BOARD_UNSENT_ATTACHMENT_MS=${unsentMs}\n`) +
+    // Always written: wrangler.toml sets this var for the deployed board, and
+    // `wrangler dev` would otherwise pick that value up here.
+    `BOARD_MUSE_MAIN_POLICY=${mainPolicy ?? "restricted"}\n`);
 }
 // Native client acceptance is opt-in. Both MCP registrations point at this local Worker.
 async function testNativeCodex() {
@@ -1619,6 +1624,32 @@ check("every element the chat page's script looks up is on the page", chatScript
   check("the refused completion and release left the run as it was", resAfter?.handoff?.state === "accepted" && resAfter?.state === "in_progress",
     JSON.stringify({ state: resAfter?.state, handoff: resAfter?.handoff?.state }));
   check("nothing was written past the limit", (await eventCount()) === eventLimit - 1);
+
+  // --- the personal connector with the whole board (BOARD_MUSE_MAIN_POLICY=trusted).
+  // Its key and its key list are the same as above; only the board's setting changes.
+  const beforeFull = (await call(K.alpha, "board_list", { since_seq: 999999999 })).counts;
+  stop();
+  writeTestEnv(null, 2000, null, { items: beforeFull.items + 4, mainPolicy: "trusted" });
+  await new Promise((r) => setTimeout(r, 1500));
+  await start();
+  const fullTools = await toolNames(mainKey);
+  check("with the setting, the personal connector is offered every writer's tools",
+    ["board_list", "board_request_handoff", "board_request_status", "board_take_back_handoff", "board_add_event"].every((t) => fullTools.includes(t)), fullTools.join(","));
+  check("with the setting, it reads the full board", (await call(mainKey, "board_list", { since_seq: 999999999 })).counts?.items === beforeFull.items);
+  check("with the setting, it writes a card outside its own name",
+    (await call(mainKey, "board_upsert_item", { item_id: "full-1", project: "demo", kind: "task", title: "Free id", state: "planned" })).item?.updated_by === "muse-main");
+  check("with the setting, it rewrites a card another writer made",
+    (await call(mainKey, "board_upsert_item", { item_id: "muse-main/planted", title: "Renamed by main" })).item?.title === "Renamed by main");
+  const fullHand = await call(mainKey, "board_request_handoff", { item_id: "full-1", to: "dots" });
+  check("with the setting, it hands work over under its own name",
+    fullHand.handoff?.to === "dots" && fullHand.handoff?.requested_by === "muse-main", JSON.stringify(fullHand));
+  const fullStatus = await call(mainKey, "board_request_status", { item_id: "full-1" });
+  check("with the setting, it reads where its request is",
+    fullStatus.lifecycle?.stage === "requested" && fullStatus.request_id === fullHand.handoff?.request_id, JSON.stringify(fullStatus));
+  check("with the setting, it withdraws its request", (await call(mainKey, "board_take_back_handoff", { item_id: "full-1" })).ok === true);
+  const siblingTools = await toolNames(siblingKeys.get("muse-dev"));
+  check("the setting does not widen a sibling", !siblingTools.includes("board_list") && !siblingTools.includes("board_upsert_item") &&
+    (await call(siblingKeys.get("muse-dev"), "board_list", {})).rpcError !== undefined);
 }
 
 // 自動テストが落ちたら on the real Worker: the page reserves the routine, and the
