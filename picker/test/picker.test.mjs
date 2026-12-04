@@ -5,7 +5,7 @@
 //
 //   node test/picker.test.mjs
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -597,7 +597,87 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   check("a failed worker's JSON reply is read from its last line", exited.reply === "[失敗] claude -p が終わらなかった" && exited.failed === true, JSON.stringify(exited));
   const early = chatAnswer({ outcome: "stopped", text: `command exited with code 7: ${JSON.stringify({ summary: "[失敗] 案件が無い" })}`, lastLine: JSON.stringify({ summary: "[失敗] 案件が無い" }) });
   check("a worker's early failure line is read as the reply", early.reply === "[失敗] 案件が無い" && early.failed === true, JSON.stringify(early));
+
+  // --- a conversation turn runs once ---------------------------------------
+  {
+    const dir = mkdtempSync(join(tmpdir(), "picker-answer-"));
+    const config = { stateFile: join(dir, "state.json"), projects: ["mine"] };
+    const turns = [{ item_id: "other", seq: 40, text: "x", project: "theirs" }, { item_id: "task1", seq: 41, text: "x", project: "mine" }];
+    const board = new ChatBoard(turns);
+    let down = true;
+    const call = board.call.bind(board);
+    board.call = async (tool, args) => {
+      board.seen = [...(board.seen ?? []), { tool, args }];
+      if (tool === "board_chat_reply" && down) throw new BoardUnreachable("lost");
+      const answer = await call(tool, tool === "board_chat_take" ? { item_id: args.item_id, seq: args.seq } : args);
+      return tool === "board_chat_pending" ? { ...answer, attempts: true } : answer;
+    };
+    const worker = executorOf({ outcome: "done", text: "answer" });
+    check("a lost reply leaves the answer unsent", (await runChatPass({ client: board, executor: worker, config })).kind === "unreachable" && board.replies.length === 0);
+    down = false;
+    const again = await runChatPass({ client: board, executor: worker, config });
+    check("the next pass sends the kept answer without running the turn again", again.kind === "chatted" && worker.jobs.length === 1 &&
+      board.replies.length === 1 && board.replies[0].text === "answer" && board.replies[0].seq === 41, JSON.stringify(board.replies));
+    const took = board.seen.find((c) => c.tool === "board_chat_take").args;
+    check("the take and the answer name the same run", typeof took.attempt === "string" && took.attempt === board.replies[0].attempt);
+    check("only the configured projects are asked for and taken", took.item_id === "task1" && took.projects?.join() === "mine" && board.seen[0].args.projects?.join() === "mine");
+    check("the kept answer is removed once the board has it", readdirSync(dir).length === 0, readdirSync(dir).join());
+    rmSync(dir, { recursive: true, force: true });
+  }
+  {
+    const stopping = (result) => {
+      const board = new ChatBoard([{ item_id: "task1", seq: 50, text: "x" }]);
+      const call = board.call.bind(board);
+      let asked = 0;
+      board.call = async (tool, args) => (tool === "board_chat_pending" && ++asked > 1 ? { ok: true, turns: [], paused: true } : call(tool, args));
+      const executor = { run: (job, { signal }) => new Promise((resolve) => signal.addEventListener("abort", () => resolve(result))) };
+      return { board, done: runChatPass({ client: board, executor, config: { heartbeatMs: 10 } }) };
+    };
+    const ended = stopping({ outcome: "stopped", text: "x" });
+    await ended.done;
+    check("全部止める ends a running answer and says so", ended.board.replies.length === 1 && ended.board.replies[0].failed === true && ended.board.replies[0].text.startsWith("[停止]"), JSON.stringify(ended.board.replies));
+    const finished = stopping({ outcome: "done", text: "made it" });
+    await finished.done;
+    check("an answer that was finished when the stop came is kept", finished.board.replies[0]?.text === "made it" && finished.board.replies[0].failed !== true);
+    const unsure = stopping({ outcome: "stopped", text: "x", exitConfirmed: false });
+    check("an answer whose worker may still run is left for the owner", (await unsure.done).kind === "exit-unconfirmed" && unsure.board.replies.length === 0);
+  }
 }
+// --- a stop is over when the work has ended ------------------------------
+{
+  const dir = mkdtempSync(join(tmpdir(), "picker-stop-"));
+  const pidFile = join(dir, "pid");
+  // Ignores SIGTERM, as a worker busy with its own child can.
+  const stubborn = new CommandExecutor({ command: process.execPath, stopGraceMs: 300, args: ["-e",
+    `process.on("SIGTERM", () => {}); require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000)`] });
+  const abort = new AbortController();
+  const running = stubborn.run({ title: "x" }, { signal: abort.signal });
+  while (!existsSync(pidFile) || readFileSync(pidFile, "utf8") === "") await wait(20);
+  const pid = Number(readFileSync(pidFile, "utf8"));
+  abort.abort();
+  const result = await running;
+  let alive = true;
+  try { process.kill(pid, 0); } catch { alive = false; }
+  check("a stopped command has ended when the stop is reported", result.outcome === "stopped" && result.exitConfirmed !== false && !alive, JSON.stringify({ result, alive }));
+  rmSync(dir, { recursive: true, force: true });
+}
+{
+  const board = new FakeBoard([item()]);
+  board.onHeartbeat = () => { board.stop = true; };
+  const stuck = { run: (job, { signal }) => new Promise((resolve) => signal.addEventListener("abort", () => resolve({ outcome: "stopped", text: "x", exitConfirmed: false }))) };
+  const outcome = await runPass({ client: board, config: baseConfig, executor: stuck, state: state() });
+  check("work whose end is not confirmed is neither given back nor completed", outcome.kind === "exit-unconfirmed" &&
+    board.callsOf("board_release_handoff").length === 0 && board.callsOf("board_complete_handoff").length === 0, JSON.stringify(outcome));
+}
+{
+  const board = new FakeBoard([item()]);
+  board.onHeartbeat = () => { board.stop = true; };
+  const finished = { run: (job, { signal }) => new Promise((resolve) => signal.addEventListener("abort", () => resolve({ outcome: "done", text: "made it" }))) };
+  const outcome = await runPass({ client: board, config: baseConfig, executor: finished, state: state() });
+  check("work that had finished when the stop came keeps its result", outcome.kind === "ran" && outcome.finished === true &&
+    board.callsOf("board_complete_handoff")[0]?.args.text === "made it" && board.callsOf("board_release_handoff").length === 0, JSON.stringify(outcome));
+}
+
 // --- #46 段 2: 全部止める, the read of one's own work, versions and results
 {
   // A board with board_my_work: the picker reads only that.

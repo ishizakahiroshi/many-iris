@@ -231,7 +231,7 @@ export class BoardStore extends DurableObject<Env> {
         case "board_resolve_dispatch":
           return this.store.resolveDispatch(actor, args);
         case "board_chat_pending":
-          return this.store.chatPending(actor);
+          return this.store.chatPending(actor, args);
         case "board_chat_take":
           return this.store.chatTake(actor, args, this.pushEnabled() && !this.push.paused() && this.push.deviceCount() > 0);
         case "board_chat_reply":
