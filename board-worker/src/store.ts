@@ -261,8 +261,37 @@ const CHAT_RESULT_LINKS = 10;
  * several questions at once, and workers that did not know the board keeps conversations. */
 export const CHAT_GUIDANCE = [
   "Irisの書き方（持ち主への返事）。日本語で書き、1行目に結論を書く。長さは500字を目安にし、細かい経過は聞かれたら出す。質問は1回に1つだけにし、おすすめを先に書く。作業の途中経過や独り言は書かず、最後の答えだけを返す。sandbox・writer key・picker・deny のような仕組みの言葉は使わず、持ち主がする操作の言葉で書く。",
-  "Irisの前提。この会話の発言は消えない（添付だけ30日で消える）。あなたはこの会話から、ほかの担当への依頼を看板に出せない。できないと分かったら、最初の返事の1〜2行でそう書く。持ち主は声で入力することがあり、AIの名前が聞き違えで届く（例: デ ペン・デビン＝Devin、ミューズ＝Muse・MuseDev、ドッツ＝dots、デュエット＝Claude Duet）。",
+  "Irisの前提。この会話の発言は消えない（添付だけ30日で消える）。あなたはこの会話から、ほかの担当への依頼を看板に直接は出せない。できないと分かったら、最初の返事の1〜2行でそう書く。持ち主は声で入力することがあり、AIの名前が聞き違えで届く（例: デ ペン・デビン＝Devin、ミューズ＝Muse・MuseDev、ドッツ＝dots、デュエット＝Claude Duet）。",
+  "Irisの依頼の案。ほかの担当に回すべき仕事なら、返事の最後に次の形で書く（返信の印を付けるときは印の前）。持ち主が画面で1回押すと、同じ案件で看板の依頼になる。宛先は local-claude（持ち主のPCのClaude）・vps-claude・vps-devin・muse-dev・dots のどれか。to= を省くと看板が選ぶ。",
+  "[iris-proposal to=local-claude]",
+  "題名: 依頼の中身を1行・200字以内で",
+  "本文（任意。そのカードのメモに残る）",
+  "[/iris-proposal]",
+  "下書きや、持ち主が手元に渡す文は、ファイルに置かず、この返事の中に ``` で囲んで書く（持ち主は画面でコピーできる）。",
 ].join("\n");
+/** A request a worker proposes for another worker (see CHAT_GUIDANCE), kept on its answer until the owner taps it. */
+export type Proposal = { to: string | null; title: string; body: string; accepted_item?: string; accepted_at?: number };
+/** The proposal's body goes to the new card's note (2,000 characters) with the conversation's address. */
+const PROPOSAL_BODY_MAX = 1700;
+const PROPOSAL_RE = /(?:^|\n)\[iris-proposal(?:[ \t]+to=([A-Za-z0-9._-]+))?\][ \t]*\r?\n([\s\S]*?)\r?\n\[\/iris-proposal\][ \t]*$/;
+/** The proposal at the end of a worker's answer, and the answer without it; null when there is none or it is not valid. */
+export function parseProposal(text: string): { proposal: Proposal; rest: string } | null {
+  const trimmed = text.trimEnd();
+  const m = PROPOSAL_RE.exec(trimmed);
+  if (!m) return null;
+  const to = m[1] ?? null;
+  if (to !== null && !(HANDOFF_TARGETS as readonly string[]).includes(to)) return null;
+  const lines = m[2].split(/\r?\n/);
+  const first = lines.findIndex((l) => l.trim() !== "");
+  if (first === -1) return null;
+  const title = lines[first].trim().replace(/^題名\s*[:：]\s*/, "").replace(/\s+/g, " ").trim();
+  if (!validLine(title, 200, false)) return null;
+  const body = lines.slice(first + 1).join("\n").trim();
+  return {
+    proposal: { to, title, body: body.length > PROPOSAL_BODY_MAX ? body.slice(0, PROPOSAL_BODY_MAX - 1) + "…" : body },
+    rest: trimmed.slice(0, m.index).trimEnd(),
+  };
+}
 const isChatTarget = (v: unknown): v is string => typeof v === "string" && (CHAT_TARGETS as readonly string[]).includes(v);
 /** The run that takes a turn names itself with a UUID of its own (optional: a person's AI client has none). */
 const chatAttempt = (obj: Record<string, unknown>): string | null => {
@@ -402,6 +431,10 @@ export class Store {
     }
     try { this.sql.exec("SELECT browser FROM chat_messages LIMIT 0"); } catch {
       this.sql.exec("ALTER TABLE chat_messages ADD COLUMN browser TEXT");
+    }
+    // A worker's proposal of a request for another worker (JSON, see parseProposal), 2026-12-05.
+    try { this.sql.exec("SELECT proposal FROM chat_messages LIMIT 0"); } catch {
+      this.sql.exec("ALTER TABLE chat_messages ADD COLUMN proposal TEXT");
     }
     // The owner's order of the pile. Added after the first boards were made, so
     // an existing table gets the column here (NULL = not ordered yet). It is not
@@ -839,11 +872,12 @@ export class Store {
   private chatRows(itemId: string): Record<string, unknown>[] {
     const attachments = this.attachmentsBySeq(itemId);
     return (this.sql.exec(
-      "SELECT seq,at,actor,role,to_target,text,ref,status,browser FROM chat_messages WHERE item_id=? ORDER BY seq", itemId,
+      "SELECT seq,at,actor,role,to_target,text,ref,status,browser,proposal FROM chat_messages WHERE item_id=? ORDER BY seq", itemId,
     ).toArray() as Row[]).map((r) => ({
       seq: num(r.seq), at: num(r.at), actor: str(r.actor), role: str(r.role), to: strOrNull(r.to_target ?? null),
       text: str(r.text), ref: strOrNull(r.ref ?? null), status: strOrNull(r.status ?? null),
       ...(r.browser ? { browser: str(r.browser) } : {}),
+      ...(r.proposal ? { proposal: JSON.parse(str(r.proposal)) } : {}),
       attachments: attachments.get(num(r.seq)) ?? [],
     }));
   }
@@ -851,7 +885,9 @@ export class Store {
   private withMarkers(m: Record<string, unknown>): string {
     const list = (m.attachments as Record<string, unknown>[] | undefined) ?? [];
     const marks = list.map((a) => markerText(a as { id: string; name: string; bytes: number; chars: number; head: string; mime: string | null }));
-    return [m.text as string, ...marks].filter((t) => t !== "").join("\n");
+    const p = m.proposal as Proposal | undefined;
+    const proposed = p ? [`［依頼の案］→ ${p.to ?? "おまかせ"}: ${p.title}${p.accepted_item ? `（持ち主が出した: ${p.accepted_item}）` : "（持ち主はまだ出していない）"}`] : [];
+    return [m.text as string, ...marks, ...proposed].filter((t) => t !== "").join("\n");
   }
 
   /** Reserve an uploaded text (the body goes to R2 right after). One conversation holds a bounded number and total size. */
@@ -1216,13 +1252,17 @@ export class Store {
       const marker = rows[0].owner_reply_marker;
       const trimmed = text.trimEnd();
       const marked = typeof marker === "string" && trimmed.endsWith("\n" + marker);
-      const answer = marked ? trimmed.slice(0, -marker.length).trimEnd() : text;
+      const unmarked = marked ? trimmed.slice(0, -marker.length).trimEnd() : text;
+      // A request the worker proposes for another worker leaves the text and waits for the owner's tap.
+      const proposed = failed ? null : parseProposal(unmarked);
+      const answer = proposed ? (proposed.rest || "依頼の案があります。") : unmarked;
       if (!answer.trim()) throw invalid("A reply request needs a question");
       const needsOwner = !failed && (obj.owner_reply_required === true || marked);
       this.sql.exec("UPDATE chat_messages SET status=?,owner_reply_marker=NULL WHERE seq=?", failed ? "failed" : "answered", seq);
       this.sql.exec(
-        "INSERT INTO chat_messages(item_id,at,actor,role,text,ref,status) VALUES(?,?,?,'agent',?,?,?)",
+        "INSERT INTO chat_messages(item_id,at,actor,role,text,ref,status,proposal) VALUES(?,?,?,'agent',?,?,?,?)",
         itemId, Date.now(), actor, answer, ref, needsOwner ? "owner_reply_required" : null,
+        proposed ? JSON.stringify(proposed.proposal) : null,
       );
       this.followConversation(actor, itemId);
       if (needsOwner) this.onOwnerWait?.("reply", seq, itemId);
@@ -2448,6 +2488,63 @@ export class Store {
         return { ok: true, changed: true, item, handoff: this.loadHandoff(itemId) };
       });
     }
+    if (op === "chat_proposal") {
+      // {op:"chat_proposal", item_id, seq, day}: the owner's tap on a worker's proposal (2026-12-05).
+      // A card in the conversation's project, handed to the proposed worker as the owner hands work.
+      if (actor !== "page:owner") throw new BoardError("FORBIDDEN", "Only the owner may send a proposed request");
+      onlyKeys(obj, ["op", "item_id", "seq", "day"]);
+      const itemId = requiredStr(obj, "item_id");
+      if (!nonNegativeInteger(obj.seq)) throw invalid("seq must be the answer's number");
+      const seq = obj.seq as number;
+      const day = optionalStr(obj, "day");
+      return this.tx(() => {
+        const item = this.loadItem(itemId);
+        if (item === null) throw new BoardError("NOT_FOUND", "No such item");
+        const rows = this.sql.exec("SELECT role,proposal FROM chat_messages WHERE seq=? AND item_id=?", seq, itemId).toArray() as Row[];
+        if (!rows.length || rows[0].role !== "agent" || !rows[0].proposal) throw new BoardError("NOT_FOUND", "No proposal on this answer");
+        const proposal = JSON.parse(str(rows[0].proposal)) as Proposal;
+        // Sent once: a second tap shows the card that was made.
+        if (proposal.accepted_item) {
+          const made = this.loadItem(proposal.accepted_item);
+          return { ok: true, changed: false, item: made, handoff: made ? this.loadHandoff(made.item_id) : null };
+        }
+        const made = this.upsertItem(actor, { item_id: newId(day), project: item.project, kind: "task", title: proposal.title, state: "planned", expected_revision: 0 });
+        const now = Date.now();
+        const from = `元の会話: ${this.chatOrigin ?? ""}/chat#${encodeURIComponent(itemId)}`;
+        this.insertEvent(made.item.item_id, now, actor, "note", [proposal.body, from].filter(Boolean).join("\n\n"), null);
+        this.handOver(actor, made.item, day, proposal.to, newId, browser);
+        this.sql.exec("UPDATE chat_messages SET proposal=? WHERE seq=?", JSON.stringify({ ...proposal, accepted_item: made.item.item_id, accepted_at: now }), seq);
+        return { ok: true, changed: true, item: made.item, handoff: this.loadHandoff(made.item.item_id) };
+      });
+    }
+    if (op === "chat_project") {
+      // {op:"chat_project", item_id, project, new_repository?}: move a conversation to another
+      // project (repository) between turns; its next turn runs there (2026-12-05).
+      if (actor !== "page:owner") throw new BoardError("FORBIDDEN", "Only the owner may move a conversation");
+      onlyKeys(obj, ["op", "item_id", "project", "new_repository"]);
+      const itemId = requiredStr(obj, "item_id");
+      const project = requiredStr(obj, "project");
+      const newRepository = obj.new_repository === true;
+      if (has(obj, "new_repository") && (!newRepository || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$/.test(project)))
+        throw invalid("Invalid repository name");
+      return this.tx(() => {
+        const item = this.loadItem(itemId);
+        if (item === null) throw new BoardError("NOT_FOUND", "No such item");
+        if (item.kind !== "task" || MUSE_CHAT_ID.test(itemId)) throw new BoardError("FORBIDDEN", "This conversation's project cannot be changed here");
+        const open = num((this.sql.exec(
+          "SELECT COUNT(*) AS n FROM chat_messages WHERE item_id=? AND status IN ('waiting','taken')", itemId,
+        ).one() as Row).n);
+        if (open > 0) throw new BoardError("HANDOFF_CONFLICT", "The last message has not been answered yet");
+        const known = num((this.sql.exec("SELECT COUNT(*) AS n FROM board_items WHERE project=?", project).one() as Row).n);
+        if (known === 0 && project !== CHAT_PROJECT && !newRepository) throw new BoardError("NOT_FOUND", "No such project");
+        const registered = [...this.statusOnlyMap.keys()].find(name => name.toLowerCase() === project.toLowerCase());
+        this.requireChatAllowed(registered ?? project);
+        if (this.projectIsLocal(project))
+          throw new BoardError("FORBIDDEN", `Project ${project} is 手元だけ: its work is not talked over with an AI outside the PC`);
+        // Not internal: a request that is still open keeps the work where it was handed over.
+        return this.upsertItem(actor, { item_id: itemId, project });
+      });
+    }
     if (op === "chat_send") return this.chatSend(actor, obj, browser);
     if (op === "pause") {
       // {op:"pause", paused:true|false}: 全部止める / 再開 (see pauseState).
@@ -2663,7 +2760,7 @@ export class Store {
         throw new BoardError("FORBIDDEN", "Only work (kind task) can be closed from the page");
       return this.closeItem(actor, closeArgs);
     }
-    throw invalid("op must be add, attach, move, hand, continue, route, take_back, order, chat_send, pause, scope, routine, mark_unknown, release, resume or close");
+    throw invalid("op must be add, attach, move, hand, continue, route, take_back, order, chat_send, chat_proposal, chat_project, pause, scope, routine, mark_unknown, release, resume or close");
   }
 
   /** One routine as the page shows it (see routineOf), or null. */

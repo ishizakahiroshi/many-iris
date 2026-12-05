@@ -231,3 +231,70 @@ test('the worker gets how to write and what it can rely on, after the board\'s n
   assert.equal(marked[1].text, CHAT_GUIDANCE);
   assert.equal(marked[2].who, 'owner');
 });
+
+// --- a request a worker proposes, sent by the owner's tap (2026-12-05) -------------
+const block = (to, title, body = '') => `\n\n[iris-proposal${to ? ' to=' + to : ''}]\n題名: ${title}\n${body}\n[/iris-proposal]`;
+function answered(store, send, item_id, text, extra = {}) {
+  const seq = send(item_id, 'ask');
+  store.chatTake(worker, { item_id, seq });
+  store.chatReply(worker, { item_id, seq, text, ...extra });
+  return store.chatView(item_id).messages.at(-1);
+}
+
+test('a proposal leaves the answer, and one tap hands it over as the owner, once', () => {
+  const { store, write, add, send } = fixture();
+  const item_id = add('needs the local PC');
+  const answer = answered(store, send, item_id, 'ここではリポジトリが無いので、手元に回します。' + block('local-claude', 'workshop #66 を直して Draft PR を作る', '猫の PNG の ID を確かめる'));
+  assert.equal(answer.text, 'ここではリポジトリが無いので、手元に回します。');
+  assert.deepEqual(answer.proposal, { to: 'local-claude', title: 'workshop #66 を直して Draft PR を作る', body: '猫の PNG の ID を確かめる' });
+  const next = send(item_id, 'next');
+  const transcript = store.chatTake(worker, { item_id, seq: next }).transcript;
+  assert.ok(transcript.some((e) => e.text.includes('［依頼の案］→ local-claude: workshop #66 を直して Draft PR を作る（持ち主はまだ出していない）')));
+  store.chatReply(worker, { item_id, seq: next, text: 'ok' });
+
+  const sent = write({ op: 'chat_proposal', item_id, seq: answer.seq });
+  assert.equal(sent.changed, true);
+  assert.equal(sent.item.project, 'chat');
+  assert.equal(sent.item.title, 'workshop #66 を直して Draft PR を作る');
+  assert.equal(sent.handoff.state, 'requested');
+  assert.equal(sent.handoff.to, 'local-claude');
+  assert.equal(sent.handoff.requested_by, owner, 'the owner handed it over on the page');
+  const note = store.pageData().events.find((e) => e.item_id === sent.item.item_id && e.text.includes('猫の PNG'));
+  assert.ok(note && note.text.includes('元の会話: ') && note.text.includes(encodeURIComponent(item_id)));
+  const again = write({ op: 'chat_proposal', item_id, seq: answer.seq });
+  assert.equal(again.changed, false);
+  assert.equal(again.item.item_id, sent.item.item_id);
+  assert.equal(store.chatView(item_id).messages.find((m) => m.seq === answer.seq).proposal.accepted_item, sent.item.item_id);
+});
+
+test('a proposal with an unknown worker, or on a failed turn, stays plain text', () => {
+  const { store, write, add, send } = fixture();
+  const item_id = add('no proposal');
+  const odd = answered(store, send, item_id, 'answer' + block('nobody', 'x'));
+  assert.equal(odd.proposal, undefined);
+  assert.ok(odd.text.includes('[iris-proposal to=nobody]'));
+  const failed = answered(store, send, item_id, 'stopped' + block('local-claude', 'y'), { failed: true });
+  assert.equal(failed.proposal, undefined);
+  const none = answered(store, send, item_id, 'plain answer');
+  assert.equal(refused(() => write({ op: 'chat_proposal', item_id, seq: none.seq })), 'NOT_FOUND');
+  const board = answered(store, send, item_id, block(null, 'the board chooses'));
+  assert.equal(board.text, '依頼の案があります。');
+  assert.equal(write({ op: 'chat_proposal', item_id, seq: board.seq }).handoff.to, null);
+});
+
+test('a conversation moves to another project between turns only', () => {
+  const { store, write, add, send } = fixture();
+  const other = write({ op: 'add', project: 'demo', title: 'a card in demo', new_repository: true }).item;
+  const item_id = add('started without a project');
+  const seq = send(item_id, 'ask');
+  assert.equal(refused(() => write({ op: 'chat_project', item_id, project: 'demo' })), 'HANDOFF_CONFLICT', 'not while a turn waits');
+  store.chatTake(worker, { item_id, seq });
+  store.chatReply(worker, { item_id, seq, text: 'answer' });
+  assert.equal(write({ op: 'chat_project', item_id, project: other.project }).item.project, 'demo');
+  assert.equal(refused(() => write({ op: 'chat_project', item_id, project: 'unknown-repo' })), 'NOT_FOUND');
+  assert.equal(write({ op: 'chat_project', item_id, project: 'new-repo', new_repository: true }).item.project, 'new-repo');
+  assert.equal(refused(() => write({ op: 'chat_project', item_id, project: 'bad name', new_repository: true })), 'INVALID');
+  const handed = add('handed over');
+  write({ op: 'hand', item_id: handed, to: worker });
+  assert.equal(refused(() => write({ op: 'chat_project', item_id: handed, project: 'demo' })), 'FORBIDDEN', 'an open request keeps its project');
+});
