@@ -372,6 +372,21 @@ test('writers off the PC do not see a 手元だけ project: not listed, no such 
   assert.deepEqual(projectsIn(store.listForTool({}, 'vps-claude')), ['open', 'secret'], 'unmarked, shown again');
 });
 
+test('a conversation partner off the PC is told the PC list without its 手元だけ projects', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, write, add, send } = fixture();
+  for (const project of ['demo', 'secret']) write({ op: 'add', project, title: 'a card', new_repository: true });
+  write({ op: 'scope', project: 'secret', scope: 'local' });
+  later(t, 60_000);
+  store.myWork('local-claude', { project: 'demo' });
+  store.myWork('local-claude', { project: 'secret' });
+  const item_id = add('a chat');
+  const seq = send(item_id, 'hi');
+  const told = store.chatTake(worker, { item_id, seq }).transcript.find((e) => e.who === 'system' && e.text.startsWith('Irisの手元のPC')).text;
+  assert.ok(told.includes('local-claude: demo（') && !told.includes('secret'), told);
+  assert.deepEqual(store.chatView(item_id).local_reach['local-claude'].projects, ['demo', 'secret'], 'the owner\'s page still shows the whole list');
+});
+
 test('the owner asks the PC to add a repository to its list; a company repository becomes 手元だけ', () => {
   const { store, write } = fixture('me-owner');
   const mine = write({ op: 'local_list_add', repo: 'tool', day: '20261205' });

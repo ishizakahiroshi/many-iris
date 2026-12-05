@@ -1290,8 +1290,11 @@ export class Store {
       }
       // After the board's other notices (a wrapper may read the first one), before the conversation.
       const lead = kept.findIndex((e) => e.who !== "system");
-      // What the owner's PC takes, once a writer there has come to the board (2026-12-05).
-      const takes = this.localTakes();
+      // What the owner's PC takes, once a writer there has come to the board (2026-12-05). A partner
+      // off the PC is not told the names of 手元だけ projects on that list (seesLocalProjects).
+      const sees = this.seesLocalProjects(actor);
+      const takes = Object.fromEntries(Object.entries(this.localTakes()).map(([writer, t]) =>
+        [writer, sees || t.projects === null ? t : { ...t, projects: t.projects.filter((p) => !this.projectIsLocal(p)) }]));
       kept.splice(lead === -1 ? kept.length : lead, 0, { at: 0, who: "system", actor: "iris", text: CHAT_GUIDANCE, ref: null },
         ...(Object.keys(takes).length ? [{ at: 0, who: "system", actor: "iris", text: localTakesText(takes, item.project), ref: null }] : []));
       return {
