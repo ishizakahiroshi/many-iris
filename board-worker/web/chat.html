@@ -19,6 +19,7 @@
       </div>
       <button id="chat-new" type="button" class="chat-new">＋ 新しいチャット</button>
       <p class="chat-side-label">最近の会話</p>
+      <label class="chat-side-toggle"><input type="checkbox" id="chat-show-others"> ほかの AI の仕事も出す</label>
       <ol id="chat-list" class="chat-list"><li class="chat-list-empty">読み込んでいます…</li></ol>
       <a class="chat-side-foot" id="chat-notifications" href="/notifications">返信待ちの通知</a>
       <a class="chat-side-foot" href="/board">看板を開く</a>
@@ -30,6 +31,10 @@
         <div class="chat-top-text">
           <p id="chat-title" class="chat-title">新しいチャット</p>
           <p id="chat-meta" class="chat-meta"></p>
+          <form id="chat-project-form" class="chat-project" hidden>
+            <label>案件 <input id="chat-project-input" list="chat-projects" maxlength="80" placeholder="案件なし"></label>
+            <button id="chat-project-button" type="submit" class="quiet">案件を変える</button>
+          </form>
         </div>
       </header>
 
@@ -74,6 +79,7 @@
               </label>
               <button id="chat-muse-reroute-button" type="submit">この依頼の宛先を変更</button>
             </form>
+            <p id="chat-partner-note" class="chat-partner-note" role="status"></p>
             <form id="chat-form" class="chat-box">
             <ul id="chat-attach" class="chat-attach" aria-label="添付" hidden></ul>
             <label class="sr-only" for="chat-text">送る文</label>
