@@ -282,6 +282,60 @@ test('a proposal with an unknown worker, or on a failed turn, stays plain text',
   assert.equal(write({ op: 'chat_proposal', item_id, seq: board.seq }).handoff.to, null);
 });
 
+// --- the owner's PC takes only the projects on its list (board.json's repos), 2026-12-05 -------------
+test('a request to the PC for a project not on its list is refused with the reason, before and after the tap', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, write, add, send } = fixture();
+  const mine = write({ op: 'add', project: 'demo', title: 'a card in demo', new_repository: true }).item;
+  const item_id = add('started without a project');
+  const before = answered(store, send, item_id, 'これは手元で。' + block('local-claude', 'run it on the PC'));
+  assert.equal(store.chatView(item_id).local_reach['local-claude'], undefined, 'no patrol yet: nothing is known');
+  later(t, 60_000);
+  store.myWork('local-claude', { project: 'demo' });
+  const takes = store.localTakes()['local-claude'];
+  assert.deepEqual(takes.projects, ['demo']);
+  assert.equal(store.chatView(item_id).local_reach['local-claude'].takes, false);
+  assert.equal(refused(() => write({ op: 'chat_proposal', item_id, seq: before.seq })), 'NOT_TAKEN');
+  assert.equal(store.chatView(item_id).messages.find((m) => m.seq === before.seq).proposal.accepted_item, undefined, 'no card was made');
+  assert.equal(refused(() => write({ op: 'hand', item_id: add('a chat card'), to: 'local-claude' })), 'NOT_TAKEN');
+  const elsewhere = add('handed elsewhere');
+  write({ op: 'hand', item_id: elsewhere, to: 'vps-claude' });
+  assert.equal(refused(() => write({ op: 'route', item_id: elsewhere, to: 'local-claude' })), 'NOT_TAKEN');
+  assert.equal(write({ op: 'hand', item_id: add('to the server'), to: 'vps-claude' }).handoff.to, 'vps-claude', 'other workers are not affected');
+
+  // The worker is told the list, and the conversation's project.
+  const next = send(item_id, 'もう一度');
+  const lines = store.chatTake(worker, { item_id, seq: next }).transcript.filter((e) => e.who === 'system').map((e) => e.text);
+  const told = lines.find((l) => l.startsWith('Irisの手元のPC'));
+  assert.ok(told && told.includes('local-claude: demo') && told.includes('決まっていない（chat）') && told.includes('手元の管理リストに入っていないので'), told);
+  store.chatReply(worker, { item_id, seq: next, text: 'ok' });
+
+  // Moved to a project on the list, the same proposal goes.
+  write({ op: 'chat_project', item_id, project: mine.project });
+  assert.equal(store.chatView(item_id).local_reach['local-claude'].takes, true);
+  assert.equal(write({ op: 'chat_proposal', item_id, seq: before.seq }).handoff.to, 'local-claude');
+});
+
+test('the PC list is its last pass; a newer project and an unfiltered patrol are not refused', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, write } = fixture();
+  for (const project of ['demo', 'gone']) write({ op: 'add', project, title: 'a card', new_repository: true });
+  later(t, 60_000);
+  store.myWork('local-claude', { project: 'demo' });
+  store.myWork('local-claude', { project: 'gone' });
+  later(t, 2 * 60 * 60_000);
+  store.myWork('local-claude', { project: 'demo' });
+  assert.deepEqual(store.localTakes()['local-claude'].projects, ['demo'], 'a project left out of the last pass is no longer on the list');
+  assert.equal(store.localTakesProject('local-claude', 'gone'), false);
+  later(t, 60_000);
+  const fresh = write({ op: 'add', project: 'fresh', title: 'made after the pass', new_repository: true }).item;
+  assert.equal(store.localTakesProject('local-claude', 'fresh'), null, 'made after the last pass: not known yet');
+  assert.equal(write({ op: 'hand', item_id: fresh.item_id, to: 'local-claude' }).handoff.to, 'local-claude');
+  store.myWork('local-claude', {});
+  assert.equal(store.localTakes()['local-claude'].projects, null, 'an unfiltered patrol takes every project');
+  assert.equal(store.localTakesProject('local-claude', 'gone'), true);
+});
+
 test('a conversation moves to another project between turns only', () => {
   const { store, write, add, send } = fixture();
   const other = write({ op: 'add', project: 'demo', title: 'a card in demo', new_repository: true }).item;

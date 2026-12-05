@@ -50,6 +50,7 @@
     AUTH: 'ログインが切れています。このページを開き直してください。',
     FORBIDDEN: 'この操作はできません。',
     NOT_FOUND: '見つかりません。読み直してください。',
+    NOT_TAKEN: 'この案件は手元の PC の管理リストに入っていないので、手元には回せません。',
   };
   const NO_PROJECT = 'chat';
   const narrow = window.matchMedia('(max-width: 760px)');
@@ -242,6 +243,16 @@
       const done = el('a', 'chat-ref', '出しました（' + when(p.accepted_at) + '）。カードを開く');
       done.href = '/chat#' + encodeURIComponent(p.accepted_item);
       card.append(done);
+      return card;
+    }
+    // The owner's PC takes only the projects on its list (board.json's repos): said before the tap (2026-12-05).
+    const reach = shown?.local_reach?.[p.to];
+    if (reach && reach.takes === false) {
+      const project = shown.item.project;
+      const list = (reach.projects || []).join('・') || 'なし';
+      card.append(el('p', 'chat-proposal-note', project === NO_PROJECT
+        ? 'この会話は案件が決まっていないので、手元には回せません。見出しの「案件を変える」で案件を選んでください（手元が受ける案件: ' + list + '）。'
+        : '「' + project + '」は手元の PC の管理リストに入っていないので、手元には回せません（手元が受ける案件: ' + list + '。足すときは手元の board.json の repos）。'));
       return card;
     }
     const send = el('button', null, workerLabel(p.to) + ' に任せる');

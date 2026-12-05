@@ -516,6 +516,7 @@ function ownerWriteStatus(code: unknown): number {
     case "BOARD_ITEM_LIMIT":
     case "BOARD_EVENT_LIMIT":
     case "PAUSED":
+    case "NOT_TAKEN":
       return 409;
     case "UNAVAILABLE":
     case "STORAGE":

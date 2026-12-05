@@ -126,6 +126,7 @@ a.chat-card:hover{text-decoration:underline}
 .chat-proposal-head{font-size:.74rem;color:#a44314;font-weight:700}
 .chat-proposal-title{font-weight:700;font-size:.9rem}
 .chat-proposal button{align-self:flex-start}
+.chat-proposal-note{margin:0;font-size:.82rem;color:#7a3b14}
 .chat-project{display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:.76rem;margin:4px 0 0;color:var(--soft)}
 .chat-project input{font:inherit;width:12em}
 .chat-partner-note{font-size:.76rem;color:#a44314;margin:0 0 4px}

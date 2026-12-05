@@ -23,7 +23,7 @@ import {
 import {
   STATUS_ONLY_COMPLETION, STATUS_ONLY_PROGRESS, statusOnlyActors, type StatusOnlyEntry,
 } from "./status-only";
-import { latestSlot, nextSlot, parseRepeat, repeatView, slotDay, slotLabel, type Repeat } from "./routine";
+import { JST_OFFSET_MS, latestSlot, nextSlot, parseRepeat, repeatView, slotDay, slotLabel, type Repeat } from "./routine";
 
 export interface Limits {
   items: number;
@@ -303,6 +303,18 @@ const isServerWorker = (v: unknown): boolean => typeof v === "string" && (SERVER
 
 /** writer_seen is written at most this often per writer, not on every call. */
 const SEEN_EVERY_MS = 30 * 1000;
+/** A writer's queue reads within this time of its newest one make up its last pass (localTakes). */
+const LOCAL_PASS_MS = 30 * 60 * 1000;
+/** The owner's PC writers' lists for the worker, with the last pass in Japan time (2026-12-05). */
+export function localTakesText(takes: Record<string, { projects: string[] | null; at: number }>, project: string): string {
+  const when = (at: number) => new Date(at + JST_OFFSET_MS).toISOString().slice(0, 16).replace("T", " ") + "（日本時間）";
+  return [
+    "Irisの手元のPC（管理リスト）。持ち主のPCで動く担当は、次の案件の仕事だけを受ける。",
+    ...Object.entries(takes).map(([actor, t]) => `${actor}: ${t.projects === null ? "すべての案件" : t.projects.join("・") || "なし"}（最後の見回り ${when(t.at)}）`),
+    `この会話の案件は ${project === CHAT_PROJECT ? `決まっていない（${CHAT_PROJECT}）` : project}。依頼の案はこの会話の案件で作られる。`,
+    "手元に回す仕事の案件がこのリストに無いときは、依頼の案を書かず、返事の1行目に「〈案件〉は手元の管理リストに入っていないので、手元には回せません」と書く。案件がこの会話の案件と違うときは、持ち主に見出しの「案件を変える」で変えてもらう。",
+  ].join("\n");
+}
 
 type Row = Record<string, SqlStorageValue>;
 const str = (v: SqlStorageValue) => v as string;
@@ -830,6 +842,39 @@ export class Store {
     throw new BoardError("FORBIDDEN", `Project ${project} is 手元だけ: only the owner's PC (local-*) takes its work, not ${to}`);
   }
 
+  /**
+   * What each writer on the owner's PC (local-*) takes, read from its patrols (writer_poll, 2026-12-05):
+   * the projects its last pass read (the queue reads within LOCAL_PASS_MS of its newest), or every
+   * project (null) when it reads without one. The list itself stays on the PC (board.json's repos,
+   * which the picker's launcher turns into the projects it reads); the board only reads the patrols.
+   */
+  localTakes(): Record<string, { projects: string[] | null; at: number }> {
+    const rows = (this.sql.exec("SELECT actor,project,at FROM writer_poll").toArray() as Row[]).filter((r) => isLocalTarget(str(r.actor)));
+    const out: Record<string, { projects: string[] | null; at: number }> = {};
+    for (const actor of [...new Set(rows.map((r) => str(r.actor)))].sort()) {
+      const mine = rows.filter((r) => str(r.actor) === actor);
+      const at = Math.max(...mine.map((r) => num(r.at)));
+      const pass = mine.filter((r) => num(r.at) >= at - LOCAL_PASS_MS).map((r) => str(r.project));
+      out[actor] = { projects: pass.includes("") ? null : [...new Set(pass)].sort(), at };
+    }
+    return out;
+  }
+  /** Whether a writer on the owner's PC takes a project's work: false only when its last pass came after
+   * the project existed and did not read it; null when that is not known (never seen, or a newer project). */
+  localTakesProject(to: string, project: string): boolean | null {
+    const takes = this.localTakes()[to];
+    if (!takes) return null;
+    if (takes.projects === null || takes.projects.includes(project)) return true;
+    const first = (this.sql.exec("SELECT MIN(created_at) AS at FROM board_items WHERE project=?", project).one() as Row).at;
+    return typeof first === "number" && first < takes.at ? false : null;
+  }
+  /** Refuses the owner's request to a writer on the PC for a project that is not on its list (管理リスト). */
+  private checkLocalTakes(project: string, to: string | null): void {
+    if (to === null || !isLocalTarget(to) || this.localTakesProject(to, project) !== false) return;
+    const list = this.localTakes()[to]?.projects ?? [];
+    throw new BoardError("NOT_TAKEN", `Project ${project} is not on the list of ${to} (the PC's board.json repos: ${list.join(", ") || "none"})`);
+  }
+
   /** The owner's order (or the default until one is set) and when each writer last came. */
   routeOrder(): Record<string, unknown> {
     const rows = this.sql.exec("SELECT value,updated_at FROM board_settings WHERE key='route_order'").toArray() as Row[];
@@ -991,6 +1036,9 @@ export class Store {
       item: { item_id: item.item_id, project: item.project, title: item.title, state: item.state, kind: item.kind },
       handoff, notes: this.workerNotes(itemId), messages, open,
       project_local: this.projectIsLocal(item.project),
+      // Per writer on the owner's PC: whether it takes this conversation's project (null: not known), and its list.
+      local_reach: Object.fromEntries(Object.entries(this.localTakes()).map(([actor, t]) =>
+        [actor, { takes: this.localTakesProject(actor, item.project), projects: t.projects, at: t.at }])),
       paused: this.pauseState().paused,
       partner: this.chatPartner(itemId, handoff), targets: [...CHAT_TARGETS], text_max: CHAT_TEXT_MAX,
       attachment_limits: {
@@ -1208,7 +1256,10 @@ export class Store {
       }
       // After the board's other notices (a wrapper may read the first one), before the conversation.
       const lead = kept.findIndex((e) => e.who !== "system");
-      kept.splice(lead === -1 ? kept.length : lead, 0, { at: 0, who: "system", actor: "iris", text: CHAT_GUIDANCE, ref: null });
+      // What the owner's PC takes, once a writer there has come to the board (2026-12-05).
+      const takes = this.localTakes();
+      kept.splice(lead === -1 ? kept.length : lead, 0, { at: 0, who: "system", actor: "iris", text: CHAT_GUIDANCE, ref: null },
+        ...(Object.keys(takes).length ? [{ at: 0, who: "system", actor: "iris", text: localTakesText(takes, item.project), ref: null }] : []));
       return {
         ok: true,
         turn: {
@@ -2428,6 +2479,8 @@ export class Store {
         if (item === null) throw new BoardError("NOT_FOUND", "No such item");
         const handoff = this.loadHandoff(itemId);
         const now = Date.now();
+        // The owner's hand or route to the PC: a project not on its list is refused with the reason (2026-12-05).
+        if (op !== "take_back" && !(op === "route" && handoff?.to === to)) this.checkLocalTakes(item.project, to);
         if (op === "hand") {
           this.handOver(actor, item, day, to, newId, browser);
         } else if (op === "route") {
@@ -2508,6 +2561,7 @@ export class Store {
           const made = this.loadItem(proposal.accepted_item);
           return { ok: true, changed: false, item: made, handoff: made ? this.loadHandoff(made.item_id) : null };
         }
+        this.checkLocalTakes(item.project, proposal.to);
         const made = this.upsertItem(actor, { item_id: newId(day), project: item.project, kind: "task", title: proposal.title, state: "planned", expected_revision: 0 });
         const now = Date.now();
         const from = `元の会話: ${this.chatOrigin ?? ""}/chat#${encodeURIComponent(itemId)}`;
