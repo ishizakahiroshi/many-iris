@@ -150,13 +150,13 @@ const interactiveRegistry = { schema_version: 1, project: "dialog-test", writers
 // restart asks for "trusted".
 function writeTestEnv(handoff = null, leaseMs = 2000, singleSender = null, { items = null, events = null, unsentMs = null, mainPolicy = null } = {}) {
   writeFileSync(join(temp, "test.env"),
-    `PUSH_OWNER_EMAIL=${OWNER}\nPUSH_VAPID_JWK='${JSON.stringify(generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({format:"jwk"}))}'\n` +
+    `PUSH_OWNER_EMAIL=${OWNER}, second@example.com\nPUSH_VAPID_JWK='${JSON.stringify(generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({format:"jwk"}))}'\n` +
     `IRIS_REVIEW_KEY_HASH=${sha(reviewKey)}\n` +
     `BOARD_MUSE_SIBLINGS='${JSON.stringify(siblingWriters)}'\n` +
     `BOARD_MUSE_MAIN='${JSON.stringify(personalWriters)}'\n` +
     `BOARD_SINGLE_SENDER='${JSON.stringify(singleSender)}'\n` +
     `BOARD_SENDER_PATH=${senderPath}\nBOARD_SENDER_AUD=${senderAudience}\nBOARD_SENDER_CLIENT=${senderClient}\n` +
-    `BOARD_INTERACTIVE_CLAIM='${JSON.stringify(interactiveRegistry)}'\nBOARD_CONFIGURED_HANDOFF='${JSON.stringify(handoff)}'\nBOARD_WRITERS='${JSON.stringify(writers)}'\nBOARD_STATUS_ONLY='${JSON.stringify(statusOnly)}'\nBOARD_POLL_INTERVALS='{"muse":600}'\nBOARD_CI_OWNER=ishizakahiroshi\nACCESS_TEAM_DOMAIN=${team}\nACCESS_AUD=${AUD}\nBOARD_OWNERS=other@example.com, ${OWNER.toUpperCase()}\nBOARD_LIMIT_ITEMS=${items ?? (handoff ? 48 : 36)}\nBOARD_LEASE_MS=${leaseMs}\nBOARD_PUBLIC_ORIGIN=${base}\n` +
+    `BOARD_INTERACTIVE_CLAIM='${JSON.stringify(interactiveRegistry)}'\nBOARD_CONFIGURED_HANDOFF='${JSON.stringify(handoff)}'\nBOARD_WRITERS='${JSON.stringify(writers)}'\nBOARD_STATUS_ONLY='${JSON.stringify(statusOnly)}'\nBOARD_POLL_INTERVALS='{"muse":600}'\nBOARD_CI_OWNER=ishizakahiroshi\nACCESS_TEAM_DOMAIN=${team}\nACCESS_AUD=${AUD}\nBOARD_OWNERS=other@example.com, ${OWNER.toUpperCase()}, second@example.com\nBOARD_LIMIT_ITEMS=${items ?? (handoff ? 48 : 36)}\nBOARD_LEASE_MS=${leaseMs}\nBOARD_PUBLIC_ORIGIN=${base}\n` +
     (events === null ? "" : `BOARD_LIMIT_EVENTS=${events}\n`) +
     (unsentMs === null ? "" : `BOARD_UNSENT_ATTACHMENT_MS=${unsentMs}\n`) +
     // Always written: wrangler.toml sets this var for the deployed board, and
@@ -217,6 +217,7 @@ async function main() {
     check(`the chat page's ${asset} is served`, (await fetch(base + asset)).status === 200);
   check("notification settings require sign-in", (await fetch(base + "/notifications")).status === 401);
   check("another board owner cannot register for personal push", (await fetch(base + "/notifications", {headers:asOwner(jwt({email:"other@example.com"}))})).status === 403);
+  check("the same person's second address can open personal push", (await fetch(base + "/notifications", {headers:asOwner(jwt({email:"second@example.com"}))})).status === 200);
   const manifest = await (await fetch(base + "/notifications/manifest?item=trial%2Fone&trial=aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", {headers:jar})).json();
   check("home-screen installation preserves the chosen trial", manifest.start_url === "/notifications?item=trial%2Fone&trial=aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" && manifest.id === "/notifications");
   const pushPost = (body, headers) => fetch(base + "/api/notifications", {method:"POST",headers:{"content-type":"application/json",...headers},body:JSON.stringify(body)});

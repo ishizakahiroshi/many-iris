@@ -100,10 +100,13 @@ export interface Env {
   DISPATCH_TRUSTED_REQUESTERS?: string;
 }
 
-function pushOwner(env: Env) {
+/** The addresses of the one person who receives push. PUSH_OWNER_EMAIL may
+ * list several sign-in addresses of that person; each must be a board owner. */
+function pushOwner(env: Env): Set<string> | null {
   const owners = (env.BOARD_OWNERS ?? "").split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
-  const owner = env.PUSH_OWNER_EMAIL?.trim().toLowerCase() ?? (owners.length === 1 ? owners[0] : null);
-  return owner && owners.includes(owner) ? owner : null;
+  const listed = env.PUSH_OWNER_EMAIL?.split(",").map(s => s.trim().toLowerCase()).filter(Boolean)
+    ?? (owners.length === 1 ? owners : []);
+  return listed.length && listed.every(email => owners.includes(email)) ? new Set(listed) : null;
 }
 
 const MCP_PATH = "/board/mcp";
@@ -650,7 +653,7 @@ const siteHandler = {
     if (path === "/notifications" || path === "/notifications/manifest" || path === "/api/notifications") {
       const who = await accessUser(request, env);
       if (!who.ok) return accessFailure(who);
-      if (who.email !== pushOwner(env)) return failure(403, "FORBIDDEN", "Single owner required");
+      if (!pushOwner(env)?.has(who.email)) return failure(403, "FORBIDDEN", "Single owner required");
       if (method === "GET" && path !== "/api/notifications") {
         const params = new URLSearchParams();
         const item = url.searchParams.get("item"), trial = url.searchParams.get("trial");

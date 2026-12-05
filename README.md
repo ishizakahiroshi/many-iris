@@ -141,7 +141,7 @@ python test/codex_claim.py --project demo-trial --item fresh-test-card --result 
 
 チャットの「返信待ちの通知」から本人のPCとスマホを登録できます。iPhoneやiPadではホーム画面に追加してそこから開きます。通知を押すと、その案件の現在の会話と返信欄が開きます。会話を選んで設定を開くと、約1分後に登録端末へ試験通知を送れます。この端末の解除と全端末の配信停止も同じページで行えます。
 
-運用者はWorkerのsecret `PUSH_VAPID_JWK` にWeb Push専用のP-256秘密鍵（private JWKのJSON文字列）を設定し、購読中は同じ鍵を保持します。`PUSH_OWNER_EMAIL` は既存の `BOARD_OWNERS` に含まれる本人1人のメールアドレスです。許可された人が1人だけの構成では省略できます。
+運用者はWorkerのsecret `PUSH_VAPID_JWK` にWeb Push専用のP-256秘密鍵（private JWKのJSON文字列）を設定し、購読中は同じ鍵を保持します。`PUSH_OWNER_EMAIL` は既存の `BOARD_OWNERS` に含まれる本人1人のメールアドレスです。同じ人がログインに使うアドレスが複数あるときは、カンマ区切りで並べます（どれも `BOARD_OWNERS` に必要です）。許可された人が1人だけの構成では省略できます。
 
 作業役は、続行に本人の返答が必要なとき、引き取ったターンの `board_chat_reply` に `owner_reply_required: true` を付けます。pickerの会話executorもJSONに同じフラグを付けられます。履歴省略による再指示待ちはIris自身が検知します。端末には定型の一文と会話へのリンクが届きます。
 
