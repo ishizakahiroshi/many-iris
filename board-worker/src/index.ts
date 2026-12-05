@@ -541,6 +541,7 @@ const json = (status: number, value: unknown, extra: Record<string, string> = {}
   respond(status, JSON.stringify(value), "application/json; charset=utf-8", extra);
 const failure = (status: number, code: string, detail: string) => json(status, { ok: false, code, detail });
 const html = (body: string) => respond(200, body, "text/html; charset=utf-8");
+const escapeText = (text: string) => text.replace(/[&<>"']/g, c => "&#" + c.charCodeAt(0) + ";");
 
 /** A browser request from another site is refused; tools that send no Origin are fine. */
 function foreignOrigin(request: Request, url: URL): boolean {
@@ -696,7 +697,7 @@ const siteHandler = {
     if (path === "/board" && method === "GET") {
       const who = await accessUser(request, env);
       if (!who.ok) return accessFailure(who);
-      return html(boardHtml.replace("__IRIS_UI_TOKEN__", ""));
+      return html(boardHtml.replace("__IRIS_UI_TOKEN__", "").replace("__IRIS_USER__", () => escapeText(who.email)));
     }
 
     // The conversations as a chat page (the same data as the board, through Access).
