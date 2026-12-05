@@ -387,6 +387,48 @@ test('a conversation partner off the PC is told the PC list without its 手元�
   assert.deepEqual(store.chatView(item_id).local_reach['local-claude'].projects, ['demo', 'secret'], 'the owner\'s page still shows the whole list');
 });
 
+// --- the owner's PC is a conversation partner, the only one for a 手元だけ project (2026-12-06) -----------
+test('a 手元だけ project is talked over with the PC only, and the PC takes only the projects on its list', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, write, add } = fixture();
+  const pc = 'local-claude';
+  for (const project of ['demo', 'secret', 'other']) write({ op: 'add', project, title: 'a card', new_repository: true });
+  write({ op: 'scope', project: 'secret', scope: 'local' });
+  later(t, 60_000);
+  store.myWork(pc, { project: 'demo' });
+  store.myWork(pc, { project: 'secret' });
+
+  const company = write({ op: 'add', project: 'secret', title: 'company work' }).item.item_id;
+  assert.equal(store.chatView(company).partner, pc, 'the PC is the partner of a 手元だけ project by default');
+  for (const outside of ['vps-claude', 'vps-devin', 'duet'])
+    assert.equal(refused(() => write({ op: 'chat_send', item_id: company, text: 'x', to: outside })), 'FORBIDDEN', outside);
+  const seq = write({ op: 'chat_send', item_id: company, text: 'the company detail' }).open.seq;
+  assert.equal(store.chatView(company).messages.at(-1).to, pc);
+  assert.deepEqual(store.chatPending(pc, { projects: ['demo', 'secret'] }).turns.map((x) => x.item_id), [company]);
+  for (const outside of ['vps-claude', 'duet']) assert.deepEqual(store.chatPending(outside).turns, [], outside);
+  const taken = store.chatTake(pc, { item_id: company, seq, projects: ['demo', 'secret'] });
+  assert.ok(taken.transcript.some((e) => e.text === 'the company detail'));
+  assert.ok(taken.transcript.find((e) => e.text.startsWith('Irisの手元のPC')).text.includes('local-claude: demo・secret'), 'the PC is told its whole list');
+  store.chatReply(pc, { item_id: company, seq, text: '直しました' });
+  assert.equal(store.chatView(company).messages.at(-1).text, '直しました');
+
+  // An ordinary project goes to the PC too, when it is on the list; one that is not is refused with the reason.
+  const open = write({ op: 'add', project: 'demo', title: 'open work' }).item.item_id;
+  write({ op: 'chat_send', item_id: open, text: 'y', to: pc });
+  assert.equal(store.chatView(open).messages.at(-1).to, pc);
+  const elsewhere = write({ op: 'add', project: 'other', title: 'not on the list' }).item.item_id;
+  assert.equal(refused(() => write({ op: 'chat_send', item_id: elsewhere, text: 'z', to: pc })), 'NOT_TAKEN');
+  assert.equal(refused(() => write({ op: 'chat_send', item_id: add('no project'), text: 'z', to: pc })), 'NOT_TAKEN', 'a chat without a project');
+  assert.equal(write({ op: 'chat_send', item_id: elsewhere, text: 'z', to: 'vps-claude' }).open.seq > 0, true, 'other partners as before');
+
+  // A conversation moves into a 手元だけ project, and not out of one.
+  const moving = add('moves in');
+  write({ op: 'chat_project', item_id: moving, project: 'secret' });
+  assert.equal(store.chatView(moving).partner, pc);
+  assert.equal(refused(() => write({ op: 'chat_project', item_id: moving, project: 'demo' })), 'FORBIDDEN');
+  assert.equal(refused(() => write({ op: 'chat_project', item_id: company, project: 'demo' })), 'FORBIDDEN');
+});
+
 test('the owner asks the PC to add a repository to its list; a company repository becomes 手元だけ', () => {
   const { store, write } = fixture('me-owner');
   const mine = write({ op: 'local_list_add', repo: 'tool', day: '20261205' });

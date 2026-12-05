@@ -214,7 +214,7 @@ export const TOOLS: Json[] = [
   ),
   tool(
     "board_chat_pending",
-    "For the conversation partners (the server's workers vps-claude and vps-devin, and Claude Duet as duet): the conversation turns the owner sent to you that wait for an answer, oldest first. Each is an owner message on an item; take one with board_chat_take before working on it. A turn whose run never answered is not listed again: the owner decides whether to ask once more.",
+    "For the conversation partners (the server's workers vps-claude and vps-devin, Claude Duet as duet, and the owner's PC as local-claude):the conversation turns the owner sent to you that wait for an answer, oldest first. Each is an owner message on an item; take one with board_chat_take before working on it. A turn whose run never answered is not listed again: the owner decides whether to ask once more.",
     { projects: { type: "array", items: { type: "string" }, description: "Only these projects (default all)" } },
     [],
   ),

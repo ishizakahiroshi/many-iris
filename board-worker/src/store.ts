@@ -250,9 +250,12 @@ export const LOCAL_LIST_TITLE = "手元の管理リストに足す: ";
 const GITHUB_REPO = /^([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9_][A-Za-z0-9._-]{0,99})$/;
 /** The server's workers, on the owner's own server (owner decision 2026-11-21). */
 const SERVER_CHAT_TARGETS = ["vps-claude", "vps-devin"] as const;
-/** Who can be talked to: the server's workers and Claude Duet (owner decision 2026-12-01).
+/** Claude on the owner's PC, the one partner a 手元だけ project's work is talked over with (owner decision 2026-12-06).
+ * It answers while the PC is on, and only for the projects on its list (board.json's repos). */
+const LOCAL_CHAT_TARGET = "local-claude";
+/** Who can be talked to: the server's workers and Claude Duet (owner decision 2026-12-01), and the owner's PC.
  * Duet answers when it next looks at the board (every few hours), not within a minute. */
-const CHAT_TARGETS = [...SERVER_CHAT_TARGETS, "duet"] as const;
+const CHAT_TARGETS = [...SERVER_CHAT_TARGETS, "duet", LOCAL_CHAT_TARGET] as const;
 const CHAT_WORKERS = [...CHAT_TARGETS, MUSE_DEV];
 const MUSE_CHAT_ID = /^chat-muse\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 /** A turn taken this long ago without an answer may be taken again by the same worker (its run died). */
@@ -836,10 +839,10 @@ export class Store {
   private projectIsLocal(project: string): boolean {
     return this.projectScopes()[project] === "local";
   }
-  /** Every conversation partner runs outside the owner's PC, so nothing of a 手元だけ project's
-   * conversation is handed out, also when the project was marked after the owner sent the message. */
-  private refuseLocalConversation(project: string): void {
-    if (this.projectIsLocal(project))
+  /** Nothing of a 手元だけ project's conversation is handed to a partner off the owner's PC, also when the
+   * project was marked after the owner sent the message. The PC itself (local-claude) reads it. */
+  private refuseLocalConversation(project: string, actor: string): void {
+    if (this.projectIsLocal(project) && !this.seesLocalProjects(actor))
       throw new BoardError("FORBIDDEN", `Project ${project} is 手元だけ: its conversation is not read outside the PC`);
   }
   /** Who sees a 手元だけ project: the owner's page and the writers on the owner's PC (local-*). Writers elsewhere
@@ -1028,7 +1031,7 @@ export class Store {
       throw new BoardError("FORBIDDEN", `${actor} reads only the attachments of the conversations it was talked to in`);
     const project = this.loadItem(meta.item_id)?.project ?? null;
     this.requireChatAllowed(project);
-    if (project !== null) this.refuseLocalConversation(project);
+    if (project !== null) this.refuseLocalConversation(project, actor);
     const offset = has(obj, "offset") ? obj.offset : 0;
     const limit = has(obj, "limit") ? obj.limit : READ_MAX_CHARS;
     if (!nonNegativeInteger(offset)) throw invalid("offset must be a non-negative integer");
@@ -1048,8 +1051,11 @@ export class Store {
       itemId, ...CHAT_WORKERS,
     ).toArray() as Row[]).map((r) => ({ seq: num(r.seq), at: num(r.at), actor: str(r.actor), text: str(r.text), ref: strOrNull(r.ref ?? null) }));
   }
-  /** Who the next message goes to by default: the last one talked to, else the worker the work was handed to. */
+  /** Who the next message goes to by default: the last one talked to, else the worker the work was handed to.
+   * A 手元だけ project's conversation goes to the owner's PC, whoever was talked to before it was marked. */
   private chatPartner(itemId: string, handoff: Record<string, unknown> | null): string {
+    const project = this.loadItem(itemId)?.project;
+    if (project !== undefined && this.projectIsLocal(project)) return LOCAL_CHAT_TARGET;
     const last = this.sql.exec(
       "SELECT to_target FROM chat_messages WHERE item_id=? AND role='owner' ORDER BY seq DESC LIMIT 1", itemId,
     ).toArray() as Row[];
@@ -1127,11 +1133,17 @@ export class Store {
       const item = this.loadItem(itemId);
       if (item === null) throw new BoardError("NOT_FOUND", "No such item");
       if (item.kind !== "task") throw new BoardError("FORBIDDEN", "Only work (kind task) has a conversation");
-      // The conversation partners run outside the owner's PC (the server's workers, Claude Duet):
-      // a 手元だけ project's work does not leave it.
       this.requireChatAllowed(item.project);
-      if (this.projectIsLocal(item.project))
-        throw new BoardError("FORBIDDEN", `Project ${item.project} is 手元だけ: its work is not talked over with an AI outside the PC`);
+      const target = (to as string | null) ?? this.chatPartner(itemId, this.loadHandoff(itemId));
+      // The server's workers and Claude Duet run outside the owner's PC: a 手元だけ project's work is
+      // talked over with the PC only (2026-12-06).
+      if (this.projectIsLocal(item.project) && !isLocalTarget(target))
+        throw new BoardError("FORBIDDEN", `Project ${item.project} is 手元だけ: its work is talked over only with the owner's PC (${LOCAL_CHAT_TARGET})`);
+      // The PC takes only the projects on its list (board.json's repos): refused here with the reason.
+      // A conversation without a project has no folder on the PC at all.
+      if (isLocalTarget(target) && item.project === CHAT_PROJECT)
+        throw new BoardError("NOT_TAKEN", `This conversation has no project: ${target} works only in a project on its list. Choose the project first`);
+      this.checkLocalTakes(item.project, target);
       const activeHandoff = this.loadHandoff(itemId);
       if (MUSE_CHAT_ID.test(itemId) && activeHandoff?.state !== "completed")
         throw new BoardError("HANDOFF_CONFLICT", "The linked request is not complete");
@@ -1146,7 +1158,6 @@ export class Store {
       }
       if (num((this.sql.exec("SELECT COUNT(*) AS n FROM chat_messages").one() as Row).n) >= MAX_CHAT_MESSAGES)
         throw new BoardError("BOARD_EVENT_LIMIT", "The conversations are full");
-      const target = (to as string | null) ?? this.chatPartner(itemId, this.loadHandoff(itemId));
       this.sql.exec(
         "INSERT INTO chat_messages(item_id,at,actor,role,to_target,text,status,context_confirmed,browser) VALUES(?,?,?,'owner',?,?,'waiting',?,?)",
         itemId, Date.now(), actor, target, text, confirmed, browser,
@@ -1208,7 +1219,8 @@ export class Store {
       actor,
     ).toArray() as Row[])
       .map((r) => ({ item_id: str(r.item_id), seq: num(r.seq), at: num(r.at), project: str(r.project), title: str(r.title) }))
-      .filter((t) => local[t.project] !== "local" && (projects === null || projects.includes(t.project)))
+      // A 手元だけ project's turns go only to the owner's PC (seesLocalProjects).
+      .filter((t) => (local[t.project] !== "local" || this.seesLocalProjects(actor)) && (projects === null || projects.includes(t.project)))
       .slice(0, 20);
     return { ok: true, turns, attempts: true };
   }
@@ -1235,7 +1247,7 @@ export class Store {
       if (!(r.status === "waiting" || mine)) throw new BoardError("HANDOFF_CONFLICT", "This turn is not open");
       const item = this.loadItem(itemId) as Item;
       this.requireChatAllowed(item.project);
-      this.refuseLocalConversation(item.project);
+      this.refuseLocalConversation(item.project, actor);
       if (projects !== null && !projects.includes(item.project))
         throw new BoardError("FORBIDDEN", `Project ${item.project} is not one this worker takes`);
       const handoff = this.loadHandoff(itemId);
@@ -2575,7 +2587,8 @@ export class Store {
       const itemId = requiredStr(obj, "item_id");
       const request = requiredStr(obj, "request_id");
       const to = requiredStr(obj, "to");
-      if (!MUSE_CHAT_ID.test(itemId) || !isChatTarget(to))
+      // The owner's PC is a conversation partner, not a replacement for MuseDev's request (as before 2026-12-06).
+      if (!MUSE_CHAT_ID.test(itemId) || !isChatTarget(to) || isLocalTarget(to))
         throw invalid("Select a specific supported replacement for the MuseDev chat");
       return this.tx(() => {
         const item = this.loadItem(itemId);
@@ -2669,8 +2682,10 @@ export class Store {
         if (known === 0 && project !== CHAT_PROJECT && !newRepository) throw new BoardError("NOT_FOUND", "No such project");
         const registered = [...this.statusOnlyMap.keys()].find(name => name.toLowerCase() === project.toLowerCase());
         this.requireChatAllowed(registered ?? project);
-        if (this.projectIsLocal(project))
-          throw new BoardError("FORBIDDEN", `Project ${project} is 手元だけ: its work is not talked over with an AI outside the PC`);
+        // Into a 手元だけ project is fine (the PC talks it over from then on); out of one is not:
+        // the conversation so far would go to the partners off the PC (2026-12-06).
+        if (this.projectIsLocal(item.project) && !this.projectIsLocal(project))
+          throw new BoardError("FORBIDDEN", `Project ${item.project} is 手元だけ: its conversation does not move to a project talked over outside the PC`);
         // Not internal: a request that is still open keeps the work where it was handed over.
         return this.upsertItem(actor, { item_id: itemId, project });
       });

@@ -1222,7 +1222,9 @@ check("every element the chat page's script looks up is on the page", chatScript
   check("the board's choice for 手元だけ work skips the server", chosen === "local-claude", String(chosen));
   const req3 = (await localHandoffOf("stop1"))?.request_id;
   check("the PC takes 手元だけ work", (await call(K.local, "board_accept_handoff", { item_id: "stop1", request_id: req3 })).ok === true);
-  check("talking to the server about 手元だけ work is refused", (await ownerCode({ op: "chat_send", item_id: "stop2", text: "hello" })) === "403 FORBIDDEN");
+  // 手元だけ work is talked over with the PC only (2026-12-06): the server and Claude Duet are refused.
+  check("talking to the server about 手元だけ work is refused", (await ownerCode({ op: "chat_send", item_id: "stop2", text: "hello", to: "vps-claude" })) === "403 FORBIDDEN");
+  check("talking to Claude Duet about 手元だけ work is refused", (await ownerCode({ op: "chat_send", item_id: "stop2", text: "hello", to: "duet" })) === "403 FORBIDDEN");
   check("a project goes back to どこでもよい", (await ownerCode({ op: "scope", project: "scoped", scope: "any" })) === "200 OK");
   page = await (await fetch(`${base}/api/board`, { headers: jar })).json();
   check("the page data no longer lists it", page.scopes?.scoped === undefined);
