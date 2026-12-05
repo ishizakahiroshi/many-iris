@@ -48,6 +48,16 @@ jobs:
         working-directory: picker
         run: npm test
 
+      # The receiver capacity of the optional core-fixture executor needs
+      # node:sqlite (Node 22.13+), so it stays out of `npm test` (engines >=18).
+      # Not run here: core-fixture-e2e.mjs, which needs a separately reviewed
+      # Core binary and its SHA-256, and the real-Core checks in
+      # local-worker.test.mjs and picker-e2e.test.mjs, which run only when that
+      # binary is supplied. A green run is no evidence for a pinned Core.
+      - name: Picker capacity fixture tests
+        working-directory: picker
+        run: npm run test:capacity
+
       # The VPS patrol's judgement of closed Issues and PRs (picker/nightly, standard library only).
       - name: Nightly review tests
         run: python3 -m unittest discover -s picker/nightly

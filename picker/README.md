@@ -300,3 +300,8 @@ The default `capture` mode verifies a recorded response. With a Core built
 with its synthetic runtime feature, `PICKER_CORE_FIXTURE_MODE=process`
 exercises Core's fixed local child process. Both modes require the configured
 binary digest. The board item supplies only the run identity.
+
+CI runs the capacity tests (`npm run test:capacity`, Node 24) but not this
+check, because it has no reviewed Core binary. A green CI run therefore says
+nothing about a pinned Core; record this check as not run unless it was run
+with the reviewed binary and digest.
