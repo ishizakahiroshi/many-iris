@@ -14,7 +14,7 @@ const { Store, DEFAULT_LIMITS, CHAT_TEXT_MAX, CHAT_GUIDANCE } = await import('..
 
 const owner = 'page:owner';
 const worker = 'vps-claude';
-function fixture() {
+function fixture(ciOwner = null) {
   const db = new DatabaseSync(':memory:');
   let n = 0;
   let depth = 0;
@@ -31,7 +31,7 @@ function fixture() {
       catch (e) { db.exec('ROLLBACK TO ' + id); db.exec('RELEASE ' + id); throw e; }
       finally { --depth; }
     },
-  }, DEFAULT_LIMITS, null, [], new Map());
+  }, DEFAULT_LIMITS, null, [], new Map(), undefined, ciOwner);
   store.init();
   const write = (obj) => store.ownerWrite(owner, obj, (_day, prefix) => (prefix || 'test/') + ++n);
   const add = (title) => write({ op: 'add', project: 'chat', title }).item.item_id;
@@ -355,6 +355,9 @@ test('writers off the PC do not see a 手元だけ project: not listed, no such 
     assert.equal(refused(() => store.hideLocalFrom(outside, 'board_request_status', { item_id: handed })), 'NOT_FOUND');
     assert.equal(refused(() => store.hideLocalFrom(outside, 'board_resolve_dispatch', { request_id: request })), 'NOT_FOUND');
     assert.equal(refused(() => store.hideLocalFrom(outside, 'board_upsert_item', { item_id: 'x/1', project: 'secret', title: 't', kind: 'task' })), 'FORBIDDEN');
+    assert.equal(refused(() => store.hideLocalFrom(outside, 'board_upsert_item', { item_id: open, project: 'secret' })), 'FORBIDDEN', 'nor moved into it');
+    assert.equal(refused(() => store.hideLocalFrom(outside, 'board_upsert_item', { item_id: 'x/2', project: 'open', parent_id: secret })), 'PARENT_NOT_FOUND', 'a parent there is no such parent');
+    assert.equal(refused(() => store.hideLocalFrom(outside, 'board_upsert_item', { item_id: 'x/2', project: 'open', parent_id: open })), null);
     assert.equal(refused(() => store.hideLocalFrom(outside, 'board_add_event', { item_id: open })), null, 'other projects as before');
     assert.deepEqual(store.myWork(outside, {}).scopes, {}, 'not even the name');
   }
@@ -367,6 +370,35 @@ test('writers off the PC do not see a 手元だけ project: not listed, no such 
   assert.deepEqual(projectsIn(store.listForTool({})), ['open', 'secret'], 'the owner (default) sees everything');
   write({ op: 'scope', project: 'secret', scope: 'any' });
   assert.deepEqual(projectsIn(store.listForTool({}, 'vps-claude')), ['open', 'secret'], 'unmarked, shown again');
+});
+
+test('the owner asks the PC to add a repository to its list; a company repository becomes 手元だけ', () => {
+  const { store, write } = fixture('me-owner');
+  const mine = write({ op: 'local_list_add', repo: 'tool', day: '20261205' });
+  assert.equal(mine.item.project, 'iris-local-list');
+  assert.equal(mine.item.title, '手元の管理リストに足す: me-owner/tool', 'a name alone is the owner\'s own account');
+  assert.equal(mine.handoff.to, 'local-claude');
+  assert.equal(mine.handoff.requested_by, owner, 'handed over by the owner on the page');
+  assert.equal(mine.local_only, false);
+  assert.deepEqual(store.projectScopes(), { 'iris-local-list': 'local' }, 'the requests themselves stay on the PC side');
+  const again = write({ op: 'local_list_add', repo: 'me-owner/tool' });
+  assert.equal(again.changed, false, 'one open request per repository');
+  assert.equal(again.item.item_id, mine.item.item_id);
+
+  const company = write({ op: 'local_list_add', repo: 'acme-corp/sab' });
+  assert.equal(company.item.title, '手元の管理リストに足す: acme-corp/sab');
+  assert.equal(company.local_only, true);
+  assert.equal(store.projectScopes().sab, 'local', 'another account\'s repository is 手元だけ at once');
+  for (const outside of ['vps-claude', 'muse-main'])
+    assert.ok(!store.listForTool({}, outside).items.some((i) => i.project === 'iris-local-list'), outside + ' does not see the requests');
+  for (const repo of ['a/b/c', '../x', 'acme/..', '-x/y', 'acme/x.git', 'acme/', ''])
+    assert.equal(refused(() => write({ op: 'local_list_add', repo })), 'INVALID', repo);
+  assert.equal(refused(() => store.ownerWrite('vps-claude', { op: 'local_list_add', repo: 'acme/x' }, () => 'x/1')), 'FORBIDDEN');
+  assert.equal(refused(() => fixture().write({ op: 'local_list_add', repo: 'tool' })), 'INVALID', 'a name alone needs the owner\'s account');
+
+  // The PC reads its requests, but they are not a repository on its list.
+  store.myWork('local-claude', { project: 'iris-local-list' });
+  assert.deepEqual(store.localTakes()['local-claude'].projects, []);
 });
 
 test('a conversation moves to another project between turns only', () => {

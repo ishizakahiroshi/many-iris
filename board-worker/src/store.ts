@@ -242,6 +242,12 @@ const ROUTINE_END = `CREATE TRIGGER IF NOT EXISTS routine_end AFTER UPDATE OF st
 export const CHAT_TEXT_MAX = 20000;
 /** The project of a chat started with no project (the chat page's 案件なし). */
 export const CHAT_PROJECT = "chat";
+/** The project of the owner's requests to add a repository to the PC's list (board.json repos), 2026-12-05.
+ * It is 手元だけ: a company repository's name in a title is not shown off the owner's PC. */
+export const LOCAL_LIST_PROJECT = "iris-local-list";
+/** The title the PC's worker reads (picker/workers/local-claude.mjs keeps the same form). */
+export const LOCAL_LIST_TITLE = "手元の管理リストに足す: ";
+const GITHUB_REPO = /^([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9_][A-Za-z0-9._-]{0,99})$/;
 /** The server's workers, on the owner's own server (owner decision 2026-11-21). */
 const SERVER_CHAT_TARGETS = ["vps-claude", "vps-devin"] as const;
 /** Who can be talked to: the server's workers and Claude Duet (owner decision 2026-12-01).
@@ -312,7 +318,7 @@ export function localTakesText(takes: Record<string, { projects: string[] | null
     "Irisの手元のPC（管理リスト）。持ち主のPCで動く担当は、次の案件の仕事だけを受ける。",
     ...Object.entries(takes).map(([actor, t]) => `${actor}: ${t.projects === null ? "すべての案件" : t.projects.join("・") || "なし"}（最後の見回り ${when(t.at)}）`),
     `この会話の案件は ${project === CHAT_PROJECT ? `決まっていない（${CHAT_PROJECT}）` : project}。依頼の案はこの会話の案件で作られる。`,
-    "手元に回す仕事の案件がこのリストに無いときは、依頼の案を書かず、返事の1行目に「〈案件〉は手元の管理リストに入っていないので、手元には回せません」と書く。案件がこの会話の案件と違うときは、持ち主に見出しの「案件を変える」で変えてもらう。",
+    "手元に回す仕事の案件がこのリストに無いときは、依頼の案を書かず、返事の1行目に「〈案件〉は手元の管理リストに入っていないので、手元には回せません」と書き、持ち主は画面の「手元の管理リストに足す」で足せると添える。案件がこの会話の案件と違うときは、持ち主に見出しの「案件を変える」で変えてもらう。",
   ].join("\n");
 }
 
@@ -854,8 +860,14 @@ export class Store {
         ? this.sql.exec("SELECT project FROM board_items WHERE handoff_request=?", args.request_id).toArray() as Row[]
         : [];
     if (rows.length && this.projectIsLocal(str(rows[0].project))) throw new BoardError("NOT_FOUND", "No such item");
-    if (tool === "board_upsert_item" && !rows.length && typeof args.project === "string" && this.projectIsLocal(args.project))
-      throw new BoardError("FORBIDDEN", "Only the owner's PC writes cards in this project");
+    // A parent in such a project is "no such parent", as a missing one is (no answer tells it apart).
+    if (typeof args.parent_id === "string") {
+      const parent = this.sql.exec("SELECT project FROM board_items WHERE item_id=?", args.parent_id).toArray() as Row[];
+      if (parent.length && this.projectIsLocal(str(parent[0].project))) throw new BoardError("PARENT_NOT_FOUND", "The parent item does not exist");
+    }
+    // Neither a new card nor a moved one goes into such a project from off the PC.
+    if (tool === "board_upsert_item" && typeof args.project === "string" && this.projectIsLocal(args.project))
+      throw new BoardError("FORBIDDEN", "Operation unavailable");
   }
   /** Refuses a destination outside a 手元だけ project's range (owner and hold are not takers, so they stay allowed). */
   private checkScope(project: string, to: string | null): void {
@@ -875,7 +887,8 @@ export class Store {
     for (const actor of [...new Set(rows.map((r) => str(r.actor)))].sort()) {
       const mine = rows.filter((r) => str(r.actor) === actor);
       const at = Math.max(...mine.map((r) => num(r.at)));
-      const pass = mine.filter((r) => num(r.at) >= at - LOCAL_PASS_MS).map((r) => str(r.project));
+      // The PC also reads its "add to the list" requests (LOCAL_LIST_PROJECT): not a repository on its list.
+      const pass = mine.filter((r) => num(r.at) >= at - LOCAL_PASS_MS).map((r) => str(r.project)).filter((p) => p !== LOCAL_LIST_PROJECT);
       out[actor] = { projects: pass.includes("") ? null : [...new Set(pass)].sort(), at };
     }
     return out;
@@ -2571,6 +2584,36 @@ export class Store {
         return { ok: true, changed: true, item, handoff: this.loadHandoff(itemId) };
       });
     }
+    if (op === "local_list_add") {
+      // {op:"local_list_add", repo, day}: the owner asks the PC to add a GitHub repository to its list
+      // (board.json repos), 2026-12-05. A card in LOCAL_LIST_PROJECT handed to local-claude; the PC's
+      // worker finds or clones the repository and adds it. "name" alone is the owner's own account.
+      // A repository of another account (a company's) makes its project 手元だけ at once.
+      if (actor !== "page:owner") throw new BoardError("FORBIDDEN", "Only the owner may add a repository to the PC's list");
+      onlyKeys(obj, ["op", "repo", "day"]);
+      const raw = requiredStr(obj, "repo").trim();
+      const repo = raw.includes("/") ? raw : this.ciOwner ? `${this.ciOwner}/${raw}` : "";
+      const m = GITHUB_REPO.exec(repo);
+      if (!m || m[2] === "." || m[2] === ".." || m[2].endsWith(".git")) throw invalid("repo must be owner/name of a GitHub repository (or name of the owner's own)");
+      const day = optionalStr(obj, "day");
+      const title = LOCAL_LIST_TITLE + repo;
+      return this.tx(() => {
+        const open = this.sql.exec(
+          "SELECT item_id FROM board_items WHERE project=? AND title=? AND handoff_state IN ('requested','accepted') LIMIT 1", LOCAL_LIST_PROJECT, title,
+        ).toArray() as Row[];
+        if (open.length) {
+          const item = this.loadItem(str(open[0].item_id));
+          return { ok: true, changed: false, item, handoff: item ? this.loadHandoff(item.item_id) : null };
+        }
+        const scopes: Record<string, string> = { ...this.projectScopes(), [LOCAL_LIST_PROJECT]: "local" };
+        const company = this.ciOwner === null || m[1].toLowerCase() !== this.ciOwner.toLowerCase();
+        if (company) scopes[m[2]] = "local";
+        this.putSetting("project_scopes", scopes, actor);
+        const made = this.upsertItem(actor, { item_id: newId(day), project: LOCAL_LIST_PROJECT, kind: "task", title, state: "planned", expected_revision: 0 });
+        this.handOver(actor, made.item, day, "local-claude", newId, browser);
+        return { ok: true, changed: true, item: made.item, handoff: this.loadHandoff(made.item.item_id), project: m[2], local_only: company };
+      });
+    }
     if (op === "chat_proposal") {
       // {op:"chat_proposal", item_id, seq, day}: the owner's tap on a worker's proposal (2026-12-05).
       // A card in the conversation's project, handed to the proposed worker as the owner hands work.
@@ -2844,7 +2887,7 @@ export class Store {
         throw new BoardError("FORBIDDEN", "Only work (kind task) can be closed from the page");
       return this.closeItem(actor, closeArgs);
     }
-    throw invalid("op must be add, attach, move, hand, continue, route, take_back, order, chat_send, chat_proposal, chat_project, pause, scope, routine, mark_unknown, release, resume or close");
+    throw invalid("op must be add, attach, move, hand, continue, route, take_back, order, chat_send, chat_proposal, chat_project, local_list_add, pause, scope, routine, mark_unknown, release, resume or close");
   }
 
   /** One routine as the page shows it (see routineOf), or null. */

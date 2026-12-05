@@ -234,6 +234,38 @@
     });
     return box;
   }
+  // The owner asks the PC to add a GitHub repository to its list (op local_list_add, 2026-12-05):
+  // the PC finds or clones it on its next patrol. Another account's repository (a company's) becomes 手元だけ.
+  let listAddDraft = null; // what the owner typed there, kept across the 8-second redraw
+  function listAddForm(name) {
+    const form = el('form', 'chat-list-add');
+    const input = el('input');
+    input.value = listAddDraft ?? name;
+    input.addEventListener('input', () => { listAddDraft = input.value; });
+    input.placeholder = 'リポジトリ名（会社のものは 持ち主/名前）';
+    input.maxLength = 140;
+    input.setAttribute('aria-label', '手元の管理リストに足すリポジトリ');
+    const add = el('button', null, '手元の管理リストに足す');
+    add.type = 'submit';
+    form.append(input, add);
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const repo = input.value.trim();
+      if (!repo || add.disabled) return;
+      add.disabled = true;
+      const done = await write({ op: 'local_list_add', repo, day: today() });
+      add.disabled = false;
+      if (!done.ok) {
+        $('chat-status').textContent = done.text === errors.INVALID ? 'GitHub のリポジトリ名（会社のものは 持ち主/名前）を入れてください。' : done.text;
+        return;
+      }
+      const a = done.answer;
+      $('chat-status').textContent = (a.changed === false ? 'もう頼んであります。' : '') +
+        '手元の PC が次の見回り（5 分おき）で足します。足せたら、この依頼の案にボタンが出ます。' +
+        (a.local_only ? '「' + a.project + '」は手元だけの案件にしました（VPS と外の AI には見せません）。' : '');
+    });
+    return form;
+  }
   // A request the worker proposes: one tap hands it over in this project (op chat_proposal).
   function proposalCard(p, seq) {
     const card = el('div', 'chat-proposal');
@@ -252,7 +284,8 @@
       const list = (reach.projects || []).join('・') || 'なし';
       card.append(el('p', 'chat-proposal-note', project === NO_PROJECT
         ? 'この会話は案件が決まっていないので、手元には回せません。見出しの「案件を変える」で案件を選んでください（手元が受ける案件: ' + list + '）。'
-        : '「' + project + '」は手元の PC の管理リストに入っていないので、手元には回せません（手元が受ける案件: ' + list + '。足すときは手元の board.json の repos）。'));
+        : '「' + project + '」は手元の PC の管理リストに入っていないので、手元には回せません（手元が受ける案件: ' + list + '）。'));
+      card.append(listAddForm(project === NO_PROJECT ? '' : project));
       return card;
     }
     const send = el('button', null, workerLabel(p.to) + ' に任せる');
@@ -312,6 +345,8 @@
   }
   function showConversation(data) {
     shown = data;
+    // Not redrawn while the owner types a repository name in the log (the next refresh catches up).
+    if (document.activeElement?.closest?.('#chat-log .chat-list-add')) return;
     $('chat-title').textContent = data.item.title;
     $('chat-meta').textContent = (data.item.project === NO_PROJECT ? '案件なし' : data.item.project) + '　/　' + (states[data.item.state] || data.item.state);
     const log = $('chat-log');
@@ -438,6 +473,7 @@
     $('chat-notifications').href = id ? '/notifications?item=' + encodeURIComponent(id) : '/notifications';
     discardPending();
     chosenPartner = null;
+    listAddDraft = null;
     $('chat-reconfirm').hidden = true;
     $('chat-project-form').hidden = true;
     $('chat-partner-note').textContent = '';
