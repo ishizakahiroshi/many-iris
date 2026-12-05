@@ -1203,8 +1203,12 @@ check("every element the chat page's script looks up is on the page", chatScript
   check("the page data lists the 手元だけ projects", page.scopes?.scoped === "local");
   check("a 手元だけ project refuses a destination outside the PC", (await ownerCode({ op: "route", item_id: "stop1", to: "vps-claude" })) === "403 FORBIDDEN");
   check("a 手元だけ project cannot be routed to dots", (await ownerCode({ op: "route", item_id: "stop1", to: "dots" })) === "403 FORBIDDEN");
-  check("a writer cannot route 手元だけ work outside the PC either", code(await call(K.alpha, "board_route_handoff", { item_id: "stop1", to: "devin" })) === "FORBIDDEN");
+  // A writer off the PC does not see 手元だけ work at all (agent-rules, 2026-12-05): it is "no such item".
+  check("a writer off the PC does not find 手元だけ work to route", code(await call(K.alpha, "board_route_handoff", { item_id: "stop1", to: "devin" })) === "NOT_FOUND");
+  check("a writer off the PC does not get 手元だけ work in its list", !(await call(K.alpha, "board_list", { since_seq: 999999 })).items.some((i) => i.project === "scoped"));
   check("a 手元だけ project may still go on hold", (await ownerCode({ op: "route", item_id: "stop1", to: "hold" })) === "200 OK");
+  // From here the 手元だけ work is read as the PC sees it.
+  const localHandoffOf = async (id) => (await call(K.local, "board_list", { since_seq: 999999 })).items.find((i) => i.item_id === id)?.handoff;
   // The board's choice for a 手元だけ project goes down the PC's part of the order only.
   await call(K.local, "board_my_work", {});
   await call(K.vps, "board_my_work", {});
@@ -1213,10 +1217,10 @@ check("every element the chat page's script looks up is on the page", chatScript
   let chosen = null;
   for (let n = 0; n < 20 && (chosen === null || chosen === undefined); n++) {
     await new Promise((res) => setTimeout(res, 250));
-    chosen = (await handoffOf("stop1"))?.to;
+    chosen = (await localHandoffOf("stop1"))?.to;
   }
   check("the board's choice for 手元だけ work skips the server", chosen === "local-claude", String(chosen));
-  const req3 = (await handoffOf("stop1"))?.request_id;
+  const req3 = (await localHandoffOf("stop1"))?.request_id;
   check("the PC takes 手元だけ work", (await call(K.local, "board_accept_handoff", { item_id: "stop1", request_id: req3 })).ok === true);
   check("talking to the server about 手元だけ work is refused", (await ownerCode({ op: "chat_send", item_id: "stop2", text: "hello" })) === "403 FORBIDDEN");
   check("a project goes back to どこでもよい", (await ownerCode({ op: "scope", project: "scoped", scope: "any" })) === "200 OK");

@@ -336,6 +336,39 @@ test('the PC list is its last pass; a newer project and an unfiltered patrol are
   assert.equal(store.localTakesProject('local-claude', 'gone'), true);
 });
 
+// --- a 手元だけ project is not shown to writers off the owner's PC (agent-rules, 2026-12-05) -------------
+test('writers off the PC do not see a 手元だけ project: not listed, no such item, no new card there', () => {
+  const { store, write } = fixture();
+  const secret = write({ op: 'add', project: 'secret', title: 'company work', new_repository: true }).item.item_id;
+  store.addEvent(owner, { item_id: secret, kind: 'note', text: 'company detail' });
+  const open = write({ op: 'add', project: 'open', title: 'open work', new_repository: true }).item.item_id;
+  const handed = write({ op: 'add', project: 'secret', title: 'handed', new_repository: true }).item.item_id;
+  const request = write({ op: 'hand', item_id: handed, to: 'local-claude' }).handoff.request_id;
+  const projectsIn = (data) => [...new Set([...data.items.map((i) => i.project), ...data.events.map((e) => e.project)])].sort();
+  assert.deepEqual(projectsIn(store.listForTool({}, 'vps-claude')), ['open', 'secret'], 'before the mark everyone sees it');
+  write({ op: 'scope', project: 'secret', scope: 'local' });
+
+  for (const outside of ['vps-claude', 'muse-main', 'dots']) {
+    assert.deepEqual(projectsIn(store.listForTool({}, outside)), ['open'], outside);
+    assert.deepEqual(projectsIn(store.listForTool({ project: 'secret' }, outside)), [], outside + ' asking by name');
+    assert.equal(refused(() => store.hideLocalFrom(outside, 'board_add_event', { item_id: secret })), 'NOT_FOUND');
+    assert.equal(refused(() => store.hideLocalFrom(outside, 'board_request_status', { item_id: handed })), 'NOT_FOUND');
+    assert.equal(refused(() => store.hideLocalFrom(outside, 'board_resolve_dispatch', { request_id: request })), 'NOT_FOUND');
+    assert.equal(refused(() => store.hideLocalFrom(outside, 'board_upsert_item', { item_id: 'x/1', project: 'secret', title: 't', kind: 'task' })), 'FORBIDDEN');
+    assert.equal(refused(() => store.hideLocalFrom(outside, 'board_add_event', { item_id: open })), null, 'other projects as before');
+    assert.deepEqual(store.myWork(outside, {}).scopes, {}, 'not even the name');
+  }
+  for (const inside of ['local-claude', owner]) {
+    assert.deepEqual(projectsIn(store.listForTool({}, inside)), ['open', 'secret'], inside);
+    assert.equal(refused(() => store.hideLocalFrom(inside, 'board_add_event', { item_id: secret })), null, inside);
+  }
+  assert.equal(store.myWork('local-claude', {}).items.some((i) => i.item_id === handed), true, 'the PC still gets its work');
+  assert.deepEqual(store.myWork('local-claude', {}).scopes, { secret: 'local' });
+  assert.deepEqual(projectsIn(store.listForTool({})), ['open', 'secret'], 'the owner (default) sees everything');
+  write({ op: 'scope', project: 'secret', scope: 'any' });
+  assert.deepEqual(projectsIn(store.listForTool({}, 'vps-claude')), ['open', 'secret'], 'unmarked, shown again');
+});
+
 test('a conversation moves to another project between turns only', () => {
   const { store, write, add, send } = fixture();
   const other = write({ op: 'add', project: 'demo', title: 'a card in demo', new_repository: true }).item;

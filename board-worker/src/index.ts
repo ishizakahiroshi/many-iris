@@ -192,6 +192,12 @@ export class BoardStore extends DurableObject<Env> {
       try { this.store.noteSeen(actor, Date.now()); } catch { /* the call goes on */ }
     }
     if (tool === "board_chat_attachment") return this.readAttachmentTool(actor, args);
+    // A 手元だけ project's cards are "no such item" to writers off the owner's PC (2026-12-05).
+    // Conversations refuse them on their own; the board's dispatcher keeps seeing every card.
+    if (actor !== DISPATCH_ACTOR && !tool.startsWith("board_chat_")) {
+      const hidden = guarded(() => { this.store.hideLocalFrom(actor, tool, args); return { ok: true }; });
+      if (hidden.ok === false) return hidden;
+    }
     const result = guarded(() => {
       switch (tool) {
         case "board_upsert_item":
@@ -203,7 +209,7 @@ export class BoardStore extends DurableObject<Env> {
         case "board_close_item":
           return this.store.closeItem(actor, args);
         case "board_list":
-          return this.store.listForTool(args);
+          return this.store.listForTool(args, actor);
         case "board_my_work":
           return this.store.myWork(actor, args, policy === "restricted");
         case "board_report_identity_wait":

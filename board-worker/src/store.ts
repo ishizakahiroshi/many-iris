@@ -836,6 +836,27 @@ export class Store {
     if (this.projectIsLocal(project))
       throw new BoardError("FORBIDDEN", `Project ${project} is 手元だけ: its conversation is not read outside the PC`);
   }
+  /** Who sees a 手元だけ project: the owner's page and the writers on the owner's PC (local-*). Writers elsewhere
+   * (the VPS, outside AIs) are not shown its cards, notes or name (agent-rules common.md, 2026-12-05). */
+  seesLocalProjects(actor: string): boolean {
+    return actor === "page:owner" || isLocalTarget(actor);
+  }
+  /**
+   * Before a writer's tool runs: a card of a 手元だけ project, named by item_id or request_id, is "no such
+   * item" to a writer off the owner's PC, and such a writer cannot put a new card in that project.
+   * Conversations and attachments refuse them on their own (refuseLocalConversation).
+   */
+  hideLocalFrom(actor: string, tool: string, args: Record<string, unknown>): void {
+    if (this.seesLocalProjects(actor) || Object.keys(this.projectScopes()).length === 0) return;
+    const rows = typeof args.item_id === "string"
+      ? this.sql.exec("SELECT project FROM board_items WHERE item_id=?", args.item_id).toArray() as Row[]
+      : typeof args.request_id === "string"
+        ? this.sql.exec("SELECT project FROM board_items WHERE handoff_request=?", args.request_id).toArray() as Row[]
+        : [];
+    if (rows.length && this.projectIsLocal(str(rows[0].project))) throw new BoardError("NOT_FOUND", "No such item");
+    if (tool === "board_upsert_item" && !rows.length && typeof args.project === "string" && this.projectIsLocal(args.project))
+      throw new BoardError("FORBIDDEN", "Only the owner's PC writes cards in this project");
+  }
   /** Refuses a destination outside a 手元だけ project's range (owner and hold are not takers, so they stay allowed). */
   private checkScope(project: string, to: string | null): void {
     if (to === null || UNTAKEN_TARGETS.has(to) || isLocalTarget(to) || !this.projectIsLocal(project)) return;
@@ -2295,7 +2316,8 @@ export class Store {
        ORDER BY handoff_at, item_id LIMIT 200`,
       actor, actor, restricted ? actor : null, actor, project, project,
     ).toArray() as Row[];
-    const items = rows.map((r) => {
+    const sees = this.seesLocalProjects(actor);
+    const items = rows.filter((r) => sees || !this.projectIsLocal(str(r.project))).map((r) => {
       const item = rowItem(r);
       return { ...(restricted ? withoutParent(item) : item), handoff: this.handoffOf(r) };
     });
@@ -2305,7 +2327,7 @@ export class Store {
       ).one() as Row).n)
       : 0;
     const result = restricted ? { ok: true, paused: pause.paused, items }
-      : { ok: true, paused: pause.paused, items, chat_turns: turns, scopes: this.projectScopes() };
+      : { ok: true, paused: pause.paused, items, chat_turns: turns, scopes: sees ? this.projectScopes() : {} };
     if (!pause.paused) {
       try {
         // No arbitrary project names in storage: a scoped read only records an existing project.
@@ -2320,8 +2342,9 @@ export class Store {
     return result;
   }
 
-  /** The `board_list` tool: arguments `project` and `since_seq`. */
-  listForTool(input: unknown): Record<string, unknown> {
+  /** The `board_list` tool: arguments `project` and `since_seq`. A writer off the owner's PC
+   * does not get the cards and events of a 手元だけ project (seesLocalProjects). */
+  listForTool(input: unknown, actor = "page:owner"): Record<string, unknown> {
     const obj = asObject(input);
     onlyKeys(obj, ["project", "since_seq"]);
     const project = optionalStr(obj, "project");
@@ -2330,7 +2353,14 @@ export class Store {
       if (!nonNegativeInteger(obj.since_seq)) throw invalid("since_seq must be a non-negative integer");
       since = obj.since_seq;
     }
-    return this.list(project, since, LIST_EVENT_LIMIT, false);
+    const data = this.list(project, since, LIST_EVENT_LIMIT, false);
+    if (this.seesLocalProjects(actor) || Object.keys(this.projectScopes()).length === 0) return data;
+    const shown = (p: unknown) => !this.projectIsLocal(str(p as SqlStorageValue));
+    return {
+      ...data,
+      items: (data.items as { project: string }[]).filter((i) => shown(i.project)),
+      events: (data.events as { project: string }[]).filter((e) => shown(e.project)),
+    };
   }
 
   /** The data of the page. `can_write` tells the page that this board takes
