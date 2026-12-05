@@ -627,8 +627,9 @@ import { mountConfirmations } from './confirmations.js';
   // Messages go to the board (op chat_send); a worker on the server takes the
   // turn within a minute, Claude Duet when it next looks at the board (every
   // few hours); either continues from the whole conversation and answers. The
-  // page asks the board again every few seconds while open.
-  const chatTargets = [['vps-claude', 'VPS の claude -p'], ['vps-devin', 'Devin（VPS）'], ['duet', 'Claude Duet']];
+  // owner's PC answers while it is on (2026-12-06). The page asks the board
+  // again every few seconds while open.
+  const chatTargets = [['vps-claude', 'VPS の claude -p'], ['vps-devin', 'Devin（VPS）'], ['duet', 'Claude Duet'], ['local-claude', '手元 PC の claude -p']];
   const isTalker = (who) => chatTargets.some(([t]) => t === who);
   function canTalk(item) {
     if (item.kind !== 'task') return false;

@@ -8,7 +8,11 @@
 // to the chosen partner at once.
 (() => {
   const $ = (id) => document.getElementById(id);
-  const partners = [['vps-claude', 'VPS の claude -p'], ['vps-devin', 'Devin（VPS）'], ['duet', 'Claude Duet']];
+  const partners = [['vps-claude', 'VPS の claude -p'], ['vps-devin', 'Devin（VPS）'], ['duet', 'Claude Duet'], ['local-claude', '手元 PC の claude -p']];
+  // The owner's PC answers while it is on, and only in a project on its list (board.json's repos);
+  // a 手元だけ project's work is talked over with it only (2026-12-06).
+  const localPc = 'local-claude';
+  const localWhen = '手元の PC が動いていれば 1〜数分で届きます（PC が止まっている間は、次に動いたときに届きます）';
   // Claude Duet looks at the board on its own schedule (every few hours), so its
   // answer does not come within minutes like the server's workers' answers.
   const duet = 'duet';
@@ -18,10 +22,10 @@
   const isMuseChat = (id) => typeof id === 'string' && id.startsWith('chat-muse/');
   const partnerLabel = (who) => who === museDev ? 'MuseDev' : (partners.find(([t]) => t === who) || [null, who])[1];
   const isPartner = (who) => partners.some(([t]) => t === who);
-  // A new chat with a worker on the owner's server starts as a conversation: the first
+  // A new chat with a worker on the owner's server or PC starts as a conversation: the first
   // message goes whole (with its attachments) and the answer comes in the chat (2026-12-05).
   // Claude Duet and MuseDev are still handed the work, whose title is the first message.
-  const isServerPartner = (who) => who === 'vps-claude' || who === 'vps-devin';
+  const isServerPartner = (who) => who === 'vps-claude' || who === 'vps-devin' || who === localPc;
   const START_TITLE_MAX = 200;
   const startLimit = (who) => (isServerPartner(who) ? 20000 : START_TITLE_MAX);
   // The card's title: the first line of the message, kept short.
@@ -392,7 +396,9 @@
       wait = '受理後の実行状態が不明です。自動でやり直しません。';
     } else if (!h && linked) {
       wait = '現在の依頼はありません。取り下げられた依頼を自動で送り直しません。';
-    } else if (open && open.status === 'waiting') wait = open.to === duet ? duetWhen + 'に拾います。' + duetHurry : partnerLabel(open.to) + ' が 1 分以内に拾います…';
+    } else if (open && open.status === 'waiting') wait = open.to === duet ? duetWhen + 'に拾います。' + duetHurry
+      : open.to === localPc ? '返事は、' + localWhen + '…'
+      : partnerLabel(open.to) + ' が 1 分以内に拾います…';
     else if (open && open.status === 'taken') {
       const minutes = Math.max(1, Math.round((Date.now() - open.at) / 60000));
       wait = partnerLabel(open.to) + ' が考えています（' + minutes + ' 分）…' + (minutes >= 30
@@ -411,6 +417,9 @@
     if (confirm.dataset.seq !== confirmationSeq) confirm.checked = false;
     confirm.dataset.seq = confirmationSeq;
     const partner = $('chat-partner');
+    // A 手元だけ project is talked over with the owner's PC only: the other partners are not offered.
+    for (const o of partner.options) o.disabled = Boolean(data.project_local) && o.value !== localPc;
+    if (data.project_local && chosenPartner && chosenPartner !== localPc) chosenPartner = null;
     if (document.activeElement !== partner) partner.value = chosenPartner || data.partner || 'vps-claude';
     const blocked = Boolean(open) || (linked && h?.state !== 'completed');
     // The project may change between turns, and not while a request on this card is open.
@@ -795,13 +804,15 @@
       clearSubmission();
       $('chat-start-status').textContent = '次の送信で別の依頼を作成します。';
     });
-    for (const id of ['chat-start-partner', 'chat-partner', 'chat-muse-replacement']) for (const [v, l] of partners) $(id).append(option(v, l));
+    for (const id of ['chat-start-partner', 'chat-partner', 'chat-muse-replacement'])
+      for (const [v, l] of partners) if (!(id === 'chat-muse-replacement' && v === localPc)) $(id).append(option(v, l));
     $('chat-start-partner').append(option(museDev, 'MuseDev'));
-    // When the answer comes depends on the partner: Duet only when it next looks.
+    // When the answer comes depends on the partner: Duet only when it next looks, the PC while it is on.
     const startTiming = () => {
       const who = $('chat-start-partner').value;
       $('chat-start-timing').textContent = who === duet
         ? '返事は、' + duetWhen + 'に届きます。' + duetHurry
+        : who === localPc ? '返事は、' + localWhen + '。手元が受ける案件（管理リストにある案件）を入れてください。'
         : '返事は 1〜数分で届きます。';
       $('chat-start-text').maxLength = startLimit(who);
       count();
@@ -903,6 +914,8 @@
         return;
       }
       if (newRepository && !/^[a-z0-9][a-z0-9._-]{0,59}$/i.test(project)) { status.textContent = '新規案件にはリポジトリ名だけを入力してください。'; return; }
+      // The PC works in a project's folder: a chat without a project cannot go to it.
+      if (to === localPc && project === NO_PROJECT) { status.textContent = '手元の PC に頼むときは、案件（手元の管理リストにあるリポジトリ）を入れてください。'; return; }
       const send = $('chat-start-send');
       if (send.disabled) return;
       if (to === museDev && startPending.length) {
@@ -987,6 +1000,10 @@
       if (current && !shown) { status.textContent = '会話を読み込んでいます。少し待ってください。'; return; }
       if (isMuseChat(current) && shown?.handoff?.state !== 'completed') return;
       if (!current || (!body && !pending.length)) { status.textContent = '書いてから送ってください。'; return; }
+      if ($('chat-partner').value === localPc && shown?.item?.project === NO_PROJECT) {
+        status.textContent = '案件が決まっていない会話は、手元の PC に送れません。見出しの「案件を変える」で、手元の管理リストにある案件を選んでください。';
+        return;
+      }
       const reconfirm = !$('chat-reconfirm').hidden;
       if (reconfirm && (!body || !$('chat-context-confirmed').checked)) {
         status.textContent = '今回の指示を書き、確認欄にチェックを入れてください。';
