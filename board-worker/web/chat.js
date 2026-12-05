@@ -18,6 +18,29 @@
   const isMuseChat = (id) => typeof id === 'string' && id.startsWith('chat-muse/');
   const partnerLabel = (who) => who === museDev ? 'MuseDev' : (partners.find(([t]) => t === who) || [null, who])[1];
   const isPartner = (who) => partners.some(([t]) => t === who);
+  // A new chat with a worker on the owner's server starts as a conversation: the first
+  // message goes whole (with its attachments) and the answer comes in the chat (2026-12-05).
+  // Claude Duet and MuseDev are still handed the work, whose title is the first message.
+  const isServerPartner = (who) => who === 'vps-claude' || who === 'vps-devin';
+  const START_TITLE_MAX = 200;
+  const startLimit = (who) => (isServerPartner(who) ? 20000 : START_TITLE_MAX);
+  // The card's title: the first line of the message, kept short.
+  // Voice input's fillers and a local folder's path are left out of the title (2026-12-05).
+  const FILLER_RE = /(えーっと|えーと|えっと|ええと|うーん)[、,\s]*/g;
+  const PATH_RE = /[A-Za-z]:[\\/][^\s]*/g;
+  const shortTitle = (text) => {
+    const line = text.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || '';
+    const clean = line.replace(PATH_RE, ' ').replace(FILLER_RE, '').replace(/\s+/g, ' ').trim();
+    return [...(clean || line.replace(/\s+/g, ' '))].slice(0, 80).join('');
+  };
+  // How long ago, in the list's words.
+  const age = (ms) => {
+    const minutes = Math.max(1, Math.round((Date.now() - Number(ms)) / 60000));
+    return minutes < 60 ? minutes + ' 分' : minutes < 48 * 60 ? Math.round(minutes / 60) + ' 時間' : Math.round(minutes / 1440) + ' 日';
+  };
+  const workerLabel = (who) => ({ 'local-claude': '手元の PC の Claude', 'muse-dev': 'MuseDev', dots: 'dots' })[who] || (who ? partnerLabel(who) : '看板が選ぶ担当');
+  // A conversation's request may be sent to another worker after it waited this long unaccepted.
+  const REROUTE_AFTER_MS = 60 * 60 * 1000;
   const states = { planned: '予定', in_progress: '進行中', waiting: '待ち', done: '完了', stopped: '停止' };
   const errors = {
     HANDOFF_CONFLICT: '前の返事を待っています。返事が来てから送ってください。',
@@ -27,6 +50,7 @@
     AUTH: 'ログインが切れています。このページを開き直してください。',
     FORBIDDEN: 'この操作はできません。',
     NOT_FOUND: '見つかりません。読み直してください。',
+    NOT_TAKEN: 'この案件は手元の PC の管理リストに入っていないので、手元には回せません。',
   };
   const NO_PROJECT = 'chat';
   const narrow = window.matchMedia('(max-width: 760px)');
@@ -111,15 +135,20 @@
   }
 
   // --- the list of conversations
+  // The conversation's own times: a change of state by someone else (a fold, a freeze) does not move it up.
   const activity = (item) => Math.max(
     Number(item.chat && item.chat.last_at) || 0,
     Number(item.handoff && item.handoff.requested_at) || 0,
-    Number(item.updated_at) || 0,
+    Number(item.created_at) || 0,
   );
+  // The owner's own conversations; work other AIs handed over is shown only when asked for.
+  const ownConversation = (item) => Boolean(item.chat) || item.handoff?.requested_by === 'page:owner';
+  let showOthers = false;
   function conversations() {
     if (!board || !Array.isArray(board.items)) return [];
     return board.items
       .filter((item) => item.kind === 'task' && (item.chat || isMuseChat(item.item_id) || (item.handoff && (isPartner(item.handoff.to) || isPartner(item.handoff.accepted_by) || item.handoff.to === museDev))))
+      .filter((item) => showOthers || ownConversation(item) || item.item_id === current)
       .sort((a, b) => activity(b) - activity(a));
   }
   function mark(item) {
@@ -129,7 +158,9 @@
     if (h?.state === 'requested' && h.to === museDev && !h.requester_declined_at) return ['wait', 'MuseDev に送信済み・未受理'];
     if (h?.state === 'accepted' && h.accepted_by === museDev) return ['work', 'MuseDev が受理'];
     if (h?.requester_declined_at) return ['wait', '受付条件により見送り'];
-    if (h && (h.state === 'requested' || h.state === 'accepted')) return ['work', '作業中'];
+    if (item.state === 'stopped') return ['stop', '止めた'];
+    if (h?.state === 'requested') return ['wait', '未受理（' + age(h.requested_at) + '）'];
+    if (h?.state === 'accepted') return ['work', '作業中'];
     return null;
   }
   function renderList() {
@@ -178,11 +209,105 @@
   }
 
   // --- one conversation
-  function bubble(role, who, at, text, ref, attachments) {
+  // A message's text; a part between ``` fences gets a copy button (drafts to hand on, 2026-12-05).
+  function textBlock(text) {
+    const box = el('div', 'chat-text');
+    String(text).split(/```[^\n]*\n?/).forEach((part, i) => {
+      if (i % 2 === 0) { if (part) box.append(document.createTextNode(part)); return; }
+      const wrap = el('div', 'chat-code');
+      const pre = el('pre', null, part.replace(/\n$/, ''));
+      const copy = el('button', 'quiet chat-copy', 'コピー');
+      copy.type = 'button';
+      copy.addEventListener('click', async () => {
+        try { await navigator.clipboard.writeText(pre.textContent); copy.textContent = 'コピーしました'; } catch {
+          const range = document.createRange();
+          range.selectNodeContents(pre);
+          const sel = getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+          copy.textContent = '選びました。Ctrl+C でコピー';
+        }
+        setTimeout(() => { copy.textContent = 'コピー'; }, 2500);
+      });
+      wrap.append(copy, pre);
+      box.append(wrap);
+    });
+    return box;
+  }
+  // The owner asks the PC to add a GitHub repository to its list (op local_list_add, 2026-12-05):
+  // the PC finds or clones it on its next patrol. Another account's repository (a company's) becomes 手元だけ.
+  let listAddDraft = null; // what the owner typed there, kept across the 8-second redraw
+  function listAddForm(name) {
+    const form = el('form', 'chat-list-add');
+    const input = el('input');
+    input.value = listAddDraft ?? name;
+    input.addEventListener('input', () => { listAddDraft = input.value; });
+    input.placeholder = 'リポジトリ名（会社のものは 持ち主/名前）';
+    input.maxLength = 140;
+    input.setAttribute('aria-label', '手元の管理リストに足すリポジトリ');
+    const add = el('button', null, '手元の管理リストに足す');
+    add.type = 'submit';
+    form.append(input, add);
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const repo = input.value.trim();
+      if (!repo || add.disabled) return;
+      add.disabled = true;
+      const done = await write({ op: 'local_list_add', repo, day: today() });
+      add.disabled = false;
+      if (!done.ok) {
+        $('chat-status').textContent = done.text === errors.INVALID ? 'GitHub のリポジトリ名（会社のものは 持ち主/名前）を入れてください。' : done.text;
+        return;
+      }
+      const a = done.answer;
+      $('chat-status').textContent = (a.changed === false ? 'もう頼んであります。' : '') +
+        '手元の PC が次の見回り（5 分おき）で足します。足せたら、この依頼の案にボタンが出ます。' +
+        (a.local_only ? '「' + a.project + '」は手元だけの案件にしました（VPS と外の AI には見せません）。' : '');
+    });
+    return form;
+  }
+  // A request the worker proposes: one tap hands it over in this project (op chat_proposal).
+  function proposalCard(p, seq) {
+    const card = el('div', 'chat-proposal');
+    card.append(el('span', 'chat-proposal-head', '依頼の案 → ' + workerLabel(p.to)), el('div', 'chat-proposal-title', p.title));
+    if (p.body) { const more = el('details'); more.append(el('summary', null, '本文'), textBlock(p.body)); card.append(more); }
+    if (p.accepted_item) {
+      const done = el('a', 'chat-ref', '出しました（' + when(p.accepted_at) + '）。カードを開く');
+      done.href = '/chat#' + encodeURIComponent(p.accepted_item);
+      card.append(done);
+      return card;
+    }
+    // The owner's PC takes only the projects on its list (board.json's repos): said before the tap (2026-12-05).
+    const reach = shown?.local_reach?.[p.to];
+    if (reach && reach.takes === false) {
+      const project = shown.item.project;
+      const list = (reach.projects || []).join('・') || 'なし';
+      card.append(el('p', 'chat-proposal-note', project === NO_PROJECT
+        ? 'この会話は案件が決まっていないので、手元には回せません。見出しの「案件を変える」で案件を選んでください（手元が受ける案件: ' + list + '）。'
+        : '「' + project + '」は手元の PC の管理リストに入っていないので、手元には回せません（手元が受ける案件: ' + list + '）。'));
+      card.append(listAddForm(project === NO_PROJECT ? '' : project));
+      return card;
+    }
+    const send = el('button', null, workerLabel(p.to) + ' に任せる');
+    send.type = 'button';
+    send.addEventListener('click', async () => {
+      if (send.disabled || !current) return;
+      send.disabled = true;
+      const done = await write({ op: 'chat_proposal', item_id: current, seq, day: today() });
+      $('chat-status').textContent = done.ok ? '依頼を出しました。看板のカードで受理を見られます。' : done.text;
+      send.disabled = false;
+      await refreshConversation();
+      if (done.ok) loadBoard();
+    });
+    card.append(send);
+    return card;
+  }
+  function bubble(role, who, at, text, ref, attachments, extra) {
     const row = el('div', 'chat-row ' + (role === 'owner' ? 'me' : 'ai'));
     const node = el('div', 'chat-msg');
     if (role !== 'owner') node.append(el('span', 'chat-who', who));
-    if (text) node.append(el('div', 'chat-text', text));
+    if (text) node.append(textBlock(text));
+    if (extra?.proposal) node.append(proposalCard(extra.proposal, extra.seq));
     for (const a of attachments || []) {
       const image = IMAGE_TYPES.includes(a.mime);
       const label = image ? a.name : a.name + '（' + a.chars + ' 字）';
@@ -220,6 +345,8 @@
   }
   function showConversation(data) {
     shown = data;
+    // Not redrawn while the owner types a repository name in the log (the next refresh catches up).
+    if (document.activeElement?.closest?.('#chat-log .chat-list-add')) return;
     $('chat-title').textContent = data.item.title;
     $('chat-meta').textContent = (data.item.project === NO_PROJECT ? '案件なし' : data.item.project) + '　/　' + (states[data.item.state] || data.item.state);
     const log = $('chat-log');
@@ -232,11 +359,11 @@
       entries.push({ at: n.at, role: 'agent', who: partnerLabel(n.actor), text: n.text, ref: n.ref });
     }
     for (const m of data.messages || []) {
-      entries.push({ at: m.at, role: m.role, who: m.role === 'owner' ? '→ ' + partnerLabel(m.to) : partnerLabel(m.actor), text: m.text, ref: m.ref, attachments: m.attachments, status: m.status });
+      entries.push({ at: m.at, role: m.role, who: m.role === 'owner' ? '→ ' + partnerLabel(m.to) : partnerLabel(m.actor), text: m.text, ref: m.ref, attachments: m.attachments, status: m.status, extra: { proposal: m.proposal, seq: m.seq } });
     }
     entries.sort((a, b) => a.at - b.at);
     for (const e of entries) {
-      log.append(bubble(e.role, e.who, e.at, e.text, e.ref, e.attachments));
+      log.append(bubble(e.role, e.who, e.at, e.text, e.ref, e.attachments, e.extra));
       if (e.status === 'context_waiting') log.append(el('div', 'chat-typing', '判断待ち · 会話の一部が作業役に渡らないため、作業は開始していません。'));
       if (e.status === 'unknown') log.append(el('div', 'chat-typing', '返事が届いていません。実行されたか分からないので、自動ではやり直しません。必要なら送り直してください。'));
     }
@@ -245,7 +372,11 @@
     const h = data.handoff;
     const linked = isMuseChat(data.item.item_id);
     const reroute = $('chat-muse-reroute');
-    reroute.hidden = !(linked && h?.state === 'requested' && h.to === museDev && !data.project_local);
+    // An unaccepted request may go to another worker: MuseDev's linked chat at once,
+    // Claude Duet after an hour (it looks at the board every few hours).
+    const waitedLong = h?.state === 'requested' && !h.accepted_by && Date.now() - Number(h.requested_at) > REROUTE_AFTER_MS;
+    reroute.hidden = !(h?.state === 'requested' && !data.project_local &&
+      ((linked && h.to === museDev) || (h.to === duet && waitedLong)));
     if (h?.identity_reply_via) {
       wait = partnerLabel(h.to) + ' が依頼元の本人確認待ち。持ち主が' +
         (h.identity_reply_via === 'slack' ? ' Slack ' : '担当との会話') + 'で返信してください。';
@@ -262,8 +393,12 @@
     } else if (!h && linked) {
       wait = '現在の依頼はありません。取り下げられた依頼を自動で送り直しません。';
     } else if (open && open.status === 'waiting') wait = open.to === duet ? duetWhen + 'に拾います。' + duetHurry : partnerLabel(open.to) + ' が 1 分以内に拾います…';
-    else if (open && open.status === 'taken') wait = partnerLabel(open.to) + ' が考えています（' + Math.max(1, Math.round((Date.now() - open.at) / 60000)) + ' 分）…';
-    else if (h?.state === 'requested' && h.to === duet) wait = duetWhen + 'に受け取ります。' + duetHurry;
+    else if (open && open.status === 'taken') {
+      const minutes = Math.max(1, Math.round((Date.now() - open.at) / 60000));
+      wait = partnerLabel(open.to) + ' が考えています（' + minutes + ' 分）…' + (minutes >= 30
+        ? '　長くかかっています。40 分を過ぎても返事が無いと、看板は「返事が届いていない」にして、自動ではやり直しません。' : '');
+    }
+    else if (h?.state === 'requested' && h.to === duet) wait = duetWhen + 'に受け取ります（依頼から ' + age(h.requested_at) + '）。' + duetHurry + (waitedLong ? '下の欄で別の担当へ回すこともできます。' : '');
     else if (data.handoff && ['requested', 'accepted'].includes(data.handoff.state)) wait = partnerLabel(data.handoff.accepted_by || data.handoff.to) + ' が作業しています。終わると、ここに結果が出ます…';
     if (data.messages?.at(-1)?.status === 'owner_reply_required') wait = 'あなたの返信を待っています。';
     if (wait) log.append(el('div', 'chat-typing', wait));
@@ -278,11 +413,40 @@
     const partner = $('chat-partner');
     if (document.activeElement !== partner) partner.value = chosenPartner || data.partner || 'vps-claude';
     const blocked = Boolean(open) || (linked && h?.state !== 'completed');
+    // The project may change between turns, and not while a request on this card is open.
+    const openRequest = h && ['requested', 'accepted', 'unknown'].includes(h.state);
+    const movable = !linked && !open && !openRequest && data.item.kind === 'task';
+    $('chat-project-form').hidden = !movable;
+    if (movable && document.activeElement !== $('chat-project-input'))
+      $('chat-project-input').value = data.item.project === NO_PROJECT ? '' : data.item.project;
+    partnerNote();
     $('chat-text').disabled = blocked;
     $('chat-send').disabled = blocked;
     $('chat-file').disabled = blocked;
     $('chat-text').placeholder = blocked ? '返事が来るまで待ってください' : '続けて書く（20,000 字まで）';
     if (nearBottom || !log.dataset.shown) { log.scrollTop = log.scrollHeight; log.dataset.shown = '1'; }
+  }
+  // The partner the next message goes to, said in one line when it is not the one talked to last.
+  function partnerNote() {
+    const to = $('chat-partner').value;
+    const last = shown && shown.partner;
+    $('chat-partner-note').textContent = shown && last && to && to !== last
+      ? 'ここから ' + partnerLabel(to) + ' に送ります（前は ' + partnerLabel(last) + '）' : '';
+  }
+  // The project a new chat's text names: the owner's GitHub repository by its address, or
+  // the one project on the board named in it as a word. '' when it names none, or several.
+  function guessProject(text) {
+    const names = [...new Set((board?.items || []).map((i) => i.project))].filter((n) => n && n !== NO_PROJECT);
+    const spelled = (name) => names.find((n) => n.toLowerCase() === name.toLowerCase()) || name;
+    const owner = String(board?.ci_owner || '').toLowerCase();
+    const repos = owner ? [...new Set([...text.matchAll(/github\.com\/([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)/g)]
+      .filter((m) => m[1].toLowerCase() === owner).map((m) => spelled(m[2].replace(/\.git$/i, ''))))] : [];
+    if (repos.length) return repos.length === 1 ? repos[0] : '';
+    // Another owner's repository of the same name is not the board's project: addresses are left out.
+    const words = text.replace(/https?:\/\/\S+/g, ' ');
+    const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const found = names.filter((n) => new RegExp('(^|[^A-Za-z0-9._-])' + escape(n) + '($|[^A-Za-z0-9._-])', 'i').test(words));
+    return found.length === 1 ? found[0] : '';
   }
   async function refreshConversation() {
     if (!current || busy) return;
@@ -309,7 +473,10 @@
     $('chat-notifications').href = id ? '/notifications?item=' + encodeURIComponent(id) : '/notifications';
     discardPending();
     chosenPartner = null;
+    listAddDraft = null;
     $('chat-reconfirm').hidden = true;
+    $('chat-project-form').hidden = true;
+    $('chat-partner-note').textContent = '';
     $('chat-context-confirmed').checked = false;
     $('chat-context-confirmed').dataset.seq = '';
     clearInterval(chatTimer);
@@ -632,12 +799,14 @@
     $('chat-start-partner').append(option(museDev, 'MuseDev'));
     // When the answer comes depends on the partner: Duet only when it next looks.
     const startTiming = () => {
-      $('chat-start-timing').textContent = $('chat-start-partner').value === duet
+      const who = $('chat-start-partner').value;
+      $('chat-start-timing').textContent = who === duet
         ? '返事は、' + duetWhen + 'に届きます。' + duetHurry
         : '返事は 1〜数分で届きます。';
+      $('chat-start-text').maxLength = startLimit(who);
+      count();
     };
     $('chat-start-partner').addEventListener('change', startTiming);
-    startTiming();
     $('chat-muse-reroute').addEventListener('submit', async (event) => {
       event.preventDefault();
       const button = $('chat-muse-reroute-button');
@@ -645,10 +814,13 @@
       const item = current;
       const select = $('chat-muse-replacement');
       const to = select.value;
-      if (button.disabled || !isPartner(to) || h?.state !== 'requested' || h.to !== museDev || !item) return;
+      if (button.disabled || !isPartner(to) || h?.state !== 'requested' || !item) return;
+      if (to === h.to) { $('chat-status').textContent = '今と同じ相手です。'; return; }
       button.disabled = true;
       try {
-        const done = await write({ op: 'chat_reroute_muse', item_id: item, request_id: h.request_id, to });
+        const done = await write(h.to === museDev
+          ? { op: 'chat_reroute_muse', item_id: item, request_id: h.request_id, to }
+          : { op: 'route', item_id: item, to });
         if (item === current) {
           $('chat-status').textContent = done.ok ? '宛先を ' + partnerLabel(to) + ' に変更しました。' : done.text;
           select.value = '';
@@ -657,6 +829,34 @@
         if (done.ok) loadBoard();
       } finally { button.disabled = false; }
     });
+    $('chat-project-form').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const status = $('chat-status');
+      const button = $('chat-project-button');
+      const item = current;
+      if (button.disabled || !item || !shown) return;
+      const project = $('chat-project-input').value.trim() || NO_PROJECT;
+      if (project === shown.item.project) { status.textContent = '今と同じ案件です。'; return; }
+      const newRepository = project !== NO_PROJECT && !board?.items.some((i) => i.project === project);
+      if (newRepository && !/^[a-z0-9][a-z0-9._-]{0,59}$/i.test(project)) { status.textContent = '新しい案件にはリポジトリ名だけを入力してください。'; return; }
+      button.disabled = true;
+      try {
+        const done = await write({ op: 'chat_project', item_id: item, project, ...(newRepository ? { new_repository: true } : {}) });
+        if (item === current) {
+          status.textContent = done.ok ? '案件を ' + (project === NO_PROJECT ? '案件なし' : project) + ' にしました。次の発言から、そこで動きます。' : done.text;
+          $('chat-project-input').blur();
+          await refreshConversation();
+        }
+        if (done.ok) loadBoard();
+      } finally { button.disabled = false; }
+    });
+    try { showOthers = localStorage.getItem('iris-chat-show-others') === '1'; } catch { /* storage may be disabled */ }
+    $('chat-show-others').checked = showOthers;
+    $('chat-show-others').addEventListener('change', (event) => {
+      showOthers = event.target.checked;
+      try { localStorage.setItem('iris-chat-show-others', showOthers ? '1' : '0'); } catch { /* kept for this page only */ }
+      renderList();
+    });
     $('chat-new').addEventListener('click', () => { if (location.hash) location.hash = ''; else route(); });
     $('chat-side-open').addEventListener('click', openSide);
     $('chat-side-close').addEventListener('click', closeSide);
@@ -664,7 +864,8 @@
     $('chat-list').addEventListener('click', (event) => { if (event.target.closest('a')) closeSide(); });
 
     const startText = $('chat-start-text');
-    const count = () => { $('chat-start-count').textContent = [...startText.value].length + ' / 200'; grow(startText, 220); };
+    function count() { $('chat-start-count').textContent = [...startText.value].length + ' / ' + startLimit($('chat-start-partner').value).toLocaleString('ja-JP'); grow(startText, 220); }
+    startTiming();
     const projectField = $('chat-start-project');
     let projectEdited = false;
     projectField.addEventListener('input', () => { projectEdited = true; });
@@ -675,7 +876,7 @@
       // A path mentioned later in the request may just be a reference.
       const target = startText.value.trimStart().match(/^([a-z0-9][a-z0-9._-]{0,59})\s+[a-z]:[\\/]([^\s]+)(?:\s|$)/i);
       const folder = target?.[2].replace(/[\\/]+$/, '').split(/[\\/]/).pop();
-      projectField.value = target && folder === target[1] ? target[1] : '';
+      projectField.value = target && folder === target[1] ? target[1] : guessProject(startText.value);
     });
     sendOnEnter(startText, $('chat-start-form'));
     // The same attachments as in a conversation: a long paste, a chosen or dropped file.
@@ -686,16 +887,24 @@
     $('chat-start-form').addEventListener('submit', async (event) => {
       event.preventDefault();
       const status = $('chat-start-status');
-      const text = startText.value.trim().replace(/\s+/g, ' ');
+      const to = $('chat-start-partner').value;
+      const server = isServerPartner(to);
+      // To the server's workers the message goes as written (lines kept); to Duet and
+      // MuseDev it is the handed work's one-line title, as before.
+      const raw = startText.value.trim();
+      const text = server ? raw : raw.replace(/\s+/g, ' ');
       const project = projectField.value.trim() || NO_PROJECT;
       const newRepository = project !== NO_PROJECT && !board?.items.some((item) => item.project === project);
       // With only attachments, the first line of the first one (or its name) is the title.
-      const title = text || startTitle();
+      const title = (server ? shortTitle(raw) : text) || startTitle();
       if (!title) { status.textContent = '書くか、添付してから送ってください。'; return; }
+      if (!server && [...text].length > START_TITLE_MAX) {
+        status.textContent = partnerLabel(to) + ' への最初のひとことは ' + START_TITLE_MAX + ' 字までです。短くして、続きは会話の 2 回目に書いてください。';
+        return;
+      }
       if (newRepository && !/^[a-z0-9][a-z0-9._-]{0,59}$/i.test(project)) { status.textContent = '新規案件にはリポジトリ名だけを入力してください。'; return; }
       const send = $('chat-start-send');
       if (send.disabled) return;
-      const to = $('chat-start-partner').value;
       if (to === museDev && startPending.length) {
         status.textContent = 'MuseDev への最初の依頼は本文だけ送れます。添付を外してから送ってください。';
         return;
@@ -722,9 +931,26 @@
         }
         if (to === museDev) clearSubmission();
         const itemId = added.answer.item.item_id;
-        const handed = to === museDev ? added : await write({ op: 'hand', item_id: itemId, day, to });
-        if (!handed.ok) { status.textContent = '仕事は作りましたが、任せられませんでした（' + handed.text + '）。看板の「任せる」からやり直せます。'; return; }
-        const missed = to !== museDev && startPending.length ? await sendStartAttachments(itemId, to) : '';
+        let missed = '';
+        let unsent = '';
+        if (server) {
+          // The first message with its attachments, as one turn: the worker answers it in the chat.
+          const ids = [];
+          for (const a of startPending) {
+            const stored = await upload(itemId, a);
+            if (!stored.ok) { missed = a.name + ' を添付できませんでした（' + stored.text + '）'; break; }
+            ids.push(stored.attachment.id);
+          }
+          if (!missed) {
+            const sent = await write({ op: 'chat_send', item_id: itemId, text: raw, to, ...(ids.length ? { attachments: ids } : {}) });
+            if (!sent.ok) missed = '送れませんでした（' + sent.text + '）';
+          }
+          if (missed) unsent = raw;
+        } else {
+          const handed = to === museDev ? added : await write({ op: 'hand', item_id: itemId, day, to });
+          if (!handed.ok) { status.textContent = '仕事は作りましたが、任せられませんでした（' + handed.text + '）。看板の「任せる」からやり直せます。'; return; }
+          missed = to !== museDev && startPending.length ? await sendStartAttachments(itemId, to) : '';
+        }
         startText.value = '';
         for (const a of startPending) forget(a);
         startPending = [];
@@ -736,7 +962,11 @@
         // The conversation page shows its own status line; route() says there what did not go.
         startNote = '';
         status.textContent = '';
-        if (missed) startNote = '仕事は任せました。' + missed + '。続けて添付し直せます。';
+        if (missed) startNote = server
+          ? '会話は作りましたが、' + missed + '。下の欄に戻したので、添付し直して送ってください。'
+          : '仕事は任せました。' + missed + '。続けて添付し直せます。';
+        // What did not go is put back in the conversation's box (route() does not clear it).
+        if (unsent) { $('chat-text').value = unsent; grow($('chat-text'), 240); }
         location.hash = encodeURIComponent(itemId);
       } finally { send.disabled = false; }
     });
@@ -747,7 +977,7 @@
     // A screenshot or a long paste becomes an attachment card; the page never puts it in the box.
     text.addEventListener('paste', (event) => onPaste(event, $('chat-status'), attach));
     $('chat-file').addEventListener('change', (event) => { attachFiles([...event.target.files]); event.target.value = ''; });
-    $('chat-partner').addEventListener('change', (event) => { chosenPartner = isPartner(event.target.value) ? event.target.value : null; });
+    $('chat-partner').addEventListener('change', (event) => { chosenPartner = isPartner(event.target.value) ? event.target.value : null; partnerNote(); });
     dropZone($('chat-talk'), $('chat-form'), attachFiles);
     $('chat-form').addEventListener('submit', async (event) => {
       event.preventDefault();

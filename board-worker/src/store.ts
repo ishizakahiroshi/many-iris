@@ -24,7 +24,7 @@ import {
 import {
   STATUS_ONLY_COMPLETION, STATUS_ONLY_PROGRESS, statusOnlyActors, type StatusOnlyEntry,
 } from "./status-only";
-import { latestSlot, nextSlot, parseRepeat, repeatView, slotDay, slotLabel, type Repeat } from "./routine";
+import { JST_OFFSET_MS, latestSlot, nextSlot, parseRepeat, repeatView, slotDay, slotLabel, type Repeat } from "./routine";
 
 export interface Limits {
   items: number;
@@ -243,6 +243,12 @@ const ROUTINE_END = `CREATE TRIGGER IF NOT EXISTS routine_end AFTER UPDATE OF st
 export const CHAT_TEXT_MAX = 20000;
 /** The project of a chat started with no project (the chat page's 案件なし). */
 export const CHAT_PROJECT = "chat";
+/** The project of the owner's requests to add a repository to the PC's list (board.json repos), 2026-12-05.
+ * It is 手元だけ: a company repository's name in a title is not shown off the owner's PC. */
+export const LOCAL_LIST_PROJECT = "iris-local-list";
+/** The title the PC's worker reads (picker/workers/local-claude.mjs keeps the same form). */
+export const LOCAL_LIST_TITLE = "手元の管理リストに足す: ";
+const GITHUB_REPO = /^([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9_][A-Za-z0-9._-]{0,99})$/;
 /** The server's workers, on the owner's own server (owner decision 2026-11-21). */
 const SERVER_CHAT_TARGETS = ["vps-claude", "vps-devin"] as const;
 /** Who can be talked to: the server's workers and Claude Duet (owner decision 2026-12-01).
@@ -256,6 +262,43 @@ const MAX_CHAT_MESSAGES = 100000;
 /** What a worker is given as the conversation so far: the newest entries up to this many characters. */
 const CHAT_TRANSCRIPT_CHARS = 120000;
 const CHAT_RESULT_LINKS = 10;
+/** Given to the worker with every conversation turn (board_chat_take), after the board's
+ * other notices: how the owner wants answers written, and what the worker can rely on.
+ * The 2026-12-05 review of 48 conversations found long, technical answers that asked
+ * several questions at once, and workers that did not know the board keeps conversations. */
+export const CHAT_GUIDANCE = [
+  "Irisの書き方（持ち主への返事）。日本語で書き、1行目に結論を書く。長さは500字を目安にし、細かい経過は聞かれたら出す。質問は1回に1つだけにし、おすすめを先に書く。作業の途中経過や独り言は書かず、最後の答えだけを返す。sandbox・writer key・picker・deny のような仕組みの言葉は使わず、持ち主がする操作の言葉で書く。",
+  "Irisの前提。この会話の発言は消えない（添付だけ30日で消える）。あなたはこの会話から、ほかの担当への依頼を看板に直接は出せない。できないと分かったら、最初の返事の1〜2行でそう書く。持ち主は声で入力することがあり、AIの名前が聞き違えで届く（例: デ ペン・デビン＝Devin、ミューズ＝Muse・MuseDev、ドッツ＝dots、デュエット＝Claude Duet）。",
+  "Irisの依頼の案。ほかの担当に回すべき仕事なら、返事の最後に次の形で書く（返信の印を付けるときは印の前）。持ち主が画面で1回押すと、同じ案件で看板の依頼になる。宛先は local-claude（持ち主のPCのClaude）・vps-claude・vps-devin・muse-dev・dots のどれか。to= を省くと看板が選ぶ。",
+  "[iris-proposal to=local-claude]",
+  "題名: 依頼の中身を1行・200字以内で",
+  "本文（任意。そのカードのメモに残る）",
+  "[/iris-proposal]",
+  "下書きや、持ち主が手元に渡す文は、ファイルに置かず、この返事の中に ``` で囲んで書く（持ち主は画面でコピーできる）。",
+].join("\n");
+/** A request a worker proposes for another worker (see CHAT_GUIDANCE), kept on its answer until the owner taps it. */
+export type Proposal = { to: string | null; title: string; body: string; accepted_item?: string; accepted_at?: number };
+/** The proposal's body goes to the new card's note (2,000 characters) with the conversation's address. */
+const PROPOSAL_BODY_MAX = 1700;
+const PROPOSAL_RE = /(?:^|\n)\[iris-proposal(?:[ \t]+to=([A-Za-z0-9._-]+))?\][ \t]*\r?\n([\s\S]*?)\r?\n\[\/iris-proposal\][ \t]*$/;
+/** The proposal at the end of a worker's answer, and the answer without it; null when there is none or it is not valid. */
+export function parseProposal(text: string): { proposal: Proposal; rest: string } | null {
+  const trimmed = text.trimEnd();
+  const m = PROPOSAL_RE.exec(trimmed);
+  if (!m) return null;
+  const to = m[1] ?? null;
+  if (to !== null && !(HANDOFF_TARGETS as readonly string[]).includes(to)) return null;
+  const lines = m[2].split(/\r?\n/);
+  const first = lines.findIndex((l) => l.trim() !== "");
+  if (first === -1) return null;
+  const title = lines[first].trim().replace(/^題名\s*[:：]\s*/, "").replace(/\s+/g, " ").trim();
+  if (!validLine(title, 200, false)) return null;
+  const body = lines.slice(first + 1).join("\n").trim();
+  return {
+    proposal: { to, title, body: body.length > PROPOSAL_BODY_MAX ? body.slice(0, PROPOSAL_BODY_MAX - 1) + "…" : body },
+    rest: trimmed.slice(0, m.index).trimEnd(),
+  };
+}
 const isChatTarget = (v: unknown): v is string => typeof v === "string" && (CHAT_TARGETS as readonly string[]).includes(v);
 /** The run that takes a turn names itself with a UUID of its own (optional: a person's AI client has none). */
 const chatAttempt = (obj: Record<string, unknown>): string | null => {
@@ -267,6 +310,18 @@ const isServerWorker = (v: unknown): boolean => typeof v === "string" && (SERVER
 
 /** writer_seen is written at most this often per writer, not on every call. */
 const SEEN_EVERY_MS = 30 * 1000;
+/** A writer's queue reads within this time of its newest one make up its last pass (localTakes). */
+const LOCAL_PASS_MS = 30 * 60 * 1000;
+/** The owner's PC writers' lists for the worker, with the last pass in Japan time (2026-12-05). */
+export function localTakesText(takes: Record<string, { projects: string[] | null; at: number }>, project: string): string {
+  const when = (at: number) => new Date(at + JST_OFFSET_MS).toISOString().slice(0, 16).replace("T", " ") + "（日本時間）";
+  return [
+    "Irisの手元のPC（管理リスト）。持ち主のPCで動く担当は、次の案件の仕事だけを受ける。",
+    ...Object.entries(takes).map(([actor, t]) => `${actor}: ${t.projects === null ? "すべての案件" : t.projects.join("・") || "なし"}（最後の見回り ${when(t.at)}）`),
+    `この会話の案件は ${project === CHAT_PROJECT ? `決まっていない（${CHAT_PROJECT}）` : project}。依頼の案はこの会話の案件で作られる。`,
+    "手元に回す仕事の案件がこのリストに無いときは、依頼の案を書かず、返事の1行目に「〈案件〉は手元の管理リストに入っていないので、手元には回せません」と書き、持ち主は画面の「手元の管理リストに足す」で足せると添える。案件がこの会話の案件と違うときは、持ち主に見出しの「案件を変える」で変えてもらう。",
+  ].join("\n");
+}
 
 type Row = Record<string, SqlStorageValue>;
 const str = (v: SqlStorageValue) => v as string;
@@ -405,6 +460,10 @@ export class Store {
     }
     try { this.sql.exec("SELECT browser FROM chat_messages LIMIT 0"); } catch {
       this.sql.exec("ALTER TABLE chat_messages ADD COLUMN browser TEXT");
+    }
+    // A worker's proposal of a request for another worker (JSON, see parseProposal), 2026-12-05.
+    try { this.sql.exec("SELECT proposal FROM chat_messages LIMIT 0"); } catch {
+      this.sql.exec("ALTER TABLE chat_messages ADD COLUMN proposal TEXT");
     }
     // The owner's order of the pile. Added after the first boards were made, so
     // an existing table gets the column here (NULL = not ordered yet). It is not
@@ -795,10 +854,71 @@ export class Store {
     if (this.projectIsLocal(project))
       throw new BoardError("FORBIDDEN", `Project ${project} is 手元だけ: its conversation is not read outside the PC`);
   }
+  /** Who sees a 手元だけ project: the owner's page and the writers on the owner's PC (local-*). Writers elsewhere
+   * (the VPS, outside AIs) are not shown its cards, notes or name (agent-rules common.md, 2026-12-05). */
+  seesLocalProjects(actor: string): boolean {
+    return actor === "page:owner" || isLocalTarget(actor);
+  }
+  /**
+   * Before a writer's tool runs: a card of a 手元だけ project, named by item_id or request_id, is "no such
+   * item" to a writer off the owner's PC, and such a writer cannot put a new card in that project.
+   * Conversations and attachments refuse them on their own (refuseLocalConversation).
+   */
+  hideLocalFrom(actor: string, tool: string, args: Record<string, unknown>): void {
+    if (this.seesLocalProjects(actor) || Object.keys(this.projectScopes()).length === 0) return;
+    const rows = typeof args.item_id === "string"
+      ? this.sql.exec("SELECT project FROM board_items WHERE item_id=?", args.item_id).toArray() as Row[]
+      : typeof args.request_id === "string"
+        ? this.sql.exec("SELECT project FROM board_items WHERE handoff_request=?", args.request_id).toArray() as Row[]
+        : [];
+    if (rows.length && this.projectIsLocal(str(rows[0].project))) throw new BoardError("NOT_FOUND", "No such item");
+    // A parent in such a project is "no such parent", as a missing one is (no answer tells it apart).
+    if (typeof args.parent_id === "string") {
+      const parent = this.sql.exec("SELECT project FROM board_items WHERE item_id=?", args.parent_id).toArray() as Row[];
+      if (parent.length && this.projectIsLocal(str(parent[0].project))) throw new BoardError("PARENT_NOT_FOUND", "The parent item does not exist");
+    }
+    // Neither a new card nor a moved one goes into such a project from off the PC.
+    if (tool === "board_upsert_item" && typeof args.project === "string" && this.projectIsLocal(args.project))
+      throw new BoardError("FORBIDDEN", "Operation unavailable");
+  }
   /** Refuses a destination outside a 手元だけ project's range (owner and hold are not takers, so they stay allowed). */
   private checkScope(project: string, to: string | null): void {
     if (to === null || UNTAKEN_TARGETS.has(to) || isLocalTarget(to) || !this.projectIsLocal(project)) return;
     throw new BoardError("FORBIDDEN", `Project ${project} is 手元だけ: only the owner's PC (local-*) takes its work, not ${to}`);
+  }
+
+  /**
+   * What each writer on the owner's PC (local-*) takes, read from its patrols (writer_poll, 2026-12-05):
+   * the projects its last pass read (the queue reads within LOCAL_PASS_MS of its newest), or every
+   * project (null) when it reads without one. The list itself stays on the PC (board.json's repos,
+   * which the picker's launcher turns into the projects it reads); the board only reads the patrols.
+   */
+  localTakes(): Record<string, { projects: string[] | null; at: number }> {
+    const rows = (this.sql.exec("SELECT actor,project,at FROM writer_poll").toArray() as Row[]).filter((r) => isLocalTarget(str(r.actor)));
+    const out: Record<string, { projects: string[] | null; at: number }> = {};
+    for (const actor of [...new Set(rows.map((r) => str(r.actor)))].sort()) {
+      const mine = rows.filter((r) => str(r.actor) === actor);
+      const at = Math.max(...mine.map((r) => num(r.at)));
+      // The PC also reads its "add to the list" requests (LOCAL_LIST_PROJECT): not a repository on its list.
+      const pass = mine.filter((r) => num(r.at) >= at - LOCAL_PASS_MS).map((r) => str(r.project)).filter((p) => p !== LOCAL_LIST_PROJECT);
+      out[actor] = { projects: pass.includes("") ? null : [...new Set(pass)].sort(), at };
+    }
+    return out;
+  }
+  /** Whether a writer on the owner's PC takes a project's work: false only when its last pass came after
+   * the project existed and did not read it; null when that is not known (never seen, or a newer project). */
+  localTakesProject(to: string, project: string): boolean | null {
+    const takes = this.localTakes()[to];
+    if (!takes) return null;
+    if (takes.projects === null || takes.projects.includes(project)) return true;
+    const first = (this.sql.exec("SELECT MIN(created_at) AS at FROM board_items WHERE project=?", project).one() as Row).at;
+    return typeof first === "number" && first < takes.at ? false : null;
+  }
+  /** Refuses the owner's request to a writer on the PC for a project that is not on its list (管理リスト). */
+  private checkLocalTakes(project: string, to: string | null): void {
+    if (to === null || !isLocalTarget(to) || this.localTakesProject(to, project) !== false) return;
+    const list = this.localTakes()[to]?.projects ?? [];
+    throw new BoardError("NOT_TAKEN", `Project ${project} is not on the list of ${to} (the PC's board.json repos: ${list.join(", ") || "none"})`);
   }
 
   /** The owner's order (or the default until one is set) and when each writer last came. */
@@ -843,11 +963,12 @@ export class Store {
   private chatRows(itemId: string): Record<string, unknown>[] {
     const attachments = this.attachmentsBySeq(itemId);
     return (this.sql.exec(
-      "SELECT seq,at,actor,role,to_target,text,ref,status,browser FROM chat_messages WHERE item_id=? ORDER BY seq", itemId,
+      "SELECT seq,at,actor,role,to_target,text,ref,status,browser,proposal FROM chat_messages WHERE item_id=? ORDER BY seq", itemId,
     ).toArray() as Row[]).map((r) => ({
       seq: num(r.seq), at: num(r.at), actor: str(r.actor), role: str(r.role), to: strOrNull(r.to_target ?? null),
       text: str(r.text), ref: strOrNull(r.ref ?? null), status: strOrNull(r.status ?? null),
       ...(r.browser ? { browser: str(r.browser) } : {}),
+      ...(r.proposal ? { proposal: JSON.parse(str(r.proposal)) } : {}),
       attachments: attachments.get(num(r.seq)) ?? [],
     }));
   }
@@ -855,7 +976,9 @@ export class Store {
   private withMarkers(m: Record<string, unknown>): string {
     const list = (m.attachments as Record<string, unknown>[] | undefined) ?? [];
     const marks = list.map((a) => markerText(a as { id: string; name: string; bytes: number; chars: number; head: string; mime: string | null }));
-    return [m.text as string, ...marks].filter((t) => t !== "").join("\n");
+    const p = m.proposal as Proposal | undefined;
+    const proposed = p ? [`［依頼の案］→ ${p.to ?? "おまかせ"}: ${p.title}${p.accepted_item ? `（持ち主が出した: ${p.accepted_item}）` : "（持ち主はまだ出していない）"}`] : [];
+    return [m.text as string, ...marks, ...proposed].filter((t) => t !== "").join("\n");
   }
 
   /** Reserve an uploaded text (the body goes to R2 right after). One conversation holds a bounded number and total size. */
@@ -959,6 +1082,9 @@ export class Store {
       item: { item_id: item.item_id, project: item.project, title: item.title, state: item.state, kind: item.kind },
       handoff, notes: this.workerNotes(itemId), messages, open,
       project_local: this.projectIsLocal(item.project),
+      // Per writer on the owner's PC: whether it takes this conversation's project (null: not known), and its list.
+      local_reach: Object.fromEntries(Object.entries(this.localTakes()).map(([actor, t]) =>
+        [actor, { takes: this.localTakesProject(actor, item.project), projects: t.projects, at: t.at }])),
       paused: this.pauseState().paused,
       partner: this.chatPartner(itemId, handoff), targets: [...CHAT_TARGETS], text_max: CHAT_TEXT_MAX,
       attachment_limits: {
@@ -1045,8 +1171,26 @@ export class Store {
           this.sql.exec("UPDATE chat_attachments SET seq=? WHERE att_id=?", seq, id);
         }
       }
+      this.followConversation(actor, itemId);
       return this.chatView(itemId);
     });
+  }
+  /**
+   * A card that was never handed over as work is a conversation (the chat page starts
+   * one with its first message, owner decision 2026-12-05): its state follows the
+   * conversation, in_progress while a turn waits for an answer and done once none does,
+   * so it does not sit on the board as planned. Work that was ever handed over, the
+   * MuseDev chats, and cards that are waiting or stopped keep their own state.
+   */
+  private followConversation(actor: string, itemId: string): void {
+    if (MUSE_CHAT_ID.test(itemId) || this.loadGeneration(itemId) !== null || this.loadHandoff(itemId) !== null) return;
+    const item = this.loadItem(itemId);
+    if (item === null) return;
+    const open = num((this.sql.exec(
+      "SELECT COUNT(*) AS n FROM chat_messages WHERE item_id=? AND status IN ('waiting','taken')", itemId,
+    ).one() as Row).n) > 0;
+    const to = open ? (item.state === "planned" || item.state === "done" ? "in_progress" : null) : (item.state === "in_progress" ? "done" : null);
+    if (to !== null) this.upsertItem(actor, { item_id: itemId, state: to }, true);
   }
   /** The projects a partner limits itself to (its own setting), or null for all. */
   private chatProjects(obj: Record<string, unknown>): string[] | null {
@@ -1156,6 +1300,12 @@ export class Store {
         ].filter(Boolean).join("\n");
         kept.unshift({ at: 0, who: "system", actor: "iris", text: notice, ref: null });
       }
+      // After the board's other notices (a wrapper may read the first one), before the conversation.
+      const lead = kept.findIndex((e) => e.who !== "system");
+      // What the owner's PC takes, once a writer there has come to the board (2026-12-05).
+      const takes = this.localTakes();
+      kept.splice(lead === -1 ? kept.length : lead, 0, { at: 0, who: "system", actor: "iris", text: CHAT_GUIDANCE, ref: null },
+        ...(Object.keys(takes).length ? [{ at: 0, who: "system", actor: "iris", text: localTakesText(takes, item.project), ref: null }] : []));
       return {
         ok: true,
         turn: {
@@ -1199,14 +1349,19 @@ export class Store {
       const marker = rows[0].owner_reply_marker;
       const trimmed = text.trimEnd();
       const marked = typeof marker === "string" && trimmed.endsWith("\n" + marker);
-      const answer = marked ? trimmed.slice(0, -marker.length).trimEnd() : text;
+      const unmarked = marked ? trimmed.slice(0, -marker.length).trimEnd() : text;
+      // A request the worker proposes for another worker leaves the text and waits for the owner's tap.
+      const proposed = failed ? null : parseProposal(unmarked);
+      const answer = proposed ? (proposed.rest || "依頼の案があります。") : unmarked;
       if (!answer.trim()) throw invalid("A reply request needs a question");
       const needsOwner = !failed && (obj.owner_reply_required === true || marked);
       this.sql.exec("UPDATE chat_messages SET status=?,owner_reply_marker=NULL WHERE seq=?", failed ? "failed" : "answered", seq);
       this.sql.exec(
-        "INSERT INTO chat_messages(item_id,at,actor,role,text,ref,status) VALUES(?,?,?,'agent',?,?,?)",
+        "INSERT INTO chat_messages(item_id,at,actor,role,text,ref,status,proposal) VALUES(?,?,?,'agent',?,?,?,?)",
         itemId, Date.now(), actor, answer, ref, needsOwner ? "owner_reply_required" : null,
+        proposed ? JSON.stringify(proposed.proposal) : null,
       );
+      this.followConversation(actor, itemId);
       if (needsOwner) this.onOwnerWait?.("reply", seq, itemId);
       return { ok: true, changed: true, seq };
     });
@@ -2208,7 +2363,8 @@ export class Store {
        ORDER BY handoff_at, item_id LIMIT 200`,
       actor, actor, restricted ? actor : null, actor, project, project,
     ).toArray() as Row[];
-    const items = rows.map((r) => {
+    const sees = this.seesLocalProjects(actor);
+    const items = rows.filter((r) => sees || !this.projectIsLocal(str(r.project))).map((r) => {
       const item = rowItem(r);
       return { ...(restricted ? withoutParent(item) : item), handoff: this.handoffOf(r) };
     });
@@ -2218,7 +2374,7 @@ export class Store {
       ).one() as Row).n)
       : 0;
     const result = restricted ? { ok: true, paused: pause.paused, items }
-      : { ok: true, paused: pause.paused, items, chat_turns: turns, scopes: this.projectScopes() };
+      : { ok: true, paused: pause.paused, items, chat_turns: turns, scopes: sees ? this.projectScopes() : {} };
     if (!pause.paused) {
       try {
         // No arbitrary project names in storage: a scoped read only records an existing project.
@@ -2233,8 +2389,9 @@ export class Store {
     return result;
   }
 
-  /** The `board_list` tool: arguments `project` and `since_seq`. */
-  listForTool(input: unknown): Record<string, unknown> {
+  /** The `board_list` tool: arguments `project` and `since_seq`. A writer off the owner's PC
+   * does not get the cards and events of a 手元だけ project (seesLocalProjects). */
+  listForTool(input: unknown, actor = "page:owner"): Record<string, unknown> {
     const obj = asObject(input);
     onlyKeys(obj, ["project", "since_seq"]);
     const project = optionalStr(obj, "project");
@@ -2243,7 +2400,14 @@ export class Store {
       if (!nonNegativeInteger(obj.since_seq)) throw invalid("since_seq must be a non-negative integer");
       since = obj.since_seq;
     }
-    return this.list(project, since, LIST_EVENT_LIMIT, false);
+    const data = this.list(project, since, LIST_EVENT_LIMIT, false);
+    if (this.seesLocalProjects(actor) || Object.keys(this.projectScopes()).length === 0) return data;
+    const shown = (p: unknown) => !this.projectIsLocal(str(p as SqlStorageValue));
+    return {
+      ...data,
+      items: (data.items as { project: string }[]).filter((i) => shown(i.project)),
+      events: (data.events as { project: string }[]).filter((e) => shown(e.project)),
+    };
   }
 
   /** The data of the page. `can_write` tells the page that this board takes
@@ -2422,6 +2586,8 @@ export class Store {
         if (item === null) throw new BoardError("NOT_FOUND", "No such item");
         const handoff = this.loadHandoff(itemId);
         const now = Date.now();
+        // The owner's hand or route to the PC: a project not on its list is refused with the reason (2026-12-05).
+        if (op !== "take_back" && !(op === "route" && handoff?.to === to)) this.checkLocalTakes(item.project, to);
         if (op === "hand") {
           this.handOver(actor, item, day, to, newId, browser);
         } else if (op === "route") {
@@ -2480,6 +2646,94 @@ export class Store {
         this.requireChatAllowed(item.project);
         this.reroute(actor, itemId, h, to, Date.now(), true);
         return { ok: true, changed: true, item, handoff: this.loadHandoff(itemId) };
+      });
+    }
+    if (op === "local_list_add") {
+      // {op:"local_list_add", repo, day}: the owner asks the PC to add a GitHub repository to its list
+      // (board.json repos), 2026-12-05. A card in LOCAL_LIST_PROJECT handed to local-claude; the PC's
+      // worker finds or clones the repository and adds it. "name" alone is the owner's own account.
+      // A repository of another account (a company's) makes its project 手元だけ at once.
+      if (actor !== "page:owner") throw new BoardError("FORBIDDEN", "Only the owner may add a repository to the PC's list");
+      onlyKeys(obj, ["op", "repo", "day"]);
+      const raw = requiredStr(obj, "repo").trim();
+      const repo = raw.includes("/") ? raw : this.ciOwner ? `${this.ciOwner}/${raw}` : "";
+      const m = GITHUB_REPO.exec(repo);
+      if (!m || m[2] === "." || m[2] === ".." || m[2].endsWith(".git")) throw invalid("repo must be owner/name of a GitHub repository (or name of the owner's own)");
+      const day = optionalStr(obj, "day");
+      const title = LOCAL_LIST_TITLE + repo;
+      return this.tx(() => {
+        const open = this.sql.exec(
+          "SELECT item_id FROM board_items WHERE project=? AND title=? AND handoff_state IN ('requested','accepted') LIMIT 1", LOCAL_LIST_PROJECT, title,
+        ).toArray() as Row[];
+        if (open.length) {
+          const item = this.loadItem(str(open[0].item_id));
+          return { ok: true, changed: false, item, handoff: item ? this.loadHandoff(item.item_id) : null };
+        }
+        const scopes: Record<string, string> = { ...this.projectScopes(), [LOCAL_LIST_PROJECT]: "local" };
+        const company = this.ciOwner === null || m[1].toLowerCase() !== this.ciOwner.toLowerCase();
+        if (company) scopes[m[2]] = "local";
+        this.putSetting("project_scopes", scopes, actor);
+        const made = this.upsertItem(actor, { item_id: newId(day), project: LOCAL_LIST_PROJECT, kind: "task", title, state: "planned", expected_revision: 0 });
+        this.handOver(actor, made.item, day, "local-claude", newId, browser);
+        return { ok: true, changed: true, item: made.item, handoff: this.loadHandoff(made.item.item_id), project: m[2], local_only: company };
+      });
+    }
+    if (op === "chat_proposal") {
+      // {op:"chat_proposal", item_id, seq, day}: the owner's tap on a worker's proposal (2026-12-05).
+      // A card in the conversation's project, handed to the proposed worker as the owner hands work.
+      if (actor !== "page:owner") throw new BoardError("FORBIDDEN", "Only the owner may send a proposed request");
+      onlyKeys(obj, ["op", "item_id", "seq", "day"]);
+      const itemId = requiredStr(obj, "item_id");
+      if (!nonNegativeInteger(obj.seq)) throw invalid("seq must be the answer's number");
+      const seq = obj.seq as number;
+      const day = optionalStr(obj, "day");
+      return this.tx(() => {
+        const item = this.loadItem(itemId);
+        if (item === null) throw new BoardError("NOT_FOUND", "No such item");
+        const rows = this.sql.exec("SELECT role,proposal FROM chat_messages WHERE seq=? AND item_id=?", seq, itemId).toArray() as Row[];
+        if (!rows.length || rows[0].role !== "agent" || !rows[0].proposal) throw new BoardError("NOT_FOUND", "No proposal on this answer");
+        const proposal = JSON.parse(str(rows[0].proposal)) as Proposal;
+        // Sent once: a second tap shows the card that was made.
+        if (proposal.accepted_item) {
+          const made = this.loadItem(proposal.accepted_item);
+          return { ok: true, changed: false, item: made, handoff: made ? this.loadHandoff(made.item_id) : null };
+        }
+        this.checkLocalTakes(item.project, proposal.to);
+        const made = this.upsertItem(actor, { item_id: newId(day), project: item.project, kind: "task", title: proposal.title, state: "planned", expected_revision: 0 });
+        const now = Date.now();
+        const from = `元の会話: ${this.chatOrigin ?? ""}/chat#${encodeURIComponent(itemId)}`;
+        this.insertEvent(made.item.item_id, now, actor, "note", [proposal.body, from].filter(Boolean).join("\n\n"), null);
+        this.handOver(actor, made.item, day, proposal.to, newId, browser);
+        this.sql.exec("UPDATE chat_messages SET proposal=? WHERE seq=?", JSON.stringify({ ...proposal, accepted_item: made.item.item_id, accepted_at: now }), seq);
+        return { ok: true, changed: true, item: made.item, handoff: this.loadHandoff(made.item.item_id) };
+      });
+    }
+    if (op === "chat_project") {
+      // {op:"chat_project", item_id, project, new_repository?}: move a conversation to another
+      // project (repository) between turns; its next turn runs there (2026-12-05).
+      if (actor !== "page:owner") throw new BoardError("FORBIDDEN", "Only the owner may move a conversation");
+      onlyKeys(obj, ["op", "item_id", "project", "new_repository"]);
+      const itemId = requiredStr(obj, "item_id");
+      const project = requiredStr(obj, "project");
+      const newRepository = obj.new_repository === true;
+      if (has(obj, "new_repository") && (!newRepository || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$/.test(project)))
+        throw invalid("Invalid repository name");
+      return this.tx(() => {
+        const item = this.loadItem(itemId);
+        if (item === null) throw new BoardError("NOT_FOUND", "No such item");
+        if (item.kind !== "task" || MUSE_CHAT_ID.test(itemId)) throw new BoardError("FORBIDDEN", "This conversation's project cannot be changed here");
+        const open = num((this.sql.exec(
+          "SELECT COUNT(*) AS n FROM chat_messages WHERE item_id=? AND status IN ('waiting','taken')", itemId,
+        ).one() as Row).n);
+        if (open > 0) throw new BoardError("HANDOFF_CONFLICT", "The last message has not been answered yet");
+        const known = num((this.sql.exec("SELECT COUNT(*) AS n FROM board_items WHERE project=?", project).one() as Row).n);
+        if (known === 0 && project !== CHAT_PROJECT && !newRepository) throw new BoardError("NOT_FOUND", "No such project");
+        const registered = [...this.statusOnlyMap.keys()].find(name => name.toLowerCase() === project.toLowerCase());
+        this.requireChatAllowed(registered ?? project);
+        if (this.projectIsLocal(project))
+          throw new BoardError("FORBIDDEN", `Project ${project} is 手元だけ: its work is not talked over with an AI outside the PC`);
+        // Not internal: a request that is still open keeps the work where it was handed over.
+        return this.upsertItem(actor, { item_id: itemId, project });
       });
     }
     if (op === "chat_send") return this.chatSend(actor, obj, browser);
@@ -2697,7 +2951,7 @@ export class Store {
         throw new BoardError("FORBIDDEN", "Only work (kind task) can be closed from the page");
       return this.closeItem(actor, closeArgs);
     }
-    throw invalid("op must be add, attach, move, hand, continue, route, take_back, order, chat_send, pause, scope, routine, mark_unknown, release, resume or close");
+    throw invalid("op must be add, attach, move, hand, continue, route, take_back, order, chat_send, chat_proposal, chat_project, local_list_add, pause, scope, routine, mark_unknown, release, resume or close");
   }
 
   /** One routine as the page shows it (see routineOf), or null. */

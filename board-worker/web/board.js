@@ -37,6 +37,7 @@ import { mountConfirmations } from './confirmations.js';
     AUTH: 'ログインが切れています。このページを開き直してください。',
     FORBIDDEN: 'この操作はできません。',
     PAUSED: '全部止めています。再開してから、もう一度お試しください。',
+    NOT_TAKEN: 'この案件は手元の PC の管理リスト（board.json の repos）に入っていないので、手元には回せません。',
   };
   let loading = false;
   // The project the page shows ('' = every project), kept on this device, and

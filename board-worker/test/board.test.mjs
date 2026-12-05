@@ -145,18 +145,23 @@ const interactiveRegistry = { schema_version: 1, project: "dialog-test", writers
 // it. The last section of main() restarts with room for a few more items and a
 // small event limit (`items`, `events`: BOARD_LIMIT_EVENTS). `unsentMs`
 // (BOARD_UNSENT_ATTACHMENT_MS) shortens how long an unsent attachment keeps its
-// place (the restarts only).
-function writeTestEnv(handoff = null, leaseMs = 2000, singleSender = null, { items = null, events = null, unsentMs = null } = {}) {
+// place (the restarts only). `mainPolicy` (BOARD_MUSE_MAIN_POLICY) is the
+// board's setting for the personal connector: "restricted" unless the last
+// restart asks for "trusted".
+function writeTestEnv(handoff = null, leaseMs = 2000, singleSender = null, { items = null, events = null, unsentMs = null, mainPolicy = null } = {}) {
   writeFileSync(join(temp, "test.env"),
-    `PUSH_OWNER_EMAIL=${OWNER}\nPUSH_VAPID_JWK='${JSON.stringify(generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({format:"jwk"}))}'\n` +
+    `PUSH_OWNER_EMAIL=${OWNER}, second@example.com\nPUSH_VAPID_JWK='${JSON.stringify(generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({format:"jwk"}))}'\n` +
     `IRIS_REVIEW_KEY_HASH=${sha(reviewKey)}\n` +
     `BOARD_MUSE_SIBLINGS='${JSON.stringify(siblingWriters)}'\n` +
     `BOARD_MUSE_MAIN='${JSON.stringify(personalWriters)}'\n` +
     `BOARD_SINGLE_SENDER='${JSON.stringify(singleSender)}'\n` +
     `BOARD_SENDER_PATH=${senderPath}\nBOARD_SENDER_AUD=${senderAudience}\nBOARD_SENDER_CLIENT=${senderClient}\n` +
-    `BOARD_INTERACTIVE_CLAIM='${JSON.stringify(interactiveRegistry)}'\nBOARD_CONFIGURED_HANDOFF='${JSON.stringify(handoff)}'\nBOARD_WRITERS='${JSON.stringify(writers)}'\nBOARD_STATUS_ONLY='${JSON.stringify(statusOnly)}'\nBOARD_POLL_INTERVALS='{"muse":600}'\nBOARD_CI_OWNER=ishizakahiroshi\nACCESS_TEAM_DOMAIN=${team}\nACCESS_AUD=${AUD}\nBOARD_OWNERS=other@example.com, ${OWNER.toUpperCase()}\nBOARD_LIMIT_ITEMS=${items ?? (handoff ? 48 : 36)}\nBOARD_LEASE_MS=${leaseMs}\nBOARD_PUBLIC_ORIGIN=${base}\n` +
+    `BOARD_INTERACTIVE_CLAIM='${JSON.stringify(interactiveRegistry)}'\nBOARD_CONFIGURED_HANDOFF='${JSON.stringify(handoff)}'\nBOARD_WRITERS='${JSON.stringify(writers)}'\nBOARD_STATUS_ONLY='${JSON.stringify(statusOnly)}'\nBOARD_POLL_INTERVALS='{"muse":600}'\nBOARD_CI_OWNER=ishizakahiroshi\nACCESS_TEAM_DOMAIN=${team}\nACCESS_AUD=${AUD}\nBOARD_OWNERS=other@example.com, ${OWNER.toUpperCase()}, second@example.com\nBOARD_LIMIT_ITEMS=${items ?? (handoff ? 48 : 36)}\nBOARD_LEASE_MS=${leaseMs}\nBOARD_PUBLIC_ORIGIN=${base}\n` +
     (events === null ? "" : `BOARD_LIMIT_EVENTS=${events}\n`) +
-    (unsentMs === null ? "" : `BOARD_UNSENT_ATTACHMENT_MS=${unsentMs}\n`));
+    (unsentMs === null ? "" : `BOARD_UNSENT_ATTACHMENT_MS=${unsentMs}\n`) +
+    // Always written: wrangler.toml sets this var for the deployed board, and
+    // `wrangler dev` would otherwise pick that value up here.
+    `BOARD_MUSE_MAIN_POLICY=${mainPolicy ?? "restricted"}\n`);
 }
 // Native client acceptance is opt-in. Both MCP registrations point at this local Worker.
 async function testNativeCodex() {
@@ -206,12 +211,14 @@ async function main() {
   r = await fetch(`${base}/board`, { headers: asOwner() });
   let text = await r.text();
   check("board for the owner shows the board", r.status === 200 && text.includes("board-projects") && !text.includes("__IRIS_UI_TOKEN__"));
+  check("the board says who is signed in and offers sign-out", text.includes(OWNER.toLowerCase() + " でログイン中") && text.includes('href="/cdn-cgi/access/logout?returnTo=https%3A%2F%2Fdash.cloudflare.com%2Flogout"') && !text.includes("__IRIS_USER__"));
   const jar = asOwner();
   const chatShell = await (await fetch(`${base}/chat`, { headers: jar })).text();
   for (const [, asset] of chatShell.matchAll(/<(?:link[^>]*href|script[^>]*src)="(\/[^"]+)"/g))
     check(`the chat page's ${asset} is served`, (await fetch(base + asset)).status === 200);
   check("notification settings require sign-in", (await fetch(base + "/notifications")).status === 401);
   check("another board owner cannot register for personal push", (await fetch(base + "/notifications", {headers:asOwner(jwt({email:"other@example.com"}))})).status === 403);
+  check("the same person's second address can open personal push", (await fetch(base + "/notifications", {headers:asOwner(jwt({email:"second@example.com"}))})).status === 200);
   const manifest = await (await fetch(base + "/notifications/manifest?item=trial%2Fone&trial=aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", {headers:jar})).json();
   check("home-screen installation preserves the chosen trial", manifest.start_url === "/notifications?item=trial%2Fone&trial=aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" && manifest.id === "/notifications");
   const pushPost = (body, headers) => fetch(base + "/api/notifications", {method:"POST",headers:{"content-type":"application/json",...headers},body:JSON.stringify(body)});
@@ -1020,7 +1027,9 @@ check("every element the chat page's script looks up is on the page", chatScript
       resumed.result_refs.includes("https://github.com/example/repo/pull/1") &&
       resumed.transcript[0]?.who === "system" && resumed.transcript[0]?.text.includes(resumed.chat_url) &&
       resumed.transcript[0]?.text.includes("https://github.com/example/repo/pull/1") &&
-      resumed.transcript[1]?.who !== "system" && !resumed.transcript.slice(1).some((m) => m.ref === "https://github.com/example/repo/pull/1"));
+      // Then how to write (the board's guidance), then the conversation itself.
+      resumed.transcript[1]?.who === "system" && resumed.transcript[1]?.text.startsWith("Irisの書き方") &&
+      resumed.transcript[2]?.who !== "system" && !resumed.transcript.slice(1).some((m) => m.ref === "https://github.com/example/repo/pull/1"));
   check("only the new confirmed turn may receive a reply", resumedTurn.seq !== heldTurn.seq &&
     (await call(K.devin, "board_chat_reply", { ...resumedTurn, text: "下書きだけ確認済み" })).ok);
 
@@ -1206,8 +1215,12 @@ check("every element the chat page's script looks up is on the page", chatScript
   check("the page data lists the 手元だけ projects", page.scopes?.scoped === "local");
   check("a 手元だけ project refuses a destination outside the PC", (await ownerCode({ op: "route", item_id: "stop1", to: "vps-claude" })) === "403 FORBIDDEN");
   check("a 手元だけ project cannot be routed to dots", (await ownerCode({ op: "route", item_id: "stop1", to: "dots" })) === "403 FORBIDDEN");
-  check("a writer cannot route 手元だけ work outside the PC either", code(await call(K.alpha, "board_route_handoff", { item_id: "stop1", to: "devin" })) === "FORBIDDEN");
+  // A writer off the PC does not see 手元だけ work at all (agent-rules, 2026-12-05): it is "no such item".
+  check("a writer off the PC does not find 手元だけ work to route", code(await call(K.alpha, "board_route_handoff", { item_id: "stop1", to: "devin" })) === "NOT_FOUND");
+  check("a writer off the PC does not get 手元だけ work in its list", !(await call(K.alpha, "board_list", { since_seq: 999999 })).items.some((i) => i.project === "scoped"));
   check("a 手元だけ project may still go on hold", (await ownerCode({ op: "route", item_id: "stop1", to: "hold" })) === "200 OK");
+  // From here the 手元だけ work is read as the PC sees it.
+  const localHandoffOf = async (id) => (await call(K.local, "board_list", { since_seq: 999999 })).items.find((i) => i.item_id === id)?.handoff;
   // The board's choice for a 手元だけ project goes down the PC's part of the order only.
   await call(K.local, "board_my_work", {});
   await call(K.vps, "board_my_work", {});
@@ -1216,10 +1229,10 @@ check("every element the chat page's script looks up is on the page", chatScript
   let chosen = null;
   for (let n = 0; n < 20 && (chosen === null || chosen === undefined); n++) {
     await new Promise((res) => setTimeout(res, 250));
-    chosen = (await handoffOf("stop1"))?.to;
+    chosen = (await localHandoffOf("stop1"))?.to;
   }
   check("the board's choice for 手元だけ work skips the server", chosen === "local-claude", String(chosen));
-  const req3 = (await handoffOf("stop1"))?.request_id;
+  const req3 = (await localHandoffOf("stop1"))?.request_id;
   check("the PC takes 手元だけ work", (await call(K.local, "board_accept_handoff", { item_id: "stop1", request_id: req3 })).ok === true);
   check("talking to the server about 手元だけ work is refused", (await ownerCode({ op: "chat_send", item_id: "stop2", text: "hello" })) === "403 FORBIDDEN");
   check("a project goes back to どこでもよい", (await ownerCode({ op: "scope", project: "scoped", scope: "any" })) === "200 OK");
@@ -1634,6 +1647,32 @@ check("every element the chat page's script looks up is on the page", chatScript
   check("the refused completion and release left the run as it was", resAfter?.handoff?.state === "accepted" && resAfter?.state === "in_progress",
     JSON.stringify({ state: resAfter?.state, handoff: resAfter?.handoff?.state }));
   check("nothing was written past the limit", (await eventCount()) === eventLimit - 1);
+
+  // --- the personal connector with the whole board (BOARD_MUSE_MAIN_POLICY=trusted).
+  // Its key and its key list are the same as above; only the board's setting changes.
+  const beforeFull = (await call(K.alpha, "board_list", { since_seq: 999999999 })).counts;
+  stop();
+  writeTestEnv(null, 2000, null, { items: beforeFull.items + 4, mainPolicy: "trusted" });
+  await new Promise((r) => setTimeout(r, 1500));
+  await start();
+  const fullTools = await toolNames(mainKey);
+  check("with the setting, the personal connector is offered every writer's tools",
+    ["board_list", "board_request_handoff", "board_request_status", "board_take_back_handoff", "board_add_event"].every((t) => fullTools.includes(t)), fullTools.join(","));
+  check("with the setting, it reads the full board", (await call(mainKey, "board_list", { since_seq: 999999999 })).counts?.items === beforeFull.items);
+  check("with the setting, it writes a card outside its own name",
+    (await call(mainKey, "board_upsert_item", { item_id: "full-1", project: "demo", kind: "task", title: "Free id", state: "planned" })).item?.updated_by === "muse-main");
+  check("with the setting, it rewrites a card another writer made",
+    (await call(mainKey, "board_upsert_item", { item_id: "muse-main/planted", title: "Renamed by main" })).item?.title === "Renamed by main");
+  const fullHand = await call(mainKey, "board_request_handoff", { item_id: "full-1", to: "dots" });
+  check("with the setting, it hands work over under its own name",
+    fullHand.handoff?.to === "dots" && fullHand.handoff?.requested_by === "muse-main", JSON.stringify(fullHand));
+  const fullStatus = await call(mainKey, "board_request_status", { item_id: "full-1" });
+  check("with the setting, it reads where its request is",
+    fullStatus.lifecycle?.stage === "requested" && fullStatus.request_id === fullHand.handoff?.request_id, JSON.stringify(fullStatus));
+  check("with the setting, it withdraws its request", (await call(mainKey, "board_take_back_handoff", { item_id: "full-1" })).ok === true);
+  const siblingTools = await toolNames(siblingKeys.get("muse-dev"));
+  check("the setting does not widen a sibling", !siblingTools.includes("board_list") && !siblingTools.includes("board_upsert_item") &&
+    (await call(siblingKeys.get("muse-dev"), "board_list", {})).rpcError !== undefined);
 }
 
 // 自動テストが落ちたら on the real Worker: the page reserves the routine, and the

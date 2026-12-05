@@ -22,6 +22,10 @@ BOARD_POLL_INTERVALS = '{"muse-dev":600}'
 BOARD_PUBLIC_ORIGIN = "https://iris.ishizakahiroshi.com"
 # 自動テストが落ちたら: a project's repository is <this owner>/<project> (public, read by the VPS patrol).
 BOARD_CI_OWNER = "ishizakahiroshi"
+# The personal MuseMain connector has the whole board (read, write, hand over).
+# Set it to "restricted" to put it back to its assigned work and its own cards
+# (deleting the line would not: the deploy keeps vars that are missing here).
+BOARD_MUSE_MAIN_POLICY = "trusted"
 
 # OAuth clients, grants and tokens (tokens and codes stored only as hashes).
 [[kv_namespaces]]
@@ -63,7 +67,8 @@ new_sqlite_classes = ["BoardStore"]
 
 # Secrets (set with `wrangler secret put`, never in this file):
 #   BOARD_WRITERS       key list of the writers (hashes only)
-#   BOARD_MUSE_MAIN     restricted key list for the personal MuseMain connector (hashes only)
+#   BOARD_MUSE_MAIN     key list for the personal MuseMain connector (hashes only);
+#                       restricted unless BOARD_MUSE_MAIN_POLICY above is "trusted"
 #   BOARD_STATUS_ONLY   optional status-only registration (#50):
 #                       {"schema_version":1,"status_only":[{"project","actor"}]}
 #                       — a project may run only as its registered taker and

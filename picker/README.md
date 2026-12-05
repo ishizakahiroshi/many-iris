@@ -144,6 +144,16 @@ JSON 1 行で標準入力に渡します。題名は作業の「名前（デー�
 
 - 作業するフォルダは、`board.json` の `repos` にその案件で最初に書いた `path` です。
   載っていない案件は断ります（`PICKER_PROJECTS` を `repos` の案件にそろえると、受ける前に外せます）。
+- `LOCAL_WORKER_BOARD_JSON` があるとき、picker は見回りのたびに `board.json` の `repos` を読み直し、
+  その案件と `iris-local-list` だけを見ます（起動し直さずに、足した案件を次の見回りから受ける。
+  読めないときは `PICKER_PROJECTS` のまま。一覧が空でも全部の案件は見ない）。
+- 作者が看板で「手元の管理リストに足す」を押すと、手元だけの案件 `iris-local-list` に
+  「手元の管理リストに足す: 持ち主/名前」のカードができ、`local-claude` に任されます。作業役はこのカードだけは
+  claude を使わずに決まった手順で動きます: `local_taker.repo_roots`（`{"public": "<絶対パス>", "private": "<絶対パス>"}`）
+  の下の `<名前>` か `<持ち主>/<名前>` に、origin が同じリポジトリがあればそれを、無ければ `gh repo clone` で
+  clone して（公開なら public、非公開なら private の下。自分のアカウント以外は `<持ち主>/<名前>`）、
+  `board.json` の `repos` に足します。書く前に `board.json.bak-<時刻>` に控えを取り（新しい 5 つを残す）、
+  同じ名前の別のリポジトリのフォルダがあるとき・GitHub で見えないとき・`repo_roots` が無いときは何もしません。
 - `claude -p` は `local_taker.env_file` の `ANTHROPIC_API_KEY` の行だけで動かし、
   サブスクリプションのログインは使いません。権限の段階は `local_taker.permission_mode`
   （`default`・`acceptEdits`・`plan`。既定 `acceptEdits`）。

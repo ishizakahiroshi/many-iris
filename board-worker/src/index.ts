@@ -63,6 +63,10 @@ export interface Env {
   BOARD_MUSE_SIBLINGS?: string;
   /** Independent registration for the personal connector. */
   BOARD_MUSE_MAIN?: string;
+  /** "trusted" gives the personal connector the whole board (read, write, hand
+   * over), like the owner's other conversational clients. Any other value, or
+   * none, keeps it to its assigned work and its own cards. */
+  BOARD_MUSE_MAIN_POLICY?: string;
   /** JSON: {"schema_version":1,"status_only":[{"project","actor"}]} — work in these
    * projects may only be taken by the registered actor as its named destination,
    * and its runs report the fixed status words (status-only.ts, #50). */
@@ -98,10 +102,13 @@ export interface Env {
   DISPATCH_CAPACITY?: KVNamespace;
 }
 
-function pushOwner(env: Env) {
+/** The addresses of the one person who receives push. PUSH_OWNER_EMAIL may
+ * list several sign-in addresses of that person; each must be a board owner. */
+function pushOwner(env: Env): Set<string> | null {
   const owners = (env.BOARD_OWNERS ?? "").split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
-  const owner = env.PUSH_OWNER_EMAIL?.trim().toLowerCase() ?? (owners.length === 1 ? owners[0] : null);
-  return owner && owners.includes(owner) ? owner : null;
+  const listed = env.PUSH_OWNER_EMAIL?.split(",").map(s => s.trim().toLowerCase()).filter(Boolean)
+    ?? (owners.length === 1 ? owners : []);
+  return listed.length && listed.every(email => owners.includes(email)) ? new Set(listed) : null;
 }
 
 const MCP_PATH = "/board/mcp";
@@ -187,6 +194,12 @@ export class BoardStore extends DurableObject<Env> {
       try { this.store.noteSeen(actor, Date.now()); } catch { /* the call goes on */ }
     }
     if (tool === "board_chat_attachment") return this.readAttachmentTool(actor, args);
+    // A 手元だけ project's cards are "no such item" to writers off the owner's PC (2026-12-05).
+    // Conversations refuse them on their own; the board's dispatcher keeps seeing every card.
+    if (actor !== DISPATCH_ACTOR && !tool.startsWith("board_chat_")) {
+      const hidden = guarded(() => { this.store.hideLocalFrom(actor, tool, args); return { ok: true }; });
+      if (hidden.ok === false) return hidden;
+    }
     let reservation: unknown = null;
     if (tool === "board_accept_handoff" && this.env.DISPATCH_CAPACITY) {
       const project = this.store.reservationProject(actor, args.item_id, args.request_id);
@@ -207,7 +220,7 @@ export class BoardStore extends DurableObject<Env> {
         case "board_close_item":
           return this.store.closeItem(actor, args);
         case "board_list":
-          return this.store.listForTool(args);
+          return this.store.listForTool(args, actor);
         case "board_my_work":
           return this.store.myWork(actor, args, policy === "restricted");
         case "board_report_identity_wait":
@@ -520,6 +533,7 @@ function ownerWriteStatus(code: unknown): number {
     case "BOARD_ITEM_LIMIT":
     case "BOARD_EVENT_LIMIT":
     case "PAUSED":
+    case "NOT_TAKEN":
       return 409;
     case "UNAVAILABLE":
     case "STORAGE":
@@ -545,6 +559,7 @@ const json = (status: number, value: unknown, extra: Record<string, string> = {}
   respond(status, JSON.stringify(value), "application/json; charset=utf-8", extra);
 const failure = (status: number, code: string, detail: string) => json(status, { ok: false, code, detail });
 const html = (body: string) => respond(200, body, "text/html; charset=utf-8");
+const escapeText = (text: string) => text.replace(/[&<>"']/g, c => "&#" + c.charCodeAt(0) + ";");
 
 /** A browser request from another site is refused; tools that send no Origin are fine. */
 function foreignOrigin(request: Request, url: URL): boolean {
@@ -660,7 +675,7 @@ const siteHandler = {
     if (path === "/notifications" || path === "/notifications/manifest" || path === "/api/notifications") {
       const who = await accessUser(request, env);
       if (!who.ok) return accessFailure(who);
-      if (who.email !== pushOwner(env)) return failure(403, "FORBIDDEN", "Single owner required");
+      if (!pushOwner(env)?.has(who.email)) return failure(403, "FORBIDDEN", "Single owner required");
       if (method === "GET" && path !== "/api/notifications") {
         const params = new URLSearchParams();
         const item = url.searchParams.get("item"), trial = url.searchParams.get("trial");
@@ -703,7 +718,7 @@ const siteHandler = {
     if (path === "/board" && method === "GET") {
       const who = await accessUser(request, env);
       if (!who.ok) return accessFailure(who);
-      return html(boardHtml.replace("__IRIS_UI_TOKEN__", ""));
+      return html(boardHtml.replace("__IRIS_UI_TOKEN__", "").replace("__IRIS_USER__", () => escapeText(who.email)));
     }
 
     // The conversations as a chat page (the same data as the board, through Access).
@@ -909,7 +924,12 @@ function providerFor(origin: string): OAuthProvider<Env> {
       }
       if (!who.ok && who.reason === "unknown" && env.BOARD_MUSE_MAIN) {
         const personal = await authenticate(env.BOARD_MUSE_MAIN, token);
-        if (personal.ok && personal.actor === MUSE_MAIN && personal.policy === "restricted") who = personal;
+        // The key list always reads muse-main as restricted (keys.ts), so no
+        // list can widen it. Only the board's own setting gives this one
+        // connector the whole board; the taker-side gates (picker, dispatcher)
+        // still decide whose requests start unattended work.
+        if (personal.ok && personal.actor === MUSE_MAIN && personal.policy === "restricted")
+          who = env.BOARD_MUSE_MAIN_POLICY === "trusted" ? { ...personal, policy: "trusted" } : personal;
         if (!personal.ok && personal.reason === "disabled") who = personal;
       }
       if (who.ok) return { props: { actor: who.actor, policy: who.policy, writerKey: true, confirmationSource: who.confirmationSource }, audience: resource };

@@ -17,10 +17,11 @@
 // - The last stdout line is JSON {"summary": "..."} for a handed-over job,
 //   {"reply": "..."} for a conversation turn (picker/src/picker.mjs).
 import { execFile, spawn } from "node:child_process";
-import { readFileSync, lstatSync } from "node:fs";
-import { dirname, isAbsolute, resolve } from "node:path";
+import { copyFileSync, existsSync, readdirSync, readFileSync, lstatSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { verifiedFixtureBinary } from "../src/fixture-binary.mjs";
+import { LOCAL_LIST_PROJECT, listRepo } from "../src/local-list.mjs";
 
 const MODES = new Set(["default", "acceptEdits", "plan"]);
 const OMIT_ENV = ["CLAUDE_CODE_OAUTH_TOKEN", "MANY_AI_CLI"];
@@ -168,6 +169,93 @@ async function claudeLaunchPlan(env, mode, signal) {
   return plan;
 }
 
+// --- the owner's "add to the list" request (LOCAL_LIST_PROJECT, 2026-12-05) ---------------------
+// Done by these fixed steps, not by claude: find the repository under the roots the owner set in
+// board.json (local_taker.repo_roots), or clone it with gh; then add it to board.json's repos.
+
+/** True when origin's URL names this GitHub repository (https or ssh, with or without .git). */
+export function sameRepo(url, owner, name) {
+  const m = /github\.com[:/]([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i.exec(String(url).trim());
+  return !!m && m[1].toLowerCase() === owner.toLowerCase() && m[2].toLowerCase() === name.toLowerCase();
+}
+/** Where the repository may already be, root by root: <root>/<name>, then <root>/<owner>/<name>. */
+export function candidateFolders(roots, owner, name) {
+  return roots.flatMap((r) => [join(r, name), join(r, owner, name)]);
+}
+/** board.json's text with one more repo; the other fields as they were. */
+export function addedBoard(board, project, path) {
+  return JSON.stringify({ ...board, repos: [...(Array.isArray(board.repos) ? board.repos : []), { project, path }] }, null, 2) + "\n";
+}
+const isDir = (p) => { try { return statSync(p).isDirectory(); } catch { return false; } };
+/** A command from LOCAL_WORKER_<NAME>: its executable, or a JSON array of a command and its first arguments (the tests' stand-ins). */
+function commandFor(variable, fallback) {
+  const named = process.env[variable];
+  if (!named) return [fallback];
+  let command = null;
+  try { command = named.startsWith("[") ? JSON.parse(named) : [named]; } catch { /* below */ }
+  if (!Array.isArray(command) || command.length === 0 || !command.every((c) => typeof c === "string" && c)) fail(3, `${variable} が読めなかった`);
+  return command;
+}
+const runCommand = (command, args, timeout) => new Promise((done) => {
+  execFile(command[0], [...command.slice(1), ...args], { encoding: "utf8", windowsHide: true, timeout, maxBuffer: 1 << 20 },
+    (error, stdout, stderr) => done({ ok: !error, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") }));
+});
+/** Keeps the newest `keep` copies of board.json made before a change. */
+function pruneBackups(boardPath, keep) {
+  const dir = dirname(boardPath);
+  const prefix = basename(boardPath) + ".bak-";
+  const old = readdirSync(dir).filter((f) => f.startsWith(prefix)).sort().slice(0, -keep);
+  for (const f of old) { try { unlinkSync(join(dir, f)); } catch { /* the next change tries again */ } }
+}
+
+async function addToList(job, board, boardPath) {
+  const repo = listRepo(job.title);
+  if (!repo) fail(2, "題名が「手元の管理リストに足す: 持ち主/名前」の形ではない。何もしていない");
+  const { owner, name } = repo;
+  const known = folderFor(board, name);
+  if (known) { console.log(JSON.stringify({ summary: `[完了] ${owner}/${name} は、もう手元の管理リストにある（${known}）` })); return; }
+  const pub = board.local_taker?.repo_roots?.public;
+  const priv = board.local_taker?.repo_roots?.private;
+  if (![pub, priv].every((r) => typeof r === "string" && isAbsolute(r) && isDir(r)))
+    fail(3, "board.json の local_taker.repo_roots（public と private の置き場の絶対パス）が無い。何もしていない");
+  const git = commandFor("LOCAL_WORKER_GIT", "git");
+  const gh = commandFor("LOCAL_WORKER_GH", "gh");
+  let folder = null;
+  for (const c of candidateFolders([pub, priv], owner, name)) {
+    if (!isDir(c)) continue;
+    const origin = await runCommand(git, ["-C", c, "remote", "get-url", "origin"], 15_000);
+    if (!origin.ok || !sameRepo(origin.stdout, owner, name)) fail(7, `${c} は ${owner}/${name} ではない（別のリポジトリか、git ではない）。何もしていない`);
+    folder = c;
+    break;
+  }
+  let cloned = false;
+  if (folder === null) {
+    const view = await runCommand(gh, ["repo", "view", `${owner}/${name}`, "--json", "visibility"], 60_000);
+    let visibility = null;
+    try { visibility = JSON.parse(view.stdout).visibility; } catch { /* below */ }
+    if (!view.ok || typeof visibility !== "string")
+      fail(7, `GitHub で ${owner}/${name} を見られなかった（無い・見る権限が無い・gh のログインが切れている、のどれか）。何もしていない`);
+    const me = await runCommand(gh, ["api", "user", "--jq", ".login"], 60_000);
+    const root = visibility.toUpperCase() === "PUBLIC" ? pub : priv;
+    // The owner's own repositories sit directly under the root; another account's (a company's) one level down.
+    folder = me.ok && me.stdout.trim().toLowerCase() === owner.toLowerCase() ? join(root, name) : join(root, owner, name);
+    if (existsSync(folder)) fail(7, `${folder} が、もうある。何もしていない`);
+    const clone = await runCommand(gh, ["repo", "clone", `${owner}/${name}`, folder], 15 * 60_000);
+    if (!clone.ok) fail(4, `${owner}/${name} を clone できなかった（${oneLine(clone.stderr).slice(0, 160) || "理由は出ていない"}）`);
+    cloned = true;
+  }
+  // board.json is read again (it may have changed), copied, written whole, then put in place.
+  let current;
+  try { current = JSON.parse(readFileSync(boardPath, "utf8")); } catch { fail(3, `board.json を読み直せなかったので足していない（${folder} はそのまま）`); }
+  if (!folderFor(current, name)) {
+    copyFileSync(boardPath, `${boardPath}.bak-${new Date().toISOString().replace(/[-:.]/g, "").slice(0, 15)}`);
+    pruneBackups(boardPath, 5);
+    writeFileSync(`${boardPath}.tmp`, addedBoard(current, name, folder));
+    renameSync(`${boardPath}.tmp`, boardPath);
+  }
+  console.log(JSON.stringify({ summary: `[完了] ${owner}/${name} を手元の管理リストに足した（${folder}、${cloned ? "clone した" : "あったフォルダ"}）。次の見回りから受ける` }));
+}
+
 /** Reads `claude -p --output-format json`: the result text, or null when it failed. */
 function readResult(stdout, code) {
   const parsed = JSON.parse(String(stdout).trim().split("\n").at(-1));
@@ -217,6 +305,8 @@ async function main() {
   let board;
   try { board = JSON.parse(readFileSync(boardPath, "utf8")); } catch { fail(3, "board.json を読めなかった"); }
   const project = String(job.project ?? "");
+  // The owner's request to add a repository: fixed steps, no claude and no API key.
+  if (!chat && project === LOCAL_LIST_PROJECT) { await addToList(job, board, boardPath); return; }
   const folder = folderFor(board, project);
   if (!folder) fail(7, `案件 ${project} は、この PC の board.json の repos に無い。何もしていない`);
   try { if (!lstatSync(folder).isDirectory()) throw new Error(); } catch { fail(7, `案件 ${project} のフォルダが無い。何もしていない`); }
@@ -235,7 +325,8 @@ async function main() {
   const title = oneLine(job.title).slice(0, TITLE_MAX);
   if (!chat && !title) fail(2, "題名が無い");
   const prompt = chat ? chatPrompt(job) : taskPrompt(project, title);
-  const settings = { permissions: { deny: denyRules(guardedFiles(board, process.env)) } };
+  // board.json's copies (made when a repository is added) are refused as board.json is.
+  const settings = { permissions: { deny: denyRules([...guardedFiles(board, process.env), `${resolve(boardPath)}.bak-*`]) } };
   const controller = new AbortController();
   const stop = () => controller.abort();
   process.once("SIGTERM", stop);

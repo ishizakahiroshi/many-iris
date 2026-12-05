@@ -116,3 +116,21 @@ a.chat-card:hover{text-decoration:underline}
 .chat-card.fresh{animation:card-in .28s ease-out}
 @keyframes card-in{0%{opacity:0;transform:translateY(4px) scale(.92);background:#f3e3b0}60%{opacity:1;transform:none;background:#f3e3b0}100%{background:#ffffff66}}
 @media (prefers-reduced-motion:reduce){.chat-card.fresh{animation:none}.chat-box{transition:none}}
+/* 2026-12-05: stopped cards, fenced text with a copy button, a worker's proposed request,
+   moving a conversation, the partner the next message goes to, and other AIs' work in the list. */
+.chat-dot.stop{color:var(--soft);border-color:var(--line);background:#f1ece3}
+.chat-code{position:relative;margin:6px 0;border:1px solid var(--line);border-radius:10px;background:#fbf8f2;white-space:normal}
+.chat-code pre{margin:0;padding:28px 10px 8px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:.84rem;font-family:ui-monospace,Consolas,monospace}
+.chat-copy{position:absolute;top:4px;right:6px;font-size:.74rem;padding:1px 8px}
+.chat-proposal{margin:8px 0 2px;border:2px solid var(--accent);border-radius:12px;padding:8px 10px;background:#fff8f2;display:flex;flex-direction:column;gap:6px;white-space:normal}
+.chat-proposal-head{font-size:.74rem;color:#a44314;font-weight:700}
+.chat-proposal-title{font-weight:700;font-size:.9rem}
+.chat-proposal button{align-self:flex-start}
+.chat-proposal-note{margin:0;font-size:.82rem;color:#7a3b14}
+.chat-list-add{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.chat-list-add input{flex:1 1 12rem;min-width:0;font:inherit;font-size:.85rem;padding:4px 8px;border:1px solid #d9c3b0;border-radius:8px}
+.chat-project{display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:.76rem;margin:4px 0 0;color:var(--soft)}
+.chat-project input{font:inherit;width:12em}
+.chat-partner-note{font-size:.76rem;color:#a44314;margin:0 0 4px}
+.chat-partner-note:empty{display:none}
+.chat-side-toggle{font-size:.72rem;color:var(--soft);display:flex;gap:4px;align-items:center;padding:0 8px 6px}
