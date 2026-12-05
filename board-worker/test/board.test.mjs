@@ -211,7 +211,7 @@ async function main() {
   r = await fetch(`${base}/board`, { headers: asOwner() });
   let text = await r.text();
   check("board for the owner shows the board", r.status === 200 && text.includes("board-projects") && !text.includes("__IRIS_UI_TOKEN__"));
-  check("the board says who is signed in and offers sign-out", text.includes(OWNER.toLowerCase() + " でログイン中") &&text.includes('href="/cdn-cgi/access/logout"') && !text.includes("__IRIS_USER__"));
+  check("the board says who is signed in and offers sign-out", text.includes(OWNER.toLowerCase() + " でログイン中") && text.includes('href="/cdn-cgi/access/logout?returnTo=https%3A%2F%2Fdash.cloudflare.com%2Flogout"') && !text.includes("__IRIS_USER__"));
   const jar = asOwner();
   const chatShell = await (await fetch(`${base}/chat`, { headers: jar })).text();
   for (const [, asset] of chatShell.matchAll(/<(?:link[^>]*href|script[^>]*src)="(\/[^"]+)"/g))
