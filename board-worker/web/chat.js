@@ -18,6 +18,14 @@
   const isMuseChat = (id) => typeof id === 'string' && id.startsWith('chat-muse/');
   const partnerLabel = (who) => who === museDev ? 'MuseDev' : (partners.find(([t]) => t === who) || [null, who])[1];
   const isPartner = (who) => partners.some(([t]) => t === who);
+  // A new chat with a worker on the owner's server starts as a conversation: the first
+  // message goes whole (with its attachments) and the answer comes in the chat (2026-12-05).
+  // Claude Duet and MuseDev are still handed the work, whose title is the first message.
+  const isServerPartner = (who) => who === 'vps-claude' || who === 'vps-devin';
+  const START_TITLE_MAX = 200;
+  const startLimit = (who) => (isServerPartner(who) ? 20000 : START_TITLE_MAX);
+  // The card's title: the first line of the message, kept short.
+  const shortTitle = (text) => [...(text.split(/\r?\n/).map((l) => l.trim().replace(/\s+/g, ' ')).find(Boolean) || '')].slice(0, 80).join('');
   const states = { planned: '予定', in_progress: '進行中', waiting: '待ち', done: '完了', stopped: '停止' };
   const errors = {
     HANDOFF_CONFLICT: '前の返事を待っています。返事が来てから送ってください。',
@@ -632,12 +640,14 @@
     $('chat-start-partner').append(option(museDev, 'MuseDev'));
     // When the answer comes depends on the partner: Duet only when it next looks.
     const startTiming = () => {
-      $('chat-start-timing').textContent = $('chat-start-partner').value === duet
+      const who = $('chat-start-partner').value;
+      $('chat-start-timing').textContent = who === duet
         ? '返事は、' + duetWhen + 'に届きます。' + duetHurry
         : '返事は 1〜数分で届きます。';
+      $('chat-start-text').maxLength = startLimit(who);
+      count();
     };
     $('chat-start-partner').addEventListener('change', startTiming);
-    startTiming();
     $('chat-muse-reroute').addEventListener('submit', async (event) => {
       event.preventDefault();
       const button = $('chat-muse-reroute-button');
@@ -664,7 +674,8 @@
     $('chat-list').addEventListener('click', (event) => { if (event.target.closest('a')) closeSide(); });
 
     const startText = $('chat-start-text');
-    const count = () => { $('chat-start-count').textContent = [...startText.value].length + ' / 200'; grow(startText, 220); };
+    function count() { $('chat-start-count').textContent = [...startText.value].length + ' / ' + startLimit($('chat-start-partner').value).toLocaleString('ja-JP'); grow(startText, 220); }
+    startTiming();
     const projectField = $('chat-start-project');
     let projectEdited = false;
     projectField.addEventListener('input', () => { projectEdited = true; });
@@ -686,16 +697,24 @@
     $('chat-start-form').addEventListener('submit', async (event) => {
       event.preventDefault();
       const status = $('chat-start-status');
-      const text = startText.value.trim().replace(/\s+/g, ' ');
+      const to = $('chat-start-partner').value;
+      const server = isServerPartner(to);
+      // To the server's workers the message goes as written (lines kept); to Duet and
+      // MuseDev it is the handed work's one-line title, as before.
+      const raw = startText.value.trim();
+      const text = server ? raw : raw.replace(/\s+/g, ' ');
       const project = projectField.value.trim() || NO_PROJECT;
       const newRepository = project !== NO_PROJECT && !board?.items.some((item) => item.project === project);
       // With only attachments, the first line of the first one (or its name) is the title.
-      const title = text || startTitle();
+      const title = (server ? shortTitle(raw) : text) || startTitle();
       if (!title) { status.textContent = '書くか、添付してから送ってください。'; return; }
+      if (!server && [...text].length > START_TITLE_MAX) {
+        status.textContent = partnerLabel(to) + ' への最初のひとことは ' + START_TITLE_MAX + ' 字までです。短くして、続きは会話の 2 回目に書いてください。';
+        return;
+      }
       if (newRepository && !/^[a-z0-9][a-z0-9._-]{0,59}$/i.test(project)) { status.textContent = '新規案件にはリポジトリ名だけを入力してください。'; return; }
       const send = $('chat-start-send');
       if (send.disabled) return;
-      const to = $('chat-start-partner').value;
       if (to === museDev && startPending.length) {
         status.textContent = 'MuseDev への最初の依頼は本文だけ送れます。添付を外してから送ってください。';
         return;
@@ -722,9 +741,26 @@
         }
         if (to === museDev) clearSubmission();
         const itemId = added.answer.item.item_id;
-        const handed = to === museDev ? added : await write({ op: 'hand', item_id: itemId, day, to });
-        if (!handed.ok) { status.textContent = '仕事は作りましたが、任せられませんでした（' + handed.text + '）。看板の「任せる」からやり直せます。'; return; }
-        const missed = to !== museDev && startPending.length ? await sendStartAttachments(itemId, to) : '';
+        let missed = '';
+        let unsent = '';
+        if (server) {
+          // The first message with its attachments, as one turn: the worker answers it in the chat.
+          const ids = [];
+          for (const a of startPending) {
+            const stored = await upload(itemId, a);
+            if (!stored.ok) { missed = a.name + ' を添付できませんでした（' + stored.text + '）'; break; }
+            ids.push(stored.attachment.id);
+          }
+          if (!missed) {
+            const sent = await write({ op: 'chat_send', item_id: itemId, text: raw, to, ...(ids.length ? { attachments: ids } : {}) });
+            if (!sent.ok) missed = '送れませんでした（' + sent.text + '）';
+          }
+          if (missed) unsent = raw;
+        } else {
+          const handed = to === museDev ? added : await write({ op: 'hand', item_id: itemId, day, to });
+          if (!handed.ok) { status.textContent = '仕事は作りましたが、任せられませんでした（' + handed.text + '）。看板の「任せる」からやり直せます。'; return; }
+          missed = to !== museDev && startPending.length ? await sendStartAttachments(itemId, to) : '';
+        }
         startText.value = '';
         for (const a of startPending) forget(a);
         startPending = [];
@@ -736,7 +772,11 @@
         // The conversation page shows its own status line; route() says there what did not go.
         startNote = '';
         status.textContent = '';
-        if (missed) startNote = '仕事は任せました。' + missed + '。続けて添付し直せます。';
+        if (missed) startNote = server
+          ? '会話は作りましたが、' + missed + '。下の欄に戻したので、添付し直して送ってください。'
+          : '仕事は任せました。' + missed + '。続けて添付し直せます。';
+        // What did not go is put back in the conversation's box (route() does not clear it).
+        if (unsent) { $('chat-text').value = unsent; grow($('chat-text'), 240); }
         location.hash = encodeURIComponent(itemId);
       } finally { send.disabled = false; }
     });

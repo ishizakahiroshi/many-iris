@@ -1015,7 +1015,9 @@ check("every element the chat page's script looks up is on the page", chatScript
       resumed.result_refs.includes("https://github.com/example/repo/pull/1") &&
       resumed.transcript[0]?.who === "system" && resumed.transcript[0]?.text.includes(resumed.chat_url) &&
       resumed.transcript[0]?.text.includes("https://github.com/example/repo/pull/1") &&
-      resumed.transcript[1]?.who !== "system" && !resumed.transcript.slice(1).some((m) => m.ref === "https://github.com/example/repo/pull/1"));
+      // Then how to write (the board's guidance), then the conversation itself.
+      resumed.transcript[1]?.who === "system" && resumed.transcript[1]?.text.startsWith("Irisの書き方") &&
+      resumed.transcript[2]?.who !== "system" && !resumed.transcript.slice(1).some((m) => m.ref === "https://github.com/example/repo/pull/1"));
   check("only the new confirmed turn may receive a reply", resumedTurn.seq !== heldTurn.seq &&
     (await call(K.devin, "board_chat_reply", { ...resumedTurn, text: "下書きだけ確認済み" })).ok);
 

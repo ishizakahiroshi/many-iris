@@ -255,6 +255,14 @@ const MAX_CHAT_MESSAGES = 100000;
 /** What a worker is given as the conversation so far: the newest entries up to this many characters. */
 const CHAT_TRANSCRIPT_CHARS = 120000;
 const CHAT_RESULT_LINKS = 10;
+/** Given to the worker with every conversation turn (board_chat_take), after the board's
+ * other notices: how the owner wants answers written, and what the worker can rely on.
+ * The 2026-12-05 review of 48 conversations found long, technical answers that asked
+ * several questions at once, and workers that did not know the board keeps conversations. */
+export const CHAT_GUIDANCE = [
+  "Irisの書き方（持ち主への返事）。日本語で書き、1行目に結論を書く。長さは500字を目安にし、細かい経過は聞かれたら出す。質問は1回に1つだけにし、おすすめを先に書く。作業の途中経過や独り言は書かず、最後の答えだけを返す。sandbox・writer key・picker・deny のような仕組みの言葉は使わず、持ち主がする操作の言葉で書く。",
+  "Irisの前提。この会話の発言は消えない（添付だけ30日で消える）。あなたはこの会話から、ほかの担当への依頼を看板に出せない。できないと分かったら、最初の返事の1〜2行でそう書く。持ち主は声で入力することがあり、AIの名前が聞き違えで届く（例: デ ペン・デビン＝Devin、ミューズ＝Muse・MuseDev、ドッツ＝dots、デュエット＝Claude Duet）。",
+].join("\n");
 const isChatTarget = (v: unknown): v is string => typeof v === "string" && (CHAT_TARGETS as readonly string[]).includes(v);
 /** The run that takes a turn names itself with a UUID of its own (optional: a person's AI client has none). */
 const chatAttempt = (obj: Record<string, unknown>): string | null => {
@@ -1033,8 +1041,26 @@ export class Store {
           this.sql.exec("UPDATE chat_attachments SET seq=? WHERE att_id=?", seq, id);
         }
       }
+      this.followConversation(actor, itemId);
       return this.chatView(itemId);
     });
+  }
+  /**
+   * A card that was never handed over as work is a conversation (the chat page starts
+   * one with its first message, owner decision 2026-12-05): its state follows the
+   * conversation, in_progress while a turn waits for an answer and done once none does,
+   * so it does not sit on the board as planned. Work that was ever handed over, the
+   * MuseDev chats, and cards that are waiting or stopped keep their own state.
+   */
+  private followConversation(actor: string, itemId: string): void {
+    if (MUSE_CHAT_ID.test(itemId) || this.loadGeneration(itemId) !== null || this.loadHandoff(itemId) !== null) return;
+    const item = this.loadItem(itemId);
+    if (item === null) return;
+    const open = num((this.sql.exec(
+      "SELECT COUNT(*) AS n FROM chat_messages WHERE item_id=? AND status IN ('waiting','taken')", itemId,
+    ).one() as Row).n) > 0;
+    const to = open ? (item.state === "planned" || item.state === "done" ? "in_progress" : null) : (item.state === "in_progress" ? "done" : null);
+    if (to !== null) this.upsertItem(actor, { item_id: itemId, state: to }, true);
   }
   /** The projects a partner limits itself to (its own setting), or null for all. */
   private chatProjects(obj: Record<string, unknown>): string[] | null {
@@ -1144,6 +1170,9 @@ export class Store {
         ].filter(Boolean).join("\n");
         kept.unshift({ at: 0, who: "system", actor: "iris", text: notice, ref: null });
       }
+      // After the board's other notices (a wrapper may read the first one), before the conversation.
+      const lead = kept.findIndex((e) => e.who !== "system");
+      kept.splice(lead === -1 ? kept.length : lead, 0, { at: 0, who: "system", actor: "iris", text: CHAT_GUIDANCE, ref: null });
       return {
         ok: true,
         turn: {
@@ -1195,6 +1224,7 @@ export class Store {
         "INSERT INTO chat_messages(item_id,at,actor,role,text,ref,status) VALUES(?,?,?,'agent',?,?,?)",
         itemId, Date.now(), actor, answer, ref, needsOwner ? "owner_reply_required" : null,
       );
+      this.followConversation(actor, itemId);
       if (needsOwner) this.onOwnerWait?.("reply", seq, itemId);
       return { ok: true, changed: true, seq };
     });

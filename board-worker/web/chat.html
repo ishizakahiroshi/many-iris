@@ -38,7 +38,7 @@
         <form id="chat-start-form" class="chat-box">
           <ul id="chat-start-attach" class="chat-attach" aria-label="添付" hidden></ul>
           <label class="sr-only" for="chat-start-text">最初のひとこと</label>
-          <textarea id="chat-start-text" rows="3" maxlength="200" placeholder="例：昨日のキオクシアの終値を調べて" enterkeyhint="send"></textarea>
+          <textarea id="chat-start-text" rows="3" maxlength="20000" placeholder="例：昨日のキオクシアの終値を調べて" enterkeyhint="send"></textarea>
           <div class="chat-box-row">
             <label class="chat-clip" title="テキストファイル（.txt .md .log）か画像を添付">
               <input id="chat-start-file" type="file" accept=".txt,.md,.log,text/plain,text/markdown,image/png,image/jpeg,image/webp,image/gif" multiple hidden>
@@ -47,7 +47,7 @@
             <label class="chat-pick"><span>案件</span><input id="chat-start-project" list="chat-projects" maxlength="80" placeholder="案件なし" aria-description="既存の案件を選ぶか、リポジトリ名を入力できます"></label>
             <datalist id="chat-projects"></datalist>
             <label class="chat-pick"><span>相手</span><select id="chat-start-partner"></select></label>
-            <span id="chat-start-count" class="chat-count">0 / 200</span>
+            <span id="chat-start-count" class="chat-count">0 / 20,000</span>
             <button id="chat-start-mic" class="quiet" type="button" hidden>声で入力</button>
             <span id="chat-start-voice-status" role="status"></span>
             <button id="chat-start-send" type="submit" class="chat-send" aria-label="送る">↑</button>
@@ -59,7 +59,7 @@
           <button id="chat-start-separate" type="button">別の依頼を始める</button>
         </div>
         <p id="chat-start-status" class="chat-status" role="status"></p>
-        <p class="chat-hint">最初のひとことが仕事の題名になり、そのまま相手に任せます（200 字まで）。詳しいことは、続けて書けます。<span id="chat-start-timing">返事は 1〜数分で届きます。</span></p>
+        <p class="chat-hint">VPS の相手には、最初のひとことと添付をそのまま送り、返事はこの会話に届きます（20,000 字まで）。Claude Duet と MuseDev へは、最初のひとことが仕事の題名になります（200 字まで）。<span id="chat-start-timing">返事は 1〜数分で届きます。</span></p>
       </section>
 
       <section id="chat-talk" class="chat-talk" aria-label="会話" hidden>

@@ -10,7 +10,7 @@ registerHooks({ resolve(specifier, context, next) {
       && specifier.startsWith('./') && !specifier.endsWith('.ts')) return next(specifier + '.ts', context);
   return next(specifier, context);
 } });
-const { Store, DEFAULT_LIMITS, CHAT_TEXT_MAX } = await import('../src/store.ts');
+const { Store, DEFAULT_LIMITS, CHAT_TEXT_MAX, CHAT_GUIDANCE } = await import('../src/store.ts');
 
 const owner = 'page:owner';
 const worker = 'vps-claude';
@@ -155,4 +155,79 @@ test('an upload says how much room the conversation has left', () => {
   const { store, add } = fixture();
   const left = store.attachmentAdd(add('files'), 'b'.repeat(32), 'a.txt', 1024, 10, 'head').left;
   assert.deepEqual(left, { count: 19, bytes: 20 * 1024 * 1024 - 1024 });
+});
+
+// --- a conversation card that was never handed over (the chat page's first message, 2026-12-05)
+const stateOf = (store, item_id) => store.chatView(item_id).item.state;
+
+test('a conversation card is in progress while a turn waits, and done once answered', () => {
+  const { store, add, send } = fixture();
+  const item_id = add('started with its first message');
+  assert.equal(stateOf(store, item_id), 'planned');
+  const seq = send(item_id, '一行目\n二行目も一緒に届く');
+  assert.equal(stateOf(store, item_id), 'in_progress', 'the first message starts the conversation');
+  const taken = store.chatTake(worker, { item_id, seq });
+  assert.equal(taken.turn.text, '一行目\n二行目も一緒に届く', 'the first message reaches the worker whole');
+  assert.equal(stateOf(store, item_id), 'in_progress');
+  store.chatReply(worker, { item_id, seq, text: '答えの本文' });
+  assert.equal(stateOf(store, item_id), 'done');
+  assert.equal(store.chatView(item_id).messages.at(-1).text, '答えの本文', 'the answer is the chat message itself');
+  const next = send(item_id, '続き');
+  assert.equal(stateOf(store, item_id), 'in_progress', 'writing again reopens it');
+  store.chatTake(worker, { item_id, seq: next });
+  store.chatReply(worker, { item_id, seq: next, text: 'どちらにしますか？', owner_reply_required: true });
+  assert.equal(stateOf(store, item_id), 'done', 'nothing runs; the wait for the owner is shown apart');
+});
+
+test('a late answer does not close a conversation that has a newer open turn', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, add, send } = fixture();
+  const item_id = add('lost run');
+  const seq = send(item_id, 'do it');
+  store.chatTake(worker, { item_id, seq, attempt: uuid(1) });
+  later(t, 41 * 60 * 1000);
+  store.chatPending(worker);
+  send(item_id, 'once more');
+  store.chatReply(worker, { item_id, seq, text: 'late', attempt: uuid(1) });
+  assert.equal(stateOf(store, item_id), 'in_progress');
+});
+
+test('work that was handed over, and a stopped card, keep their own state in a conversation', () => {
+  const { store, write, add, send } = fixture();
+  const handed = add('handed over');
+  write({ op: 'hand', item_id: handed, to: worker });
+  const first = send(handed, 'about the work');
+  assert.equal(stateOf(store, handed), 'planned', 'the request decides this card\'s state');
+  store.chatTake(worker, { item_id: handed, seq: first });
+  store.chatReply(worker, { item_id: handed, seq: first, text: 'noted' });
+  assert.equal(stateOf(store, handed), 'planned');
+  write({ op: 'take_back', item_id: handed });
+  send(handed, 'still the same work');
+  assert.notEqual(stateOf(store, handed), 'in_progress', 'once handed over, it stays work');
+  const stopped = add('frozen');
+  store.upsertItem(owner, { item_id: stopped, state: 'stopped' }, true);
+  const seq = send(stopped, 'a question');
+  assert.equal(stateOf(store, stopped), 'stopped');
+  store.chatTake(worker, { item_id: stopped, seq });
+  store.chatReply(worker, { item_id: stopped, seq, text: 'an answer' });
+  assert.equal(stateOf(store, stopped), 'stopped');
+});
+
+test('the worker gets how to write and what it can rely on, after the board\'s notices and before the conversation', () => {
+  const { store, add, send } = fixture();
+  const item_id = add('guided');
+  const seq = send(item_id, 'question');
+  const { transcript } = store.chatTake(worker, { item_id, seq });
+  assert.deepEqual(transcript.map((e) => e.who), ['system', 'owner']);
+  assert.equal(transcript[0].text, CHAT_GUIDANCE);
+  assert.match(CHAT_GUIDANCE, /1行目に結論/);
+  assert.match(CHAT_GUIDANCE, /消えない/);
+  // A text-only executor's reply marker stays the first system entry (its wrapper reads it there).
+  store.chatReply(worker, { item_id, seq, text: 'answer' });
+  const next = send(item_id, 'again');
+  const marked = store.chatTake(worker, { item_id, seq: next }, true).transcript;
+  assert.deepEqual(marked.map((e) => e.who).slice(0, 2), ['system', 'system']);
+  assert.match(marked[0].text, /\[iris-owner-reply:/);
+  assert.equal(marked[1].text, CHAT_GUIDANCE);
+  assert.equal(marked[2].who, 'owner');
 });
