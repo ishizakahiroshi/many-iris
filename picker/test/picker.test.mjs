@@ -229,6 +229,19 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     board.items[0].handoff.state === "completed" && board.items[0].state === "done");
 }
 
+// --- the PC's list (board.json repos) is read again on every pass (2026-12-05) ---
+{
+  const board = new FakeBoard([]);
+  const asked = [];
+  board.listMine = async (project) => { asked.push(project); return { paused: false, items: [] }; };
+  const lists = [["demo", "iris-local-list"], ["demo", "added", "iris-local-list"]];
+  const config = { ...baseConfig, projectsNow: () => lists.shift() };
+  await runPass({ client: board, config, executor: new RecordExecutor(), state: state() });
+  await runPass({ client: board, config, executor: new RecordExecutor(), state: state() });
+  check("a repository added to the PC's list is read from the next pass, without a restart",
+    JSON.stringify(asked) === JSON.stringify(["demo", "iris-local-list", "demo", "added", "iris-local-list"]), JSON.stringify(asked));
+}
+
 // --- unrelated work is left alone -----------------------------------
 {
   const board = new FakeBoard([

@@ -261,7 +261,8 @@ export async function runPass({ client, config, executor, state, log = () => {},
     return { kind: "capped" };
   }
 
-  const projects = config.projects.length > 0 ? config.projects : [null];
+  const now = typeof config.projectsNow === "function" ? config.projectsNow() : config.projects;
+  const projects = now.length > 0 ? now : [null];
   let chosen = null;
   let listed = [];
   const held = [];
@@ -680,7 +681,8 @@ export async function runChatPass({ client, executor, log = () => {}, attachDir 
     const sent = await sendAnswer({ client, args: kept, box, log });
     if (sent.kind !== "unreachable") return sent;
   }
-  const projects = config.projects?.length > 0 ? config.projects : null;
+  const now = typeof config.projectsNow === "function" ? config.projectsNow() : config.projects;
+  const projects = now?.length > 0 ? now : null;
   const filter = projects === null ? {} : { projects };
   let pending;
   try {

@@ -15,9 +15,10 @@
 import { closeSync, existsSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { execFileSync } from "node:child_process";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BoardClient } from "./board-client.mjs";
+import { projectsNow } from "./local-list.mjs";
 import { CommandExecutor, RecordExecutor } from "./executors.mjs";
 import { runChatPass, runPass } from "./picker.mjs";
 import { watchBoard, watchUrl } from "./watch.mjs";
@@ -73,6 +74,15 @@ export function configFromEnv(env) {
     keyFile: required("PICKER_KEY_FILE"),
     writer: required("PICKER_WRITER"),
     projects: (env.PICKER_PROJECTS ?? "").split(",").map((s) => s.trim()).filter((s) => s.length > 0),
+    // On the owner's PC (LOCAL_WORKER_BOARD_JSON set): board.json's repos read again on every pass, with
+    // the owner's "add to the list" requests, so an added repository is taken without a restart (2026-12-05).
+    projectsNow: typeof env.LOCAL_WORKER_BOARD_JSON === "string" && isAbsolute(env.LOCAL_WORKER_BOARD_JSON)
+      ? (() => {
+        const boardPath = env.LOCAL_WORKER_BOARD_JSON;
+        const fallback = (env.PICKER_PROJECTS ?? "").split(",").map((s) => s.trim()).filter((s) => s.length > 0);
+        return () => projectsNow(boardPath, fallback);
+      })()
+      : undefined,
     ownerOnly: env.PICKER_OWNER_ONLY !== "0",
     // Writers trusted like the owner page while the owner gate is on (the
     // owner's own local AI, say). Never this picker's own writer: it must
