@@ -265,6 +265,8 @@ function answered(store, send, item_id, text, extra = {}) {
 test('a proposal leaves the answer, and one tap hands it over as the owner, once', () => {
   const { store, write, add, send } = fixture();
   const item_id = add('needs the local PC');
+  // The PC takes work without a project (its worker has a work folder, #70); without that the tap is refused.
+  store.myWork('local-claude', { project: 'iris:no-project' });
   const answer = answered(store, send, item_id, 'ここではリポジトリが無いので、手元に回します。' + block('local-claude', 'workshop #66 を直して Draft PR を作る', '猫の PNG の ID を確かめる'));
   assert.equal(answer.text, 'ここではリポジトリが無いので、手元に回します。');
   assert.deepEqual(answer.proposal, { to: 'local-claude', title: 'workshop #66 を直して Draft PR を作る', body: '猫の PNG の ID を確かめる' });
@@ -328,7 +330,8 @@ test('a request to the PC for a project not on its list is refused with the reas
   const next = send(item_id, 'もう一度');
   const lines = store.chatTake(worker, { item_id, seq: next }).transcript.filter((e) => e.who === 'system').map((e) => e.text);
   const told = lines.find((l) => l.startsWith('Irisの手元のPC'));
-  assert.ok(told && told.includes('local-claude: demo') && told.includes('決まっていない（chat）') && told.includes('手元の管理リストに入っていないので'), told);
+  assert.ok(told && told.includes('local-claude: demo（') && told.includes('この会話の案件は 決まっていない。') && told.includes('手元の管理リストに入っていないので'), told);
+  assert.ok(!/\bchat\b/.test(told), 'the no-project marker is not shown as a project: ' + told);
   store.chatReply(worker, { item_id, seq: next, text: 'ok' });
 
   // Moved to a project on the list, the same proposal goes.
@@ -355,6 +358,94 @@ test('the PC list is its last pass; a newer project and an unfiltered patrol are
   store.myWork('local-claude', {});
   assert.equal(store.localTakes()['local-claude'].projects, null, 'an unfiltered patrol takes every project');
   assert.equal(store.localTakesProject('local-claude', 'gone'), true);
+});
+
+// --- work without a project goes to the PC when its worker has a work folder (#70) -----------------------
+test('a PC that reads the work without a project takes it; an older one, or one never seen, does not', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, write, add } = fixture();
+  const pc = 'local-claude';
+  write({ op: 'add', project: 'demo', title: 'a card', new_repository: true });
+  const loose = add('started without a project');
+  assert.equal(refused(() => write({ op: 'chat_send', item_id: loose, text: 'x', to: pc })), 'NOT_TAKEN', 'never seen: not known to take it');
+
+  // An older picker reads only the repositories on its list.
+  later(t, 60_000);
+  store.myWork(pc, { project: 'demo' });
+  assert.deepEqual(store.localTakes()[pc], { projects: ['demo'], no_project: false, at: Date.now() });
+  assert.equal(store.localTakesProject(pc, 'chat'), false);
+  assert.equal(store.chatView(loose).local_reach[pc].takes, false);
+  assert.equal(refused(() => write({ op: 'chat_send', item_id: loose, text: 'x', to: pc })), 'NOT_TAKEN');
+  assert.equal(refused(() => write({ op: 'hand', item_id: add('a card without a project'), to: pc })), 'NOT_TAKEN');
+
+  // A picker with a work folder says so (iris:no-project, first) and reads the work without a project.
+  later(t, 60 * 60_000);
+  store.myWork(pc, { project: 'iris:no-project' });
+  store.myWork(pc, { project: 'demo' });
+  store.myWork(pc, { project: 'chat' });
+  const takes = store.localTakes()[pc];
+  assert.deepEqual(takes.projects, ['demo'], 'the marker is not a repository on the list');
+  assert.equal(takes.no_project, true);
+  assert.equal(store.localTakesProject(pc, 'chat'), true);
+  assert.equal(store.localTakesProject(pc, 'demo'), true, 'its repositories as before');
+  assert.deepEqual(store.pageData().local_takes[pc], takes, 'the chat page knows it before a conversation exists');
+  assert.equal(store.chatView(loose).local_reach[pc].takes, true);
+  assert.equal(store.chatView(loose).local_reach[pc].no_project, true);
+  const seq = write({ op: 'chat_send', item_id: loose, text: '表を作って', to: pc }).open.seq;
+  assert.deepEqual(store.chatPending(pc, { projects: ['demo', 'chat'] }).turns.map((x) => x.item_id), [loose]);
+  const taken = store.chatTake(pc, { item_id: loose, seq, projects: ['demo', 'chat'] });
+  const told = taken.transcript.find((e) => e.text.startsWith('Irisの手元のPC')).text;
+  assert.ok(told.includes('local-claude: demo。案件の決まっていない仕事も受ける') && told.includes('この会話の案件は 決まっていない。'), told);
+  assert.ok(!/\bchat\b/.test(told), 'the marker is not shown as a project: ' + told);
+  store.chatReply(pc, { item_id: loose, seq, text: '作りました' + block(pc, 'もう 1 つ作る') });
+  const proposal = store.chatView(loose).messages.at(-1);
+  assert.equal(write({ op: 'chat_proposal', item_id: loose, seq: proposal.seq }).handoff.to, pc, 'a proposal without a project goes to the PC');
+  assert.equal(write({ op: 'hand', item_id: add('another card without a project'), to: pc }).handoff.to, pc);
+  // A repository not on the list is still refused, and the list request is still not a repository.
+  write({ op: 'add', project: 'other', title: 'a card', new_repository: true });
+  later(t, 60_000);
+  store.myWork(pc, { project: 'iris:no-project' });
+  store.myWork(pc, { project: 'demo' });
+  store.myWork(pc, { project: 'chat' });
+  store.myWork(pc, { project: 'iris-local-list' });
+  assert.deepEqual(store.localTakes()[pc].projects, ['demo'], 'neither the list requests nor the no-project reads are repositories');
+  assert.equal(refused(() => write({ op: 'chat_send', item_id: write({ op: 'add', project: 'other', title: 'x' }).item.item_id, text: 'z', to: pc })), 'NOT_TAKEN');
+});
+
+test('an older picker that reads "chat" (a repository of that name) is not taken to take work without a project', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, write, add } = fixture();
+  const pc = 'local-claude';
+  const loose = add('started without a project');
+  later(t, 60_000);
+  // Its board.json lists a repository called "chat": it reads "chat", and would run the work in that checkout.
+  store.myWork(pc, { project: 'chat' });
+  assert.deepEqual(store.localTakes()[pc], { projects: [], no_project: false, at: Date.now() });
+  assert.equal(store.localTakesProject(pc, 'chat'), false);
+  assert.equal(refused(() => write({ op: 'chat_send', item_id: loose, text: 'x', to: pc })), 'NOT_TAKEN');
+  assert.equal(refused(() => write({ op: 'hand', item_id: add('a card without a project'), to: pc })), 'NOT_TAKEN');
+  assert.equal(store.pageData().local_takes[pc].no_project, false, 'the chat page keeps asking for a project');
+});
+
+test('reading every project is not the signal; only the no-project read is, kept even before there is such work', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, write, add } = fixture();
+  const pc = 'local-claude';
+  const loose = add('started without a project');
+  later(t, 60_000);
+  store.myWork(pc, {});
+  assert.equal(store.localTakes()[pc].projects, null, 'an unfiltered patrol takes every project');
+  assert.equal(store.localTakes()[pc].no_project, false, 'but not the work without a project');
+  assert.equal(refused(() => write({ op: 'chat_send', item_id: loose, text: 'x', to: pc })), 'NOT_TAKEN');
+
+  const fresh = fixture().store;
+  fresh.myWork(pc, { project: 'iris:no-project' });
+  fresh.myWork(pc, { project: 'nowhere' });
+  assert.deepEqual(fresh.localTakes()[pc], { projects: [], no_project: true, at: Date.now() }, 'kept with no work yet; an unknown name is not');
+  assert.equal(fresh.localTakesProject(pc, 'chat'), true);
+  // No project can be called by the signal's name, so no work can ever sit there.
+  assert.equal(refused(() => write({ op: 'add', project: 'iris:no-project', title: 'x', new_repository: true })), 'INVALID');
+  assert.equal(refused(() => store.upsertItem('vps-claude', { item_id: 'x/1', project: 'iris:no-project', kind: 'task', title: 't', state: 'planned', expected_revision: 0 })), 'INVALID');
 });
 
 // --- a 手元だけ project is not shown to writers off the owner's PC (agent-rules, 2026-12-05) -------------

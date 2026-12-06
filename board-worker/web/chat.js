@@ -56,7 +56,13 @@
     NOT_FOUND: '見つかりません。読み直してください。',
     NOT_TAKEN: 'この案件は手元の PC の管理リストに入っていないので、手元には回せません。',
   };
+  // NOT_TAKEN for work without a project: the PC does not take it (its picker has no work folder, #70).
+  const notTakenNoProject = '案件の決まっていない仕事は、手元の PC がまだ受けません。案件（手元の管理リストにあるリポジトリ）を入れてください。';
   const NO_PROJECT = 'chat';
+  // What the owner's PC takes, from its patrols (the board's local_takes): the projects on its list
+  // (null: every project), and whether it takes work without a project, in a work folder of its own (#70).
+  const pcTakes = () => board?.local_takes?.[localPc] || null;
+  const pcTakesNoProject = () => pcTakes()?.no_project === true;
   const narrow = window.matchMedia('(max-width: 760px)');
   const touch = window.matchMedia('(pointer: coarse)');
 
@@ -132,7 +138,9 @@
       let answer = null;
       try { answer = await response.json(); } catch { answer = null; }
       if (response.ok && answer && answer.ok === true) return { ok: true, answer };
-      return { ok: false, text: errors[answer && answer.code] || '送れませんでした。もう一度お試しください。' };
+      const code = answer && answer.code;
+      const noProject = code === 'NOT_TAKEN' && /^This work has no project/.test(String(answer.detail || ''));
+      return { ok: false, text: (noProject ? notTakenNoProject : errors[code]) || '送れませんでした。もう一度お試しください。' };
     } catch {
       return { ok: false, text: '接続できません。通信を確かめてください。' };
     }
@@ -188,10 +196,26 @@
   }
   // A new chat belongs to no project unless one is chosen: it goes under
   // NO_PROJECT, which the server's workers run in a plain folder (no repository).
+  // With the owner's PC as the partner, only the projects it takes are suggested (#70).
+  let projectsShown = null;
   function renderProjects() {
     if (!board) return;
-    const names = [...new Set(board.items.map((i) => i.project))].filter((n) => n !== NO_PROJECT).sort((a, b) => a.localeCompare(b, 'ja'));
+    const who = current ? $('chat-partner').value : $('chat-start-partner').value;
+    const takes = who === localPc ? pcTakes() : null;
+    const all = [...new Set(board.items.map((i) => i.project))].filter((n) => n !== NO_PROJECT);
+    const names = (Array.isArray(takes?.projects) ? all.filter((n) => takes.projects.includes(n)) : all).sort((a, b) => a.localeCompare(b, 'ja'));
+    // Not redrawn when nothing changed: the list stays put while the owner picks from it.
+    if (names.join('\n') === projectsShown) return;
+    projectsShown = names.join('\n');
     $('chat-projects').replaceChildren(...names.map((n) => option(n, n)));
+  }
+  // When the answer comes depends on the partner: Duet only when it next looks, the PC while it is on.
+  function startTimingText(who) {
+    if (who === duet) return '返事は、' + duetWhen + 'に届きます。' + duetHurry;
+    if (who === localPc) return '返事は、' + localWhen + '。' + (pcTakesNoProject()
+      ? '案件を入れないときは、手元の PC の作業用フォルダで動きます。'
+      : '手元が受ける案件（管理リストにある案件）を入れてください。');
+    return '返事は 1〜数分で届きます。';
   }
   async function loadBoard() {
     try {
@@ -203,6 +227,7 @@
       board = await response.json();
       renderList();
       renderProjects();
+      $('chat-start-timing').textContent = startTimingText($('chat-start-partner').value);
       if (current) {
         const item = board.items.find((i) => i.item_id === current);
         if (item) $('chat-title').textContent = item.title;
@@ -282,10 +307,12 @@
       return card;
     }
     // The owner's PC takes only the projects on its list (board.json's repos): said before the tap (2026-12-05).
+    // Work without a project only when the board knows it takes such work (its work folder, #70).
     const reach = shown?.local_reach?.[p.to];
-    if (reach && reach.takes === false) {
+    const toPc = typeof p.to === 'string' && p.to.startsWith('local-');
+    if (toPc && (shown?.item?.project === NO_PROJECT ? reach?.takes !== true : reach?.takes === false)) {
       const project = shown.item.project;
-      const list = (reach.projects || []).join('・') || 'なし';
+      const list = (reach?.projects || []).join('・') || 'なし';
       card.append(el('p', 'chat-proposal-note', project === NO_PROJECT
         ? 'この会話は案件が決まっていないので、手元には回せません。見出しの「案件を変える」で案件を選んでください（手元が受ける案件: ' + list + '）。'
         : '「' + project + '」は手元の PC の管理リストに入っていないので、手元には回せません（手元が受ける案件: ' + list + '）。'));
@@ -429,6 +456,7 @@
     if (movable && document.activeElement !== $('chat-project-input'))
       $('chat-project-input').value = data.item.project === NO_PROJECT ? '' : data.item.project;
     partnerNote();
+    renderProjects();
     $('chat-text').disabled = blocked;
     $('chat-send').disabled = blocked;
     $('chat-file').disabled = blocked;
@@ -499,6 +527,7 @@
       $('chat-title').textContent = '新しいチャット';
       $('chat-meta').textContent = '';
       renderList();
+      renderProjects();
       if (!touch.matches) $('chat-start-text').focus();
       return;
     }
@@ -807,14 +836,11 @@
     for (const id of ['chat-start-partner', 'chat-partner', 'chat-muse-replacement'])
       for (const [v, l] of partners) if (!(id === 'chat-muse-replacement' && v === localPc)) $(id).append(option(v, l));
     $('chat-start-partner').append(option(museDev, 'MuseDev'));
-    // When the answer comes depends on the partner: Duet only when it next looks, the PC while it is on.
     const startTiming = () => {
       const who = $('chat-start-partner').value;
-      $('chat-start-timing').textContent = who === duet
-        ? '返事は、' + duetWhen + 'に届きます。' + duetHurry
-        : who === localPc ? '返事は、' + localWhen + '。手元が受ける案件（管理リストにある案件）を入れてください。'
-        : '返事は 1〜数分で届きます。';
+      $('chat-start-timing').textContent = startTimingText(who);
       $('chat-start-text').maxLength = startLimit(who);
+      renderProjects();
       count();
     };
     $('chat-start-partner').addEventListener('change', startTiming);
@@ -914,8 +940,9 @@
         return;
       }
       if (newRepository && !/^[a-z0-9][a-z0-9._-]{0,59}$/i.test(project)) { status.textContent = '新規案件にはリポジトリ名だけを入力してください。'; return; }
-      // The PC works in a project's folder: a chat without a project cannot go to it.
-      if (to === localPc && project === NO_PROJECT) { status.textContent = '手元の PC に頼むときは、案件（手元の管理リストにあるリポジトリ）を入れてください。'; return; }
+      // The PC works in a project's folder, or without a project in a work folder of its own when its
+      // patrols say it takes such work (#70). An older picker does not: the chat is not made then.
+      if (to === localPc && project === NO_PROJECT && !pcTakesNoProject()) { status.textContent = '手元の PC に頼むときは、案件（手元の管理リストにあるリポジトリ）を入れてください。'; return; }
       const send = $('chat-start-send');
       if (send.disabled) return;
       if (to === museDev && startPending.length) {
@@ -990,7 +1017,7 @@
     // A screenshot or a long paste becomes an attachment card; the page never puts it in the box.
     text.addEventListener('paste', (event) => onPaste(event, $('chat-status'), attach));
     $('chat-file').addEventListener('change', (event) => { attachFiles([...event.target.files]); event.target.value = ''; });
-    $('chat-partner').addEventListener('change', (event) => { chosenPartner = isPartner(event.target.value) ? event.target.value : null; partnerNote(); });
+    $('chat-partner').addEventListener('change', (event) => { chosenPartner = isPartner(event.target.value) ? event.target.value : null; partnerNote(); renderProjects(); });
     dropZone($('chat-talk'), $('chat-form'), attachFiles);
     $('chat-form').addEventListener('submit', async (event) => {
       event.preventDefault();
@@ -1000,7 +1027,7 @@
       if (current && !shown) { status.textContent = '会話を読み込んでいます。少し待ってください。'; return; }
       if (isMuseChat(current) && shown?.handoff?.state !== 'completed') return;
       if (!current || (!body && !pending.length)) { status.textContent = '書いてから送ってください。'; return; }
-      if ($('chat-partner').value === localPc && shown?.item?.project === NO_PROJECT) {
+      if ($('chat-partner').value === localPc && shown?.item?.project === NO_PROJECT && shown?.local_reach?.[localPc]?.takes !== true) {
         status.textContent = '案件が決まっていない会話は、手元の PC に送れません。見出しの「案件を変える」で、手元の管理リストにある案件を選んでください。';
         return;
       }

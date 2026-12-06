@@ -3,7 +3,7 @@
 // failed write leaves nothing behind.
 import {
   BoardError, HANDOFF_TARGETS, ITEM_COLUMNS, LIST_EVENT_LIMIT, MAX_DEPTH, MAX_EVENTS, MAX_ITEMS,
-  PAGE_EVENT_LIMIT, WRITER_EVENT_KINDS, applyPatch, asObject, clearable, has, invalid,
+  NO_PROJECT_POLL, PAGE_EVENT_LIMIT, WRITER_EVENT_KINDS, applyPatch, asObject, clearable, has, invalid,
   nonNegativeInteger, onlyKeys, optionalStr, requiredStr, sameContent, validHttpsUrl,
   validItemId, validLine, validateItem, type Item,
 } from "./rules";
@@ -319,14 +319,19 @@ const isServerWorker = (v: unknown): boolean => typeof v === "string" && (SERVER
 const SEEN_EVERY_MS = 30 * 1000;
 /** A writer's queue reads within this time of its newest one make up its last pass (localTakes). */
 const LOCAL_PASS_MS = 30 * 60 * 1000;
+/** What a writer on the owner's PC takes (Store.localTakes): the repositories on its list (null: every
+ * project), and whether it takes work without a project (in its work folder, #70). */
+export type LocalTakes = { projects: string[] | null; no_project: boolean; at: number };
 /** The owner's PC writers' lists for the worker, with the last pass in Japan time (2026-12-05). */
-export function localTakesText(takes: Record<string, { projects: string[] | null; at: number }>, project: string): string {
+export function localTakesText(takes: Record<string, LocalTakes>, project: string): string {
   const when = (at: number) => new Date(at + JST_OFFSET_MS).toISOString().slice(0, 16).replace("T", " ") + "（日本時間）";
   return [
     "Irisの手元のPC（管理リスト）。持ち主のPCで動く担当は、次の案件の仕事だけを受ける。",
-    ...Object.entries(takes).map(([actor, t]) => `${actor}: ${t.projects === null ? "すべての案件" : t.projects.join("・") || "なし"}（最後の見回り ${when(t.at)}）`),
-    `この会話の案件は ${project === CHAT_PROJECT ? `決まっていない（${CHAT_PROJECT}）` : project}。依頼の案はこの会話の案件で作られる。`,
+    ...Object.entries(takes).map(([actor, t]) => `${actor}: ${t.projects === null ? "すべての案件" : t.projects.join("・") || "なし"}` +
+      `${t.no_project ? "。案件の決まっていない仕事も受ける（PCの作業用フォルダで動く）" : ""}（最後の見回り ${when(t.at)}）`),
+    `この会話の案件は ${project === CHAT_PROJECT ? "決まっていない" : project}。依頼の案はこの会話の案件で作られる。`,
     "手元に回す仕事の案件がこのリストに無いときは、依頼の案を書かず、返事の1行目に「〈案件〉は手元の管理リストに入っていないので、手元には回せません」と書き、持ち主は画面の「手元の管理リストに足す」で足せると添える。案件がこの会話の案件と違うときは、持ち主に見出しの「案件を変える」で変えてもらう。",
+    "案件の決まっていない仕事を手元に回せるのは、上で「案件の決まっていない仕事も受ける」と書かれた担当だけ（PCの作業用フォルダで動き、リポジトリには触れない）。そう書かれていない担当には、案件の決まっていない仕事の依頼の案を書かず、持ち主に見出しの「案件を変える」で案件を決めてもらう。",
   ].join("\n");
 }
 
@@ -903,30 +908,43 @@ export class Store {
    * project (null) when it reads without one. The list itself stays on the PC (board.json's repos,
    * which the picker's launcher turns into the projects it reads); the board only reads the patrols.
    */
-  localTakes(): Record<string, { projects: string[] | null; at: number }> {
+  localTakes(): Record<string, LocalTakes> {
     const rows = (this.sql.exec("SELECT actor,project,at FROM writer_poll").toArray() as Row[]).filter((r) => isLocalTarget(str(r.actor)));
-    const out: Record<string, { projects: string[] | null; at: number }> = {};
+    const out: Record<string, LocalTakes> = {};
     for (const actor of [...new Set(rows.map((r) => str(r.actor)))].sort()) {
       const mine = rows.filter((r) => str(r.actor) === actor);
       const at = Math.max(...mine.map((r) => num(r.at)));
       // The PC also reads its "add to the list" requests (LOCAL_LIST_PROJECT): not a repository on its list.
-      const pass = mine.filter((r) => num(r.at) >= at - LOCAL_PASS_MS).map((r) => str(r.project)).filter((p) => p !== LOCAL_LIST_PROJECT);
-      out[actor] = { projects: pass.includes("") ? null : [...new Set(pass)].sort(), at };
+      const read = mine.filter((r) => num(r.at) >= at - LOCAL_PASS_MS).map((r) => str(r.project));
+      const pass = read.filter((p) => p !== LOCAL_LIST_PROJECT && p !== NO_PROJECT_POLL && p !== CHAT_PROJECT);
+      // Work without a project goes to a PC whose last pass read NO_PROJECT_POLL, which only a picker with a
+      // work folder sends (#70). Reading "chat" says nothing (an older picker with a repository of that name
+      // reads it, and would run the work in that checkout), nor does reading every project.
+      out[actor] = { projects: read.includes("") ? null : [...new Set(pass)].sort(), no_project: read.includes(NO_PROJECT_POLL), at };
     }
     return out;
   }
   /** Whether a writer on the owner's PC takes a project's work: false only when its last pass came after
-   * the project existed and did not read it; null when that is not known (never seen, or a newer project). */
+   * the project existed and did not read it; null when that is not known (never seen, or a newer project).
+   * Work without a project: whether its last pass read NO_PROJECT_POLL (true or false), null when never seen. */
   localTakesProject(to: string, project: string): boolean | null {
     const takes = this.localTakes()[to];
     if (!takes) return null;
+    if (project === CHAT_PROJECT) return takes.no_project;
     if (takes.projects === null || takes.projects.includes(project)) return true;
     const first = (this.sql.exec("SELECT MIN(created_at) AS at FROM board_items WHERE project=?", project).one() as Row).at;
     return typeof first === "number" && first < takes.at ? false : null;
   }
-  /** Refuses the owner's request to a writer on the PC for a project that is not on its list (管理リスト). */
+  /** Refuses the owner's request to a writer on the PC for a project that is not on its list (管理リスト).
+   * Work without a project goes to the PC only when its last pass read NO_PROJECT_POLL: an older picker
+   * would never take it, or would take it into a repository called "chat"; without a work folder the PC
+   * has no folder for it (#70). */
   private checkLocalTakes(project: string, to: string | null): void {
-    if (to === null || !isLocalTarget(to) || this.localTakesProject(to, project) !== false) return;
+    if (to === null || !isLocalTarget(to)) return;
+    const takes = this.localTakesProject(to, project);
+    if (project === CHAT_PROJECT && takes !== true)
+      throw new BoardError("NOT_TAKEN", `This work has no project: ${to} takes work without a project only when its worker has a work folder (local_taker.work_root). Choose the project first`);
+    if (takes !== false) return;
     const list = this.localTakes()[to]?.projects ?? [];
     throw new BoardError("NOT_TAKEN", `Project ${project} is not on the list of ${to} (the PC's board.json repos: ${list.join(", ") || "none"})`);
   }
@@ -1095,9 +1113,10 @@ export class Store {
       item: { item_id: item.item_id, project: item.project, title: item.title, state: item.state, kind: item.kind },
       handoff, notes: this.workerNotes(itemId), messages, open,
       project_local: this.projectIsLocal(item.project),
-      // Per writer on the owner's PC: whether it takes this conversation's project (null: not known), and its list.
+      // Per writer on the owner's PC: whether it takes this conversation's project (null: not known), its list,
+      // and whether it takes work without a project.
       local_reach: Object.fromEntries(Object.entries(this.localTakes()).map(([actor, t]) =>
-        [actor, { takes: this.localTakesProject(actor, item.project), projects: t.projects, at: t.at }])),
+        [actor, { takes: this.localTakesProject(actor, item.project), projects: t.projects, no_project: t.no_project, at: t.at }])),
       paused: this.pauseState().paused,
       partner: this.chatPartner(itemId, handoff), targets: [...CHAT_TARGETS], text_max: CHAT_TEXT_MAX,
       attachment_limits: {
@@ -1159,9 +1178,7 @@ export class Store {
       if (this.projectIsLocal(item.project) && !isLocalTarget(target))
         throw new BoardError("FORBIDDEN", `Project ${item.project} is 手元だけ: its work is talked over only with the owner's PC (${LOCAL_CHAT_TARGET})`);
       // The PC takes only the projects on its list (board.json's repos): refused here with the reason.
-      // A conversation without a project has no folder on the PC at all.
-      if (isLocalTarget(target) && item.project === CHAT_PROJECT)
-        throw new BoardError("NOT_TAKEN", `This conversation has no project: ${target} works only in a project on its list. Choose the project first`);
+      // A conversation without a project goes to it only when it works in a work folder of its own (#70).
       this.checkLocalTakes(item.project, target);
       const activeHandoff = this.loadHandoff(itemId);
       if (MUSE_CHAT_ID.test(itemId) && activeHandoff?.state !== "completed")
@@ -2403,12 +2420,13 @@ export class Store {
       : { ok: true, paused: pause.paused, items, chat_turns: turns, scopes: sees ? this.projectScopes() : {} };
     if (!pause.paused) {
       try {
-        // No arbitrary project names in storage: a scoped read only records an existing project.
+        // No arbitrary project names in storage: a scoped read only records an existing project, or the
+        // fixed NO_PROJECT_POLL (a PC that takes work without a project says so with it, #70).
         this.sql.exec(
           `INSERT INTO writer_poll(actor,project,at)
-           SELECT ?,?,? WHERE ?='' OR EXISTS (SELECT 1 FROM board_items WHERE project=?)
+           SELECT ?,?,? WHERE ?='' OR ?=? OR EXISTS (SELECT 1 FROM board_items WHERE project=?)
            ON CONFLICT(actor,project) DO UPDATE SET at=MAX(writer_poll.at,excluded.at)`,
-          actor, project ?? "", Date.now(), project ?? "", project ?? "",
+          actor, project ?? "", Date.now(), project ?? "", project ?? "", NO_PROJECT_POLL, project ?? "",
         );
       } catch { /* Don't lose a valid queue read if the observation can't be stored. */ }
     }
@@ -2460,8 +2478,10 @@ export class Store {
         this.projectPoll(actor, readings.length ? Math.max(...readings) : null, now)];
     }));
     // ci_owner: whose repositories 自動テストが落ちたら watches (null: the page does not offer it).
+    // local_takes: what each writer on the owner's PC takes, for the chat page before a conversation exists (#70).
     const live = { revision, history_epoch: epoch, generated_at: now, can_write: true, poll_by_queue,
-      route: this.routeView(route, devinReady, now), paused: this.pauseState(), scopes: route.scopes, ci_owner: this.ciOwner };
+      route: this.routeView(route, devinReady, now), paused: this.pauseState(), scopes: route.scopes, ci_owner: this.ciOwner,
+      local_takes: this.localTakes() };
     if (since === revision) return { ok: true, unchanged: true, ...live };
     const data = this.list(null, 0, PAGE_EVENT_LIMIT, true);
     // A run reports its result as a note and then closes the item, so the

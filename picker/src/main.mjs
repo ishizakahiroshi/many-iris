@@ -18,7 +18,8 @@ import { execFileSync } from "node:child_process";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BoardClient } from "./board-client.mjs";
-import { projectsNow } from "./local-list.mjs";
+import { projectsNow, workRootNotice } from "./local-list.mjs";
+import { onceNotice, pruneWorkFolders } from "./work-retention.mjs";
 import { CommandExecutor, RecordExecutor } from "./executors.mjs";
 import { runChatPass, runPass } from "./picker.mjs";
 import { watchBoard, watchUrl } from "./watch.mjs";
@@ -82,7 +83,20 @@ export function configFromEnv(env) {
       ? (() => {
         const boardPath = env.LOCAL_WORKER_BOARD_JSON;
         const fallback = (env.PICKER_PROJECTS ?? "").split(",").map((s) => s.trim()).filter((s) => s.length > 0);
-        return () => projectsNow(boardPath, fallback);
+        // Why work without a project is not taken (local_taker.work_root set but not usable): in this log, once.
+        const notice = workRootNotice((message) => console.log(`[picker ${new Date().toISOString()}] ${message}`));
+        return () => projectsNow(boardPath, fallback, undefined, notice);
+      })()
+      : undefined,
+    // On the owner's PC: the conversations' work folders under local_taker.work_root with no change in
+    // local_taker.work_retention_days are removed, once a day, before the pass takes work (#70).
+    pruneWork: typeof env.LOCAL_WORKER_BOARD_JSON === "string" && isAbsolute(env.LOCAL_WORKER_BOARD_JSON)
+      ? (() => {
+        const log = (message) => console.log(`[picker ${new Date().toISOString()}] ${message}`);
+        const stampFile = `${env.PICKER_STATE_FILE ?? "picker-state.json"}.prune`;
+        const notice = onceNotice(log);
+        const told = new Set(); // folders kept for having too many entries, said once each
+        return () => pruneWorkFolders({ boardPath: env.LOCAL_WORKER_BOARD_JSON, stampFile, log, notice, told });
       })()
       : undefined,
     ownerOnly: env.PICKER_OWNER_ONLY !== "0",
@@ -273,6 +287,11 @@ async function pass(config, executor) {
     return { kind: "busy" };
   }
   try {
+    // Old work folders go first, under the lock and before any work: never while a job runs in one.
+    // A failure here never stops the pass.
+    if (typeof config.pruneWork === "function") {
+      try { config.pruneWork(); } catch (error) { log(`work folder clean-up failed: ${error instanceof Error ? error.message : String(error)}`); }
+    }
     // A conversation turn first: the owner is waiting on the other end.
     if (config.executorKind !== "core-fixture") {
       const chat = await runChatPass({ client, executor, log, attachDir: config.attachDir, config });
