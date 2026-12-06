@@ -1,5 +1,5 @@
 {
-  "id": "/notifications", "name": "Many Iris 返信待ちの通知", "short_name": "Iris",
+  "id": "/notifications", "name": "Many Iris の通知", "short_name": "Iris",
   "lang": "ja", "display": "standalone", "scope": "/",
   "theme_color": "#24463e", "background_color": "#f5f7f5",
   "icons": [

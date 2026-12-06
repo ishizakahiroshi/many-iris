@@ -17,7 +17,7 @@ import { ExternalTokenError, OAuthProvider, type OAuthHelpers } from "@cloudflar
 import boardHtml from "../web/board.html";
 import pushManifest from "../web/notifications-manifest.json";
 import pushHtml from "../web/notifications.html";
-import { OwnerPush, conversationURL, vapidPublic } from "./push";
+import { OwnerPush, conversationURL, ownerNoticeBody, vapidPublic } from "./push";
 import chatHtml from "../web/chat.html";
 import { accessService, accessUser, type AccessResult } from "./access";
 import { ATTACHMENT_MAX_BYTES, ATTACHMENT_UNSENT_MS, IMAGE_MAX_BYTES, attachmentKey, cleanName, isImageType, parseText, sliceChars, sniffImage, toBase64 } from "./attachments";
@@ -140,9 +140,10 @@ export class BoardStore extends DurableObject<Env> {
     const origin = publicOrigin(env.BOARD_PUBLIC_ORIGIN);
     this.push = new OwnerPush(ctx.storage, origin ?? "");
     const ciOwner = env.BOARD_CI_OWNER?.trim() ?? "";
-    this.store = new Store(ctx.storage, limitsFrom(env), origin, policies, pollIntervals(env.BOARD_POLL_INTERVALS), (kind, seq, item) => {
-      if (!origin?.startsWith("https://") || !this.pushEnabled()) return;
-      this.push.enqueue({ id: kind + ":" + seq, body: "Irisの会話で返信を待っています。", url: conversationURL(origin, item) });
+    this.store = new Store(ctx.storage, limitsFrom(env), origin, policies, pollIntervals(env.BOARD_POLL_INTERVALS), (kind, key, item) => {
+      const body = ownerNoticeBody(kind);
+      if (body === null || !origin?.startsWith("https://") || !this.pushEnabled()) return;
+      this.push.enqueue({ id: kind + ":" + key, body, url: conversationURL(origin, item) });
       this.pushPending = true;
     }, GITHUB_OWNER.test(ciOwner) ? ciOwner : null);
     this.inbox = new ConfirmationInbox(ctx.storage);
