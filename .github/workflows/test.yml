@@ -1,8 +1,7 @@
 name: test
 
 # The board (board-worker, under a local `wrangler dev`) and the picker, on
-# every push and pull request to main and develop (#46 段 1). The frozen Rust
-# iris/ is not run here: it gets no new code (#46 Q1).
+# every push and pull request to main and develop (#46 段 1).
 
 on:
   push:

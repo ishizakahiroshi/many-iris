@@ -27,10 +27,9 @@ iPad（看板の画面）から仕事を依頼し、クラウド側の担当（M
   注記: 2026-11-21 から、行き先なしの依頼は Clef-flash ではなく持ち主の
   順番で振り分ける（`board-worker/src/route.ts`。順番の先頭から生きている
   行き先を選び、誰もいなければ `hold`）。
-- 本体（`iris/`）側には実行の世代（fence）や unknown で再送しない規律が
-  合成 executor 向けにあるが、看板の handoff には無かった。Rust 版の看板に
-  handoff 自体が無い（`iris/README.md`）ため、今回の変更は
-  `board-worker/` と共有画面 `iris/web/board.js` だけに閉じています。
+- 看板の handoff には、実行の世代（fence）や unknown で再送しない規律が
+  無かった。今回の変更は `board-worker/` に閉じています（旧 Rust 版 `iris/`
+  は削除済み。#46）。
 
 無かったもの（今回入れた理由）:
 
@@ -95,7 +94,7 @@ iPad（看板の画面）から仕事を依頼し、クラウド側の担当（M
 
 ### 既存ツールとの関係（互換性）
 
-- 既存 7 ツールと項目・出来事の規則（`src/rules.ts`、Rust 版との一致）は
+- 既存 7 ツールと項目・出来事の規則（`src/rules.ts`）は
   変えていない。受理の応答にリース・世代の項目が増えただけ。
 - `board_add_event` / `board_upsert_item` は従来どおり使える（看板への
   共同の書き込みを壊さない）。ただし**実行の進捗・結果は fencing 付きの
@@ -254,8 +253,8 @@ iPad（看板の画面）から仕事を依頼し、クラウド側の担当（M
 - `board-worker/src/index.ts`（新ツールの配線、リース長の環境変数、
   `STALE_GENERATION` の HTTP 409 対応）
 - `board-worker/src/dispatch.ts`（Devin への手順文だけ）
-- `iris/web/board.js`（世代・期限の表示と復旧ボタン。Rust 版の看板では
-  handoff が無いので表示は出ない）
+- 画面（世代・期限の表示と復旧ボタン。当時は `iris/web/board.js`、現在は
+  `board-worker/web/`）
 - `board-worker/test/resume.test.mjs`（新規）、
   `board-worker/test/board.test.mjs`（ツール数の期待値、受理冪等性の
   期待値、新フローの e2e）、`board-worker/package.json`（test の連結）

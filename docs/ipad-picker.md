@@ -54,9 +54,9 @@ many-ai-cli リポジトリ内にはありませんでした（`scripts/` は検
 - **board-worker の dispatcher**（`src/dispatch.ts`）: cron で山を見て、
   行き先なしを持ち主の順番で振り分け（2026-11-21 までは Clef-flash）、`devin` 宛てだけ Devin
   セッションを起こす。拾い手は Devin 専用で、看板の内側の仕組み。
-- **Rust 本体 `iris/`**: `src/board.rs` は Rust 版の看板サーバそのもの
-  （handoff は無い）。`executor` 系はローカル実行の抽象で、看板の
-  依頼を拾う poller ではない。
+- **旧 Rust 本体 `iris/`**（削除済み。#46）: 当時の `src/board.rs` は Rust 版の
+  看板サーバで、handoff は無かった。`executor` 系はローカル実行の抽象で、
+  看板の依頼を拾う poller ではなかった。
 - **`prototype/`（Python 試作）**: `scheduler.py` は合成エンジンの
   snapshot を回す試作で、看板のクライアントではない。README の
   「`prototype/` は記録として残し、新しい機能は足さない」方針どおり

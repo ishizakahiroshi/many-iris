@@ -7,7 +7,6 @@ Many Iris（アイリス）は、自分の開発の進み具合を、AI の作�
 | 場所 | 中身 | 状態 |
 |---|---|---|
 | `board-worker/` | 進捗の看板。Cloudflare Workers で動き、保存は SQLite 型の Durable Object | 作者の環境で稼働中 |
-| `iris/` | 計画と実行の参照実装（Rust）。手元の PC だけで動く | 2026-11-22 に凍結（#46）。今の状態の正本は看板で、ここには新しい機能を足さない。合成データと合成の担当だけで動く。詳しくは [`iris/README.md`](iris/README.md) |
 | `prototype/`・`tests/`・`examples/`・`CONTRACT.md` | 最初に作った Python の試作 | 記録として残している。新しい機能は足さない |
 | `experiments/stack-evaluation/` | 本体の言語を決めたときの比較（Python・Go・Rust） | 記録 |
 
@@ -29,7 +28,7 @@ Many Iris（アイリス）は、自分の開発の進み具合を、AI の作�
 - 状態は 5 つです：予定（`planned`）・進行中（`in_progress`）・待ち（`waiting`）・完了（`done`）・停止（`stopped`）。
 - 項目は 5,000 件、出来事は 50,000 件まで。項目や出来事を消す道具はありません。出来事の最後の 1%（500 件）は、任せる・受ける・完了・状態の変化と、看板が Devin を起こした記録のために残し、書き手が自由に書く出来事（`board_add_event`・`board_progress_handoff`）はその手前で断ります（`BOARD_EVENT_LIMIT`）。1 回の実行が `board_progress_handoff` で書ける出来事は、受けてから 500 件までです。
 - 任せた依頼が開いている間（requested・accepted・unknown）は、その項目の案件（`project`）を変えられません（`FORBIDDEN`）。別の案件へ移すときは、取り下げてから移し、任せ直します。
-- 使える文字や長さなどの細かい決まりは、Rust 版の看板と同じです。全部の決まりは [`iris/README.md`](iris/README.md) の「看板（board）」にあります。
+- 使える文字や長さなどの細かい決まりの正本は、`board-worker/src/rules.ts` と `board-worker/test/` の試験です。
 
 読み方と書き方は次のとおりです。
 
@@ -152,9 +151,9 @@ python test/codex_claim.py --project demo-trial --item fresh-test-card --result 
 
 作業役は、続行に本人の返答が必要なとき、引き取ったターンの `board_chat_reply` に `owner_reply_required: true` を付けます。pickerの会話executorもJSONに同じフラグを付けられます。履歴省略による再指示待ちはIris自身が検知します。端末には定型の一文と会話へのリンクが届きます。
 
-## 参照実装（iris）
+## 削除した旧 Rust 版（iris）
 
-計画と許可、判断待ち、実行の状態、成果の根拠を一つの流れで確かめる、手元専用の参照実装です。2026-11-22 に凍結しました（#46）。今の状態の正本は看板（`board-worker/`）で、ここには新しい機能を足しません。起動の仕方・MCP・看板・状態の診断と復旧は [`iris/README.md`](iris/README.md) にまとめています。試験は `iris/` で `cargo test --locked` を実行します。
+旧 Rust 版 `iris/` は削除しました。看板の規則の正本は board-worker（とその試験）です。古い版は commit fd939592 から `git checkout fd939592 -- iris` で戻せます。経緯は #46 です。
 
 ## ライセンス
 

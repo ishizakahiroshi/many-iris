@@ -1,6 +1,6 @@
-// The board's rules: the same contract as the Rust board (iris/src/board.rs).
-// Kinds, states, field limits and error codes must stay identical, so that a
-// writer (many-ai-cli, Muse, ChatGPT) can talk to either one.
+// The board's rules; the board-worker tests are the source of truth.
+// Kinds, states, field limits and error codes are what every writer
+// (many-ai-cli, Muse, ChatGPT) relies on: change them only together with the tests.
 
 export const MAX_ITEMS = 5000;
 export const MAX_EVENTS = 50000;

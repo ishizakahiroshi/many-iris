@@ -1,6 +1,6 @@
 // The board store inside one SQLite-backed Durable Object. A Durable Object
 // runs one request at a time, and each write runs in `transactionSync`, so a
-// failed write leaves nothing behind. Same tables and rules as iris/src/board.rs.
+// failed write leaves nothing behind.
 import {
   BoardError, HANDOFF_TARGETS, ITEM_COLUMNS, LIST_EVENT_LIMIT, MAX_DEPTH, MAX_EVENTS, MAX_ITEMS,
   PAGE_EVENT_LIMIT, WRITER_EVENT_KINDS, applyPatch, asObject, clearable, has, invalid,
