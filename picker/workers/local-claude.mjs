@@ -129,7 +129,7 @@ export function childEnv(env, apiKey, removeEnv = OMIT_ENV) {
 
 // Each invocation verifies the configured binary, including after a long run.
 // Only protocol metadata is passed through stdin.
-async function coreRequest(env, command, input, signal) {
+export async function coreRequest(env, command, input, signal) {
   const binary = verifiedFixtureBinary(env);
   const output = await new Promise((resolveOutput, reject) => {
     const core = execFile(binary, [command, "--request-stdin"], {
