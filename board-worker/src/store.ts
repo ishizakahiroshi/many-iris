@@ -3,7 +3,7 @@
 // failed write leaves nothing behind.
 import {
   BoardError, HANDOFF_TARGETS, ITEM_COLUMNS, LIST_EVENT_LIMIT, MAX_DEPTH, MAX_EVENTS, MAX_ITEMS,
-  PAGE_EVENT_LIMIT, WRITER_EVENT_KINDS, applyPatch, asObject, clearable, has, invalid,
+  NO_PROJECT_POLL, PAGE_EVENT_LIMIT, WRITER_EVENT_KINDS, applyPatch, asObject, clearable, has, invalid,
   nonNegativeInteger, onlyKeys, optionalStr, requiredStr, sameContent, validHttpsUrl,
   validItemId, validLine, validateItem, type Item,
 } from "./rules";
@@ -911,17 +911,18 @@ export class Store {
       const mine = rows.filter((r) => str(r.actor) === actor);
       const at = Math.max(...mine.map((r) => num(r.at)));
       // The PC also reads its "add to the list" requests (LOCAL_LIST_PROJECT): not a repository on its list.
-      const pass = mine.filter((r) => num(r.at) >= at - LOCAL_PASS_MS).map((r) => str(r.project)).filter((p) => p !== LOCAL_LIST_PROJECT);
-      const all = pass.includes("");
-      // Work without a project (CHAT_PROJECT) is read only by a PC whose worker has a work folder
-      // (picker local_taker.work_root, #70): said apart, never as a repository on the list.
-      out[actor] = { projects: all ? null : [...new Set(pass.filter((p) => p !== CHAT_PROJECT))].sort(), no_project: all || pass.includes(CHAT_PROJECT), at };
+      const read = mine.filter((r) => num(r.at) >= at - LOCAL_PASS_MS).map((r) => str(r.project));
+      const pass = read.filter((p) => p !== LOCAL_LIST_PROJECT && p !== NO_PROJECT_POLL && p !== CHAT_PROJECT);
+      // Work without a project goes to a PC whose last pass read NO_PROJECT_POLL, which only a picker with a
+      // work folder sends (#70). Reading "chat" says nothing (an older picker with a repository of that name
+      // reads it, and would run the work in that checkout), nor does reading every project.
+      out[actor] = { projects: read.includes("") ? null : [...new Set(pass)].sort(), no_project: read.includes(NO_PROJECT_POLL), at };
     }
     return out;
   }
   /** Whether a writer on the owner's PC takes a project's work: false only when its last pass came after
    * the project existed and did not read it; null when that is not known (never seen, or a newer project).
-   * Work without a project: whether its last pass read it (true or false), null when never seen. */
+   * Work without a project: whether its last pass read NO_PROJECT_POLL (true or false), null when never seen. */
   localTakesProject(to: string, project: string): boolean | null {
     const takes = this.localTakes()[to];
     if (!takes) return null;
@@ -931,8 +932,9 @@ export class Store {
     return typeof first === "number" && first < takes.at ? false : null;
   }
   /** Refuses the owner's request to a writer on the PC for a project that is not on its list (管理リスト).
-   * Work without a project goes to the PC only when its patrols say it takes such work: an older picker
-   * would never take it, and the PC has no folder for it without a work folder (#70). */
+   * Work without a project goes to the PC only when its last pass read NO_PROJECT_POLL: an older picker
+   * would never take it, or would take it into a repository called "chat"; without a work folder the PC
+   * has no folder for it (#70). */
   private checkLocalTakes(project: string, to: string | null): void {
     if (to === null || !isLocalTarget(to)) return;
     const takes = this.localTakesProject(to, project);
@@ -2415,12 +2417,12 @@ export class Store {
     if (!pause.paused) {
       try {
         // No arbitrary project names in storage: a scoped read only records an existing project, or the
-        // fixed one of work without a project (so a PC is known to take it before the first such work, #70).
+        // fixed NO_PROJECT_POLL (a PC that takes work without a project says so with it, #70).
         this.sql.exec(
           `INSERT INTO writer_poll(actor,project,at)
            SELECT ?,?,? WHERE ?='' OR ?=? OR EXISTS (SELECT 1 FROM board_items WHERE project=?)
            ON CONFLICT(actor,project) DO UPDATE SET at=MAX(writer_poll.at,excluded.at)`,
-          actor, project ?? "", Date.now(), project ?? "", project ?? "", CHAT_PROJECT, project ?? "",
+          actor, project ?? "", Date.now(), project ?? "", project ?? "", NO_PROJECT_POLL, project ?? "",
         );
       } catch { /* Don't lose a valid queue read if the observation can't be stored. */ }
     }

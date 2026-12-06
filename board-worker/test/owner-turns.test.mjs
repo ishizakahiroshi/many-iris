@@ -266,7 +266,7 @@ test('a proposal leaves the answer, and one tap hands it over as the owner, once
   const { store, write, add, send } = fixture();
   const item_id = add('needs the local PC');
   // The PC takes work without a project (its worker has a work folder, #70); without that the tap is refused.
-  store.myWork('local-claude', { project: 'chat' });
+  store.myWork('local-claude', { project: 'iris:no-project' });
   const answer = answered(store, send, item_id, 'ここではリポジトリが無いので、手元に回します。' + block('local-claude', 'workshop #66 を直して Draft PR を作る', '猫の PNG の ID を確かめる'));
   assert.equal(answer.text, 'ここではリポジトリが無いので、手元に回します。');
   assert.deepEqual(answer.proposal, { to: 'local-claude', title: 'workshop #66 を直して Draft PR を作る', body: '猫の PNG の ID を確かめる' });
@@ -378,8 +378,9 @@ test('a PC that reads the work without a project takes it; an older one, or one 
   assert.equal(refused(() => write({ op: 'chat_send', item_id: loose, text: 'x', to: pc })), 'NOT_TAKEN');
   assert.equal(refused(() => write({ op: 'hand', item_id: add('a card without a project'), to: pc })), 'NOT_TAKEN');
 
-  // A picker with a work folder also reads the work without a project.
+  // A picker with a work folder says so (iris:no-project, first) and reads the work without a project.
   later(t, 60 * 60_000);
+  store.myWork(pc, { project: 'iris:no-project' });
   store.myWork(pc, { project: 'demo' });
   store.myWork(pc, { project: 'chat' });
   const takes = store.localTakes()[pc];
@@ -403,23 +404,48 @@ test('a PC that reads the work without a project takes it; an older one, or one 
   // A repository not on the list is still refused, and the list request is still not a repository.
   write({ op: 'add', project: 'other', title: 'a card', new_repository: true });
   later(t, 60_000);
+  store.myWork(pc, { project: 'iris:no-project' });
   store.myWork(pc, { project: 'demo' });
   store.myWork(pc, { project: 'chat' });
   store.myWork(pc, { project: 'iris-local-list' });
-  assert.deepEqual(store.localTakes()[pc].projects, ['demo']);
+  assert.deepEqual(store.localTakes()[pc].projects, ['demo'], 'neither the list requests nor the no-project reads are repositories');
   assert.equal(refused(() => write({ op: 'chat_send', item_id: write({ op: 'add', project: 'other', title: 'x' }).item.item_id, text: 'z', to: pc })), 'NOT_TAKEN');
-  // An unfiltered patrol takes every project, and the work without a project with it.
-  store.myWork(pc, {});
-  assert.equal(store.localTakes()[pc].projects, null);
-  assert.equal(store.localTakes()[pc].no_project, true);
 });
 
-test('the PC is known to take the work without a project before there is any; other unknown names are not kept', () => {
-  const { store } = fixture();
-  store.myWork('local-claude', { project: 'chat' });
-  store.myWork('local-claude', { project: 'nowhere' });
-  assert.deepEqual(store.localTakes()['local-claude'], { projects: [], no_project: true, at: store.localTakes()['local-claude'].at });
-  assert.equal(store.localTakesProject('local-claude', 'chat'), true);
+test('an older picker that reads "chat" (a repository of that name) is not taken to take work without a project', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, write, add } = fixture();
+  const pc = 'local-claude';
+  const loose = add('started without a project');
+  later(t, 60_000);
+  // Its board.json lists a repository called "chat": it reads "chat", and would run the work in that checkout.
+  store.myWork(pc, { project: 'chat' });
+  assert.deepEqual(store.localTakes()[pc], { projects: [], no_project: false, at: Date.now() });
+  assert.equal(store.localTakesProject(pc, 'chat'), false);
+  assert.equal(refused(() => write({ op: 'chat_send', item_id: loose, text: 'x', to: pc })), 'NOT_TAKEN');
+  assert.equal(refused(() => write({ op: 'hand', item_id: add('a card without a project'), to: pc })), 'NOT_TAKEN');
+  assert.equal(store.pageData().local_takes[pc].no_project, false, 'the chat page keeps asking for a project');
+});
+
+test('reading every project is not the signal; only the no-project read is, kept even before there is such work', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, write, add } = fixture();
+  const pc = 'local-claude';
+  const loose = add('started without a project');
+  later(t, 60_000);
+  store.myWork(pc, {});
+  assert.equal(store.localTakes()[pc].projects, null, 'an unfiltered patrol takes every project');
+  assert.equal(store.localTakes()[pc].no_project, false, 'but not the work without a project');
+  assert.equal(refused(() => write({ op: 'chat_send', item_id: loose, text: 'x', to: pc })), 'NOT_TAKEN');
+
+  const fresh = fixture().store;
+  fresh.myWork(pc, { project: 'iris:no-project' });
+  fresh.myWork(pc, { project: 'nowhere' });
+  assert.deepEqual(fresh.localTakes()[pc], { projects: [], no_project: true, at: Date.now() }, 'kept with no work yet; an unknown name is not');
+  assert.equal(fresh.localTakesProject(pc, 'chat'), true);
+  // No project can be called by the signal's name, so no work can ever sit there.
+  assert.equal(refused(() => write({ op: 'add', project: 'iris:no-project', title: 'x', new_repository: true })), 'INVALID');
+  assert.equal(refused(() => store.upsertItem('vps-claude', { item_id: 'x/1', project: 'iris:no-project', kind: 'task', title: 't', state: 'planned', expected_revision: 0 })), 'INVALID');
 });
 
 // --- a 手元だけ project is not shown to writers off the owner's PC (agent-rules, 2026-12-05) -------------

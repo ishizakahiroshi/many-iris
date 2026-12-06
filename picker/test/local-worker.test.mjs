@@ -61,6 +61,9 @@ function check(name, condition, detail = "") {
     names.every((n) => /^[A-Za-z0-9_-]{1,80}$/.test(n) && n !== ".." && !n.includes(".")), JSON.stringify(names));
   check("each item has its own work folder, the same every time",
     new Set(names).size === names.length && workFolderName("a/b") === names[1] && names[0].startsWith("backlog_20261207-a1b2c3d4-"));
+  check("the folder name ends with 16 hex characters of the item id's hash", names.every((n) => /-[0-9a-f]{16}$/.test(n)), JSON.stringify(names));
+  check("a handed-over job, with or without a project, works only inside its folder even when the title names another place",
+    ["demo", "chat"].every((p) => taskPrompt(p, "D:\\other を直す").includes("このフォルダの中だけで作業してください") && taskPrompt(p, "x").includes("外のファイルには触れないで")));
   const loose = [taskPrompt("chat", "Make a table"), chatPrompt({ project: "chat", title: "x", itemId: "i", turn: { text: "hi" }, transcript: [] })];
   check("work without a project is told it is not in a repository and must not guess one",
     loose.every((p) => p.includes("リポジトリではありません") && p.includes("推測") && p.includes("案件を変える") && p.includes("1 行目")) &&
@@ -314,8 +317,8 @@ else if (a[0] === "repo" && a[1] === "clone") { mkdirSync(a[3], { recursive: tru
     let r = runLoose(base, turn("backlog/20261207-aaaa0001", 1));
     check("without work_root, work without a project is refused as before and claude is not run",
       r.status === 7 && lastJson(r)?.summary?.startsWith("[失敗]") && lastJson(r).summary.includes("work_root") && !existsSync(seen) && !existsSync(work), r.stdout);
-    check("without work_root, the picker does not read work without a project",
-      !projectsNow(loose, [], () => JSON.stringify(base)).includes("chat"));
+    check("without work_root, the picker neither reads work without a project nor tells the board it takes it",
+      !projectsNow(loose, [], () => JSON.stringify(base)).some((p) => p === "chat" || p === "iris:no-project"));
 
     r = runLoose(withRoot(work), turn("backlog/20261207-aaaa0001", 1));
     let got = existsSync(seen) ? JSON.parse(readFileSync(seen, "utf8")) : {};
@@ -323,6 +326,7 @@ else if (a[0] === "repo" && a[1] === "clone") { mkdirSync(a[3], { recursive: tru
     check("with work_root, a conversation without a project runs in a folder of its own under it",
       r.status === 0 && lastJson(r)?.reply?.includes("README.md") && String(got.cwd).toLowerCase() === mine.toLowerCase() && existsSync(mine), `${r.status} ${got.cwd} ${r.stdout}`);
     check("claude is told the folder is not a repository", String(got.input).includes("リポジトリではありません"));
+    check("the reply tells the owner where the files are, on its first line", String(lastJson(r)?.reply).startsWith(`作業フォルダ: ${mine}\n`), r.stdout);
     writeFileSync(join(mine, "made-on-turn-1.txt"), "x");
     r = runLoose(withRoot(work), turn("backlog/20261207-aaaa0001", 2));
     got = existsSync(seen) ? JSON.parse(readFileSync(seen, "utf8")) : {};
@@ -335,24 +339,59 @@ else if (a[0] === "repo" && a[1] === "clone") { mkdirSync(a[3], { recursive: tru
     got = existsSync(seen) ? JSON.parse(readFileSync(seen, "utf8")) : {};
     check("a handed-over job without a project runs in its own folder too",
       r.status === 0 && String(got.cwd).toLowerCase() === join(work, workFolderName("backlog/20261207-cccc0003")).toLowerCase() && String(got.input).includes("案件の決まっていない作業"), `${r.status} ${got.cwd}`);
-    check("with work_root, the picker reads work without a project, before the list requests",
-      JSON.stringify(projectsNow(loose, [], () => JSON.stringify(withRoot(work)))) === JSON.stringify(["demo", "chat", "iris-local-list"]));
+    check("its result on the board says where the files are",
+      lastJson(r)?.summary?.startsWith(`作業フォルダ: ${join(work, workFolderName("backlog/20261207-cccc0003"))} / `), r.stdout);
+    const order = projectsNow(loose, [], () => JSON.stringify(withRoot(work)));
+    check("with work_root, the picker tells the board first, then reads work without a project before the list requests",
+      JSON.stringify(order) === JSON.stringify(["iris:no-project", "demo", "chat", "iris-local-list"]), JSON.stringify(order));
     check("a repository whose folder is called chat is never read as work without a project",
       JSON.stringify(projectsNow(loose, [], () => JSON.stringify({ ...base, repos: [{ path: join(root, "chat") }] }))) === JSON.stringify(["iris-local-list"]));
 
-    // work_root the same as, inside, or around a repository on the list; not a full path.
+    // work_root that cannot be used: refused by the worker, and the picker does not tell the board it takes such work.
+    const unlisted = join(root, "unlisted");
+    mkdirSync(join(unlisted, ".git"), { recursive: true });
+    const unlistedFile = join(root, "unlisted-file");
+    mkdirSync(unlistedFile);
+    writeFileSync(join(unlistedFile, ".git"), "gitdir: elsewhere\n");
+    const withRoots = (workRoot, roots) => { const b = withRoot(workRoot); return { ...b, local_taker: { ...b.local_taker, repo_roots: roots } }; };
     const bad = [
       ["the same as a repository", withRoot(folder)],
       ["inside a repository", withRoot(join(folder, "iris-work"))],
       ["around a repository", withRoot(root)],
       ["not a full path", withRoot("iris-work")],
+      ["with a repository on the list called chat", withRoot(work, [...base.repos, { path: join(root, "chat-repo"), project: "chat" }])],
+      ["with a repository on the list in a folder called chat", withRoot(work, [...base.repos, { path: join(root, "chat") }])],
+      ["inside a git checkout not on the list (.git folder)", withRoot(join(unlisted, "iris-work"))],
+      ["inside a git checkout not on the list (.git file)", withRoot(join(unlistedFile, "iris-work"))],
+      ["inside the public repository root", withRoots(join(root, "roots-public", "iris-work"), { public: join(root, "roots-public"), private: join(root, "roots-private") })],
+      ["around the private repository root", withRoots(join(root, "roots"), { public: join(root, "roots-public"), private: join(root, "roots", "private") })],
+      ["with a part ending with a dot", withRoot(join(root, "odd.", "iris-work"))],
+      ["with a part ending with a space", withRoot(join(root, "odd ", "iris-work"))],
+      ...(process.platform === "win32" ? [
+        ["on a share", withRoot("\\\\server\\share\\iris-work")],
+        ["on this PC's admin share", withRoot(`\\\\localhost\\${root[0]}$\\${root.slice(3)}\\iris-work`)],
+        ["as a device path", withRoot(`\\\\.\\${work}`)],
+      ] : []),
     ];
     for (const [why, board] of bad) {
       r = runLoose(board, turn("backlog/20261207-dddd0004", 1));
       check(`work_root ${why} is refused, and claude is not run`, r.status === 7 && lastJson(r)?.summary?.startsWith("[失敗]") && !existsSync(seen), `${r.status} ${r.stdout}`);
-      check(`work_root ${why} is not read by the picker`, workRootOf(board).problem && !projectsNow(loose, [], () => JSON.stringify(board)).includes("chat"));
+      const list = projectsNow(loose, [], () => JSON.stringify(board));
+      check(`work_root ${why} is not read by the picker`, workRootOf(board).problem && !list.includes("chat") && !list.includes("iris:no-project"), JSON.stringify(list));
     }
-    check("nothing was made in the repository", !existsSync(join(folder, "iris-work")) && !readdirSync(folder).some((f) => f.startsWith("backlog_")));
+    check("nothing was made in the repository or the checkout", !existsSync(join(folder, "iris-work")) && !readdirSync(folder).some((f) => f.startsWith("backlog_")) && !existsSync(join(unlisted, "iris-work")));
+    if (process.platform === "win32") {
+      const long = withRoot(`\\\\?\\${work}`);
+      r = runLoose(long, turn("backlog/20261207-hhhh0008", 1));
+      got = existsSync(seen) ? JSON.parse(readFileSync(seen, "utf8")) : {};
+      check("the \\\\?\\ form of a drive path is taken as that drive path",
+        workRootOf(long).root === work && r.status === 0 && String(got.cwd).toLowerCase() === join(work, workFolderName("backlog/20261207-hhhh0008")).toLowerCase(), `${r.status} ${got.cwd}`);
+    } else {
+      // A link as work_root, to a folder whose name ends with a dot.
+      mkdirSync(join(root, "odd-target."));
+      symlinkSync(join(root, "odd-target."), join(root, "odd-link"));
+      check("work_root that leads to a name ending with a dot is refused", !!workRootOf(withRoot(join(root, "odd-link"))).problem);
+    }
 
     // A link put where a conversation's folder goes, leading out of work_root (into the repository).
     const trap = join(work, workFolderName("backlog/20261207-eeee0005"));

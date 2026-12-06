@@ -15,6 +15,10 @@ export const LIST_EVENT_LIMIT = 500;
 /** Recent events shown on the page. */
 export const PAGE_EVENT_LIMIT = 100;
 export const MAX_KEYS = 64;
+/** What a picker on the owner's PC reads to say it takes work without a project, in a work folder
+ * of its own (picker local_taker.work_root, #70). Never a project's name: an older picker can
+ * then never send it, even one whose list has a repository called "chat". */
+export const NO_PROJECT_POLL = "iris:no-project";
 export { HANDOFF_TARGETS } from "./route";
 
 export class BoardError extends Error {
@@ -144,6 +148,7 @@ export function sameContent(a: Item, b: Item): boolean {
 export function validateItem(item: Item): void {
   if (!validItemId(item.item_id)) throw invalid("item_id must match ^[A-Za-z0-9._:/-]{1,128}$");
   if (!validLine(item.project, 80, false)) throw invalid("project must be 1 to 80 characters");
+  if (item.project === NO_PROJECT_POLL) throw invalid(`project ${NO_PROJECT_POLL} is reserved`);
   if (!(KINDS as readonly string[]).includes(item.kind)) throw invalid("kind is not one of the allowed values");
   if (!validLine(item.title, 200, false)) throw invalid("title must be 1 to 200 characters");
   if (item.source_ref !== null && !validSourceRef(item.source_ref))
