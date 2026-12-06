@@ -328,9 +328,9 @@ function isSkipFilename(path) {
 
 // === Short-needle boundary rule ===
 // 2 文字以下の watchlist 名は、そのままの部分文字列一致だと乱数めいた文字列に
-// 無数に当たる（実例: YouTube の動画 ID `5vudjnGWFKc` の中の `WF` が kb のアプリ名に
+// 無数に当たる（実例: YouTube の動画 ID `AbCdEfGzzHi` の中の `zz` が kb のアプリ名に
 // 一致して push がブロックされた・2026-08-30）。短い needle は「前後が英数字でない」
-// ときだけ一致させる。実際の言及（`WF の設定` / `（WF）` / 行頭・行末）は引き続き当たり、
+// ときだけ一致させる。実際の言及（`zz の設定` / `（zz）` / 行頭・行末）は引き続き当たり、
 // 検知の網は落ちない。3 文字以上は従来どおり素の部分文字列一致。
 const SHORT_NEEDLE_MAX = 2;
 const ALNUM = /[A-Za-z0-9]/;
