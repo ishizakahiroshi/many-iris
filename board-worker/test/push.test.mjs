@@ -11,7 +11,7 @@ registerHooks({ resolve(specifier, context, next) {
       && specifier.startsWith('./') && !specifier.endsWith('.ts')) return next(specifier + '.ts', context);
   return next(specifier, context);
 } });
-const { OwnerPush, conversationURL } = await import('../src/push.ts');
+const { OwnerPush, conversationURL, ownerNoticeBody } = await import('../src/push.ts');
 const origin = 'https://iris.example';
 const key = JSON.stringify(generateKeyPairSync('ec',{namedCurve:'P-256'}).privateKey.export({format:'jwk'}));
 function device(id) {
@@ -63,6 +63,18 @@ test('a redelivered event displays once and the click only opens its original HT
   assert.deepEqual(opened,[event.url]);
 });
 const event = {id:'reply:21',body:'返信を待っています。',url:conversationURL(origin,'project/task:42')};
+test('every notice the board raises has fixed words that the outbox accepts; unknown kinds are not sent', () => {
+  const {push} = fixture();
+  push.register(device('phone').subscription);
+  const kinds = ['reply','context','answered','failed','done','stopped'];
+  for (const kind of kinds) {
+    const body = ownerNoticeBody(kind);
+    assert.ok(body && body.length <= 160 && !/[\r\n]/.test(body), kind);
+    push.enqueue({id: kind + ':REQ-20261206-0a1b2c3d:2', body, url: conversationURL(origin,'project/task:42')});
+  }
+  assert.equal(new Set(kinds.map(ownerNoticeBody)).size, 5);
+  for (const kind of ['', 'toString', 'constructor', 'unknown']) assert.equal(ownerNoticeBody(kind), null);
+});
 test('encrypted fanout retries only the failed device and sends a later request on the same item', async () => {
   const {push,db}=fixture();
   const a=device('desktop'), b=device('phone');

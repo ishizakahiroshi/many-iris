@@ -117,22 +117,53 @@ test('paused, local and status-only work do not trigger legacy or other takers',
   assert.equal(chooseByOrder([muse], () => true).to, muse);
 });
 
-test('only an explicitly requested owner reply starts a new notification', () => {
+test('each answer to the owner notifies once, and says whether the owner must reply', () => {
   const waits = [];
   const {store,write} = fixture([], (...event) => waits.push(event));
   const item_id = write({ op:'add', project:'chat', title:'Synthetic trial' }).item.item_id;
-  for (const needsOwner of [false, true, true]) {
+  for (const [needsOwner, failed, kind] of [[false,false,'answered'], [true,false,'reply'], [true,false,'reply'], [false,true,'failed']]) {
     const seq = write({op:'chat_send', item_id, text:'A turn', to:'vps-claude'}).open.seq;
     const previous = waits.length;
     store.chatTake('vps-claude',{item_id,seq});
     assert.equal(waits.length,previous);
-    const reply = {item_id,seq,text:'Answer',owner_reply_required:needsOwner};
+    const reply = {item_id,seq,text:'Answer',owner_reply_required:needsOwner && !failed,...(failed ? {failed:true} : {})};
     store.chatReply('vps-claude',reply);
     assert.throws(()=>store.chatReply('vps-claude',reply));
-    assert.equal(waits.length, previous + Number(needsOwner));
-    assert.equal(store.chatView(item_id).messages.at(-1).status,needsOwner?'owner_reply_required':null);
+    assert.equal(waits.length, previous + 1);
+    assert.deepEqual(waits.at(-1), [kind, seq, item_id]);
+    assert.equal(store.chatView(item_id).messages.at(-1).status,kind==='reply'?'owner_reply_required':null);
   }
-  assert.notEqual(waits[0][1],waits[1][1]);
+  assert.equal(new Set(waits.map(([kind,key]) => kind + ':' + key)).size, waits.length);
+});
+
+test('work the owner handed over notifies once when it finishes; work AIs asked each other for does not', () => {
+  const notices = [];
+  const {store,write} = fixture([], (...event) => notices.push(event));
+  const handed = (title, outcome) => {
+    const before = notices.length;
+    const made = write({op:'add', project:'chat', title});
+    const asked = write({op:'hand', item_id:made.item.item_id, to:'vps-claude'});
+    const id = {item_id:made.item.item_id, request_id:asked.handoff.request_id};
+    const accepted = store.acceptHandoff('vps-claude', id, true);
+    assert.equal(notices.length, before);
+    const done = {...id, generation:accepted.handoff.generation, outcome, text:'合成の結果'};
+    store.completeHandoff('vps-claude', done, true);
+    assert.throws(() => store.completeHandoff('vps-claude', done, true));
+    return {id, generation:accepted.handoff.generation};
+  };
+  const a = handed('Owner work that finishes', 'done');
+  const b = handed('Owner work that stops', 'stopped');
+  assert.deepEqual(notices, [
+    ['done', a.id.request_id + ':' + a.generation, a.id.item_id],
+    ['stopped', b.id.request_id + ':' + b.generation, b.id.item_id],
+  ]);
+  // A writer asks another writer: the owner is not told when it finishes.
+  const made = write({op:'add', project:'chat', title:'Work between AIs'}, 'local-claude');
+  const asked = store.requestHandoff('local-claude', {item_id:made.item.item_id, to:'vps-claude'}, (_day, prefix) => (prefix || 'test/') + 'ai');
+  const id = {item_id:made.item.item_id, request_id:asked.handoff.request_id};
+  const accepted = store.acceptHandoff('vps-claude', id);
+  store.completeHandoff('vps-claude', {...id, generation:accepted.handoff.generation, outcome:'done'});
+  assert.equal(notices.length, 2);
 });
 
 test('a text-only executor can explicitly ask the owner on a negotiated turn', () => {

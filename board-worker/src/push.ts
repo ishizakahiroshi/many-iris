@@ -24,6 +24,20 @@ export function conversationURL(origin: string, item: string) {
   return url.href;
 }
 
+// The words on the owner's device for each notice the board raises (Store's onOwnerNotice). Only fixed
+// words: never a title, a question or an answer, which stay behind the board's sign-in.
+const OWNER_NOTICES: Record<string, string> = {
+  reply: "Irisの会話で返信を待っています。",
+  context: "Irisの会話で返信を待っています。",
+  answered: "Irisの会話に返事が届きました。",
+  failed: "Irisの会話で返事を作れませんでした。",
+  done: "Irisで任せた仕事が終わりました。",
+  stopped: "Irisで任せた仕事が途中で止まりました。",
+};
+export function ownerNoticeBody(kind: string): string | null {
+  return Object.hasOwn(OWNER_NOTICES, kind) ? OWNER_NOTICES[kind] : null;
+}
+
 export function vapidPublic(raw?: string): string | null {
   try {
     const key = JSON.parse(raw ?? "");

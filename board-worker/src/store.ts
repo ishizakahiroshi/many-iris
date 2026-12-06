@@ -411,7 +411,10 @@ export class Store {
     private chatOrigin: string | null = null,
     statusOnlyEntries: StatusOnlyEntry[] = [],
     private pollCadences = new Map<string, number>(),
-    private onOwnerWait?: (kind: string, seq: number, item: string) => void,
+    /** Something the owner should hear about on their devices, inside the write's transaction: "reply" and
+     * "context" (a conversation waits for the owner), "answered" and "failed" (a partner answered the owner's
+     * turn), "done" and "stopped" (work the owner handed over finished). `key` is unique per notice. */
+    private onOwnerNotice?: (kind: string, key: string | number, item: string) => void,
     /** The GitHub owner whose repositories "自動テストが落ちたら" routines watch (BOARD_CI_OWNER), or null: none can be made. */
     private ciOwner: string | null = null,
     private capacityRequired = false,
@@ -1286,7 +1289,7 @@ export class Store {
       const truncated = kept.length < entries.length;
       if (truncated && num(r.context_confirmed) === 0) {
         this.sql.exec("UPDATE chat_messages SET status='context_waiting',taken_by=NULL,taken_at=NULL WHERE seq=?", seq);
-        this.onOwnerWait?.("context", seq, itemId);
+        this.onOwnerNotice?.("context", seq, itemId);
         // Return, rather than throw, so the wait is committed with the refusal.
         return { ok: false, error: { code: "CHAT_CONFIRMATION_REQUIRED", detail: "Earlier conversation was omitted. The owner must confirm a new turn." } };
       }
@@ -1377,7 +1380,8 @@ export class Store {
         proposed ? JSON.stringify(proposed.proposal) : null,
       );
       this.followConversation(actor, itemId);
-      if (needsOwner) this.onOwnerWait?.("reply", seq, itemId);
+      // Every turn is the owner's message, so its answer is what the owner waits for (2026-12-06).
+      this.onOwnerNotice?.(needsOwner ? "reply" : failed ? "failed" : "answered", seq, itemId);
       return { ok: true, changed: true, seq };
     });
   }
@@ -1929,6 +1933,8 @@ export class Store {
     const now = Date.now();
     this.tx(() => {
       this.checkRun(itemId, actor, request, generation, restricted);
+      // The owner hears about work they handed over (the page, routines, CI failures), not work AIs asked each other for.
+      const askedByOwner = this.loadHandoff(itemId)?.requested_by === "page:owner";
       if (this.statusOnlyFor(this.loadItem(itemId)?.project ?? null)
         && (ref !== null || commit !== null || text !== STATUS_ONLY_COMPLETION[outcome === "done" ? 0 : 1]))
         throw new BoardError("FORBIDDEN", "This work reports status only: 状態：完了 or 状態：要確認, without a link or a commit");
@@ -1942,6 +1948,7 @@ export class Store {
       // The item's state in the same transaction: the completion lands whole or not at all.
       const item = this.loadItem(itemId);
       if (item !== null && item.state !== outcome) this.upsertItem(actor, { item_id: itemId, state: outcome }, true);
+      if (askedByOwner) this.onOwnerNotice?.(outcome, `${request}:${generation}`, itemId);
     });
     const item = this.loadItem(itemId);
     return { ok: true, changed: true, item: restricted && item ? withoutParent(item) : item, handoff: this.loadHandoff(itemId) };
