@@ -597,7 +597,7 @@ import { mountConfirmations } from './confirmations.js';
   // few hours); either continues from the whole conversation and answers. The
   // owner's PC answers while it is on (2026-12-06). The page asks the board
   // again every few seconds while open.
-  const chatTargets = [['vps-claude', 'VPS の claude -p'], ['vps-devin', 'Devin（VPS）'], ['duet', 'Claude Duet'], ['local-claude', '手元 PC の claude -p']];
+  const chatTargets = [['vps-claude', 'VPS の claude -p'], ['vps-devin', 'Devin（VPS）'], ['duet', 'Claude Duet'], ['local-claude', '手元 PC の claude -p'], ['pc-antigravity', '手元 PC の Antigravity']];
   const isTalker = (who) => chatTargets.some(([t]) => t === who);
   function canTalk(item) {
     if (item.kind !== 'task') return false;

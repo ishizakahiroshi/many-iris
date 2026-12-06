@@ -255,7 +255,11 @@ const SERVER_CHAT_TARGETS = ["vps-claude", "vps-devin"] as const;
 const LOCAL_CHAT_TARGET = "local-claude";
 /** Who can be talked to: the server's workers and Claude Duet (owner decision 2026-12-01), and the owner's PC.
  * Duet answers when it next looks at the board (every few hours), not within a minute. */
-const CHAT_TARGETS = [...SERVER_CHAT_TARGETS, "duet", LOCAL_CHAT_TARGET] as const;
+/** Antigravity on the owner's PC (owner decision 2026-12-06, limited exception). Its name does NOT start with
+ * "local-": Google receives what it is sent, so it must never count as the PC's writers that see 手元だけ work
+ * (isLocalTarget). It talks over only the projects the owner listed as public or synthetic on the PC. */
+export const ANTIGRAVITY_CHAT_TARGET = "pc-antigravity";
+const CHAT_TARGETS = [...SERVER_CHAT_TARGETS, "duet", LOCAL_CHAT_TARGET, ANTIGRAVITY_CHAT_TARGET] as const;
 const CHAT_WORKERS = [...CHAT_TARGETS, MUSE_DEV];
 const MUSE_CHAT_ID = /^chat-muse\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 /** A turn taken this long ago without an answer may be taken again by the same worker (its run died). */
