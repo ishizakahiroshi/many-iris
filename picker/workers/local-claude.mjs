@@ -26,7 +26,7 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, lstatSy
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { verifiedFixtureBinary } from "../src/fixture-binary.mjs";
-import { CHAT_PROJECT, LOCAL_LIST_PROJECT, listRepo, oddSegments, overlaps, staysIn, workRootOf } from "../src/local-list.mjs";
+import { CHAT_PROJECT, LOCAL_LIST_PROJECT, listRepo, overlaps, plainFolder, staysIn, workRootOf } from "../src/local-list.mjs";
 
 const MODES = new Set(["default", "acceptEdits", "plan"]);
 const OMIT_ENV = ["CLAUDE_CODE_OAUTH_TOKEN", "MANY_AI_CLI"];
@@ -63,7 +63,9 @@ export function workFolderName(itemId) {
  * Where a job without a project runs: <local_taker.work_root>/<workFolderName(itemId)>,
  * made when missing and used again on the item's later turns. Refused (nothing done) when
  * work_root is not set or cannot be used (local-list.mjs workRootOf), and when the folder
- * leads out of work_root (a link put there) or to a name ending with a dot or a space.
+ * leads out of work_root (a link put there) or to a path that is not a plain drive path.
+ * What goes to the board names the folder inside work_root only, never the PC's full path
+ * (the conversation is read off the PC too, and a path can carry the Windows user name).
  */
 function workFolder(board, itemId) {
   const work = workRootOf(board);
@@ -71,16 +73,23 @@ function workFolder(board, itemId) {
     fail(7, "案件の決まっていない仕事は、この PC では受けない（board.json に local_taker.work_root が無い）。何もしていない");
   if (work.problem) fail(7, `${work.problem}。何もしていない`);
   if (typeof itemId !== "string" || !itemId) fail(2, "仕事の形が読めなかった");
-  const folder = join(work.root, workFolderName(itemId));
-  try { mkdirSync(folder, { recursive: true }); } catch { fail(7, `作業フォルダ ${folder} を作れなかった。何もしていない`); }
+  const name = workFolderName(itemId);
+  const folder = join(work.root, name);
+  try { mkdirSync(folder, { recursive: true }); } catch { fail(7, `work_root の中に作業フォルダ ${name} を作れなかった。何もしていない`); }
   let real = null;
   try { if (lstatSync(folder).isDirectory()) real = realpathSync.native(folder); } catch { /* below */ }
-  if (real === null || oddSegments(real) || !staysIn(folder, work.root)) fail(7, `作業フォルダ ${folder} が local_taker.work_root の外を指している。何もしていない`);
+  if (!folderUsable(folder, work.root, real)) fail(7, `work_root の中の作業フォルダ ${name} が、work_root の外かドライブのふつうのパスでない場所を指している。何もしていない`);
   for (const repo of Array.isArray(board.repos) ? board.repos : []) {
     if (repo && typeof repo.path === "string" && isAbsolute(repo.path) && overlaps(folder, repo.path))
-      fail(7, `作業フォルダ ${folder} が、管理リストのリポジトリのフォルダと重なる。何もしていない`);
+      fail(7, `work_root の中の作業フォルダ ${name} が、管理リストのリポジトリのフォルダと重なる。何もしていない`);
   }
-  return folder;
+  return { folder, name };
+}
+
+/** A conversation's folder can be used: a real folder (`real` is where it leads, null when it is not one),
+ * staying inside work_root, at a plain drive path (not a share a mapped drive leads to, #70). */
+export function folderUsable(folder, root, real) {
+  return real !== null && plainFolder(real) !== null && staysIn(folder, root);
 }
 
 /** ANTHROPIC_API_KEY from an env file (only that line is read). */
@@ -358,7 +367,8 @@ async function main() {
   if (!chat && project === LOCAL_LIST_PROJECT) { await addToList(job, board, boardPath); return; }
   // Without a project: a folder of its own under work_root, never a repository's (not even one called "chat").
   let folder;
-  if (project === CHAT_PROJECT) folder = workFolder(board, job.itemId);
+  let workName = null;
+  if (project === CHAT_PROJECT) ({ folder, name: workName } = workFolder(board, job.itemId));
   else {
     folder = folderFor(board, project);
     if (!folder) fail(7, `案件 ${project} は、この PC の board.json の repos に無い。何もしていない`);
@@ -421,9 +431,10 @@ async function main() {
   });
   const result = overflow ? { ok: false, why: "出力が上限を超えた" } : await workerResult(out, code, process.env, controller.signal);
   if (controller.signal.aborted) fail(4, "実行中に停止しました");
-  // Work without a project: where its files are, for the owner (#70). First, because the board
-  // reads a reply's request for the owner and its proposal only at the end.
-  const where = project === CHAT_PROJECT ? `作業フォルダ: ${folder}` : null;
+  // Work without a project: where its files are, for the owner (#70), by its name inside work_root
+  // only (the board is read off the PC). First, because the board reads a reply's request for the
+  // owner and its proposal only at the end.
+  const where = workName !== null ? `作業フォルダ: work_root の中の ${workName}` : null;
   if (!result.ok) {
     if (chat) { console.log(JSON.stringify({ reply: `[失敗] claude -p が終わらなかった（${result.why}）${where ? `\n${where}` : ""}` })); process.exit(4); }
     fail(4, `claude -p が終わらなかった（${result.why}）${where ? `。${where}` : ""}`);
@@ -438,7 +449,8 @@ async function main() {
         needsOwner = answer.owner_reply_required === true && !!reply.trim();
       }
     } catch { /* A normal answer is plain text. */ }
-    const head = where ? `${where}\n\n` : "";
+    // An answer that is only a proposal keeps the board's own line for it (依頼の案があります。).
+    const head = where && !/^\s*\[iris-proposal[\s\]]/.test(reply) ? `${where}\n\n` : "";
     console.log(JSON.stringify({ reply: head + (reply.slice(0, REPLY_MAX - head.length) || "（返事が空でした）"), ...(needsOwner ? { owner_reply_required: true } : {}) }));
     return;
   }

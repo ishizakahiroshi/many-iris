@@ -33,7 +33,8 @@ export function oddSegments(p) {
 /**
  * A work folder's path in plain form, or null. On Windows only a drive path (D:\x); the
  * "\\?\" form of one is taken without the prefix; shares (\\server\share, \\localhost\D$\x)
- * and other device paths are not. No part may end with a dot or a space.
+ * and other device paths are not. No part may end with a dot or a space, and no colon
+ * but the drive's (a colon after it names a stream of a file on Windows).
  */
 export function plainFolder(p) {
   if (typeof p !== "string" || !p) return null;
@@ -44,8 +45,8 @@ export function plainFolder(p) {
       else return null;
     }
     if (!/^[A-Za-z]:[\\/]/.test(s)) return null;
-    if (oddSegments(s.slice(3))) return null;
-  } else if (!isAbsolute(s) || oddSegments(s)) return null;
+    if (s.slice(2).includes(":") || oddSegments(s.slice(3))) return null;
+  } else if (!isAbsolute(s) || s.includes(":") || oddSegments(s)) return null;
   return resolve(s);
 }
 /** True when the folder or one of the folders above it holds a git checkout (.git as a folder or a file). */
@@ -59,7 +60,7 @@ export function inCheckout(p) {
   return false;
 }
 /** Where a path really leads: its nearest existing folder through its links, with the rest as written. */
-function realForm(p) {
+export function realForm(p) {
   let head = resolve(p);
   const rest = [];
   for (;;) {
@@ -103,25 +104,44 @@ function chatNamedRepo(board) {
 /**
  * board.json's local_taker.work_root, the folder work without a project runs under:
  * { root: null } when it is not set, { root } when it can be used, { problem } when it
- * cannot: not a plain drive path, a part ending with a dot or a space, inside a git
- * checkout, the same as, inside or around a repository on the list or a repository root
- * (local_taker.repo_roots), or a repository on the list called "chat".
+ * cannot: not a plain drive path (also where its links lead: a mapped drive that is a
+ * share is not), inside a git checkout, the same as, inside or around a repository on the
+ * list or a repository root (local_taker.repo_roots), or a repository on the list called
+ * "chat". The problem goes to the board: it names no folder of the PC.
+ * `real` is where a path really leads (realForm; the tests put a stand-in there).
  */
-export function workRootOf(board) {
+export function workRootOf(board, real = realForm) {
   const raw = board?.local_taker?.work_root;
   if (raw === undefined || raw === null || raw === "") return { root: null };
   const root = plainFolder(raw);
-  // Also where its links lead: a link to a folder whose name ends with a dot or a space is no better.
-  if (root === null || oddSegments(realForm(root) ?? root)) return { problem: "board.json の local_taker.work_root が、ドライブから書いた絶対パスではない（共有フォルダ・デバイスのパス・最後が点や空白の名前は使えない）" };
+  if (root === null) return { problem: "board.json の local_taker.work_root が、ドライブから書いた絶対パスではない（共有フォルダ・デバイスのパス・ドライブのほかのコロン・最後が点や空白の名前は使えない）" };
+  // Where it really leads must be a plain drive path too: through a share, the overlap below could be missed.
+  const leads = real(root);
+  if (leads !== null && plainFolder(leads) === null)
+    return { problem: "board.json の local_taker.work_root の実際の場所が、ドライブのふつうのパスではない（ネットワークドライブ・共有フォルダのリンクなど）" };
   if (chatNamedRepo(board)) return { problem: "board.json の repos に chat という名前の案件があるので、案件の決まっていない仕事は受けない" };
   if (inCheckout(root)) return { problem: "board.json の local_taker.work_root が、git のリポジトリの中にある" };
   const repos = (Array.isArray(board?.repos) ? board.repos : []).map((r) => r?.path);
   const roots = [board?.local_taker?.repo_roots?.public, board?.local_taker?.repo_roots?.private];
   for (const folder of [...repos, ...roots]) {
     if (typeof folder !== "string" || !isAbsolute(folder)) continue;
-    if (overlaps(root, folder)) return { problem: `board.json の local_taker.work_root が、リポジトリのフォルダか置き場（${folder}）と重なる` };
+    // A repository reached through a share is compared by drive path only if it really is one: otherwise refused.
+    const there = real(folder);
+    if (there !== null && plainFolder(there) === null)
+      return { problem: "board.json の repos か local_taker.repo_roots の実際の場所がドライブのふつうのパスではないので、重ならないことを確かめられない" };
+    if (overlaps(root, folder)) return { problem: "board.json の local_taker.work_root が、管理リストのリポジトリのフォルダか置き場と重なる" };
   }
   return { root };
+}
+
+/** Says the reason work without a project is not taken once, and again only when it changes (the picker's log). */
+export function workRootNotice(log) {
+  let said = null;
+  return (problem) => {
+    if (problem === said) return;
+    said = problem;
+    log(problem ? `work without a project is not taken: ${problem}` : "the problem with local_taker.work_root is gone");
+  };
 }
 
 /** The project names of board.json's repos: its `project`, or the folder's last part (as the launcher names them). */
@@ -145,7 +165,7 @@ export function repoProjects(board) {
  * NO_PROJECT_POLL comes first: a pass stops at the first project with work (runPass), and
  * the board must see this read on every pass, however busy the other projects are.
  */
-export function projectsNow(boardPath, fallback, read = (p) => readFileSync(p, "utf8")) {
+export function projectsNow(boardPath, fallback, read = (p) => readFileSync(p, "utf8"), notice = () => {}) {
   let names;
   let noProject = false;
   try {
@@ -153,6 +173,8 @@ export function projectsNow(boardPath, fallback, read = (p) => readFileSync(p, "
     names = repoProjects(board);
     const work = workRootOf(board);
     noProject = !work.problem && work.root !== null;
+    // Set but not usable: the owner sees why in the picker's log (workRootNotice), never on the board.
+    notice(work.problem ?? null);
   } catch { names = [...fallback]; }
   // Never an empty list: that would read every project. With nothing listed, only the list requests.
   // The no-project names are never taken from the list of repositories (a folder called "chat").

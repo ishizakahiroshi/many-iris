@@ -8,9 +8,9 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CommandExecutor, stopTree } from "../src/executors.mjs";
 import {
-  apiKeyFrom, chatPrompt, childEnv, denyRules, folderFor, guardedFiles, resultOf, rulePath, sameRepo, taskPrompt, workFolderName,
+  apiKeyFrom, chatPrompt, childEnv, denyRules, folderFor, folderUsable, guardedFiles, resultOf, rulePath, sameRepo, taskPrompt, workFolderName,
 } from "../workers/local-claude.mjs";
-import { listRepo, projectsNow, workRootOf } from "../src/local-list.mjs";
+import { listRepo, projectsNow, workRootNotice, workRootOf } from "../src/local-list.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const worker = join(here, "..", "workers", "local-claude.mjs");
@@ -105,7 +105,7 @@ if (process.env.FAKE_MALFORMED) {
   await new Promise((r) => setTimeout(r, 200));
   process.stdout.write(b.subarray(cut));
 } else {
-  console.log(JSON.stringify({ type: "result", is_error: false, result: "1行目\\n2行目: README.md を直した" }));
+  console.log(JSON.stringify({ type: "result", is_error: false, result: process.env.FAKE_RESULT ?? "1行目\\n2行目: README.md を直した" }));
 }
 `);
   const hostEnv = Object.fromEntries(["SystemRoot", "WINDIR", "PATH", "TMP", "TEMP", "TMPDIR"]
@@ -306,10 +306,10 @@ else if (a[0] === "repo" && a[1] === "clone") { mkdirSync(a[3], { recursive: tru
     const work = join(root, "iris-work");
     const loose = join(root, "loose-board.json");
     const base = { key_file: keyFile, repos: [{ path: folder, project: "demo" }], local_taker: { key_file: keyFile, env_file: envFile } };
-    const runLoose = (board, job) => {
+    const runLoose = (board, job, extra = {}) => {
       writeFileSync(loose, JSON.stringify(board));
       rmSync(seen, { force: true });
-      return runWorker(job, { LOCAL_WORKER_BOARD_JSON: loose });
+      return runWorker(job, { LOCAL_WORKER_BOARD_JSON: loose, ...extra });
     };
     const turn = (itemId, seq) => ({ kind: "chat", itemId, project: "chat", title: "表を作る", turn: { seq, text: "表を作って" }, transcript: [] });
     const withRoot = (workRoot, repos = base.repos) => ({ ...base, repos, local_taker: { ...base.local_taker, work_root: workRoot } });
@@ -326,7 +326,8 @@ else if (a[0] === "repo" && a[1] === "clone") { mkdirSync(a[3], { recursive: tru
     check("with work_root, a conversation without a project runs in a folder of its own under it",
       r.status === 0 && lastJson(r)?.reply?.includes("README.md") && String(got.cwd).toLowerCase() === mine.toLowerCase() && existsSync(mine), `${r.status} ${got.cwd} ${r.stdout}`);
     check("claude is told the folder is not a repository", String(got.input).includes("リポジトリではありません"));
-    check("the reply tells the owner where the files are, on its first line", String(lastJson(r)?.reply).startsWith(`作業フォルダ: ${mine}\n`), r.stdout);
+    check("the reply tells the owner the folder's name inside work_root, on its first line, and never the PC's path",
+      String(lastJson(r)?.reply).startsWith(`作業フォルダ: work_root の中の ${workFolderName("backlog/20261207-aaaa0001")}\n`) && !r.stdout.includes(JSON.stringify(root).slice(1, -1)), r.stdout);
     writeFileSync(join(mine, "made-on-turn-1.txt"), "x");
     r = runLoose(withRoot(work), turn("backlog/20261207-aaaa0001", 2));
     got = existsSync(seen) ? JSON.parse(readFileSync(seen, "utf8")) : {};
@@ -339,8 +340,11 @@ else if (a[0] === "repo" && a[1] === "clone") { mkdirSync(a[3], { recursive: tru
     got = existsSync(seen) ? JSON.parse(readFileSync(seen, "utf8")) : {};
     check("a handed-over job without a project runs in its own folder too",
       r.status === 0 && String(got.cwd).toLowerCase() === join(work, workFolderName("backlog/20261207-cccc0003")).toLowerCase() && String(got.input).includes("案件の決まっていない作業"), `${r.status} ${got.cwd}`);
-    check("its result on the board says where the files are",
-      lastJson(r)?.summary?.startsWith(`作業フォルダ: ${join(work, workFolderName("backlog/20261207-cccc0003"))} / `), r.stdout);
+    check("its result on the board says where the files are, by the name inside work_root only",
+      lastJson(r)?.summary?.startsWith(`作業フォルダ: work_root の中の ${workFolderName("backlog/20261207-cccc0003")} / `) && !r.stdout.includes(JSON.stringify(root).slice(1, -1)), r.stdout);
+    const proposal = "[iris-proposal to=local-claude]\n題名: 表を直す\n[/iris-proposal]";
+    r = runLoose(withRoot(work), turn("backlog/20261207-cccc0004", 1), { FAKE_RESULT: proposal });
+    check("an answer that is only a proposal is sent as it is (the board says 依頼の案があります。)", r.status === 0 && lastJson(r)?.reply === proposal, r.stdout);
     const order = projectsNow(loose, [], () => JSON.stringify(withRoot(work)));
     check("with work_root, the picker tells the board first, then reads work without a project before the list requests",
       JSON.stringify(order) === JSON.stringify(["iris:no-project", "demo", "chat", "iris-local-list"]), JSON.stringify(order));
@@ -367,6 +371,7 @@ else if (a[0] === "repo" && a[1] === "clone") { mkdirSync(a[3], { recursive: tru
       ["around the private repository root", withRoots(join(root, "roots"), { public: join(root, "roots-public"), private: join(root, "roots", "private") })],
       ["with a part ending with a dot", withRoot(join(root, "odd.", "iris-work"))],
       ["with a part ending with a space", withRoot(join(root, "odd ", "iris-work"))],
+      ["with a colon after the drive's", withRoot(join(root, "iris-work:stream"))],
       ...(process.platform === "win32" ? [
         ["on a share", withRoot("\\\\server\\share\\iris-work")],
         ["on this PC's admin share", withRoot(`\\\\localhost\\${root[0]}$\\${root.slice(3)}\\iris-work`)],
@@ -376,9 +381,27 @@ else if (a[0] === "repo" && a[1] === "clone") { mkdirSync(a[3], { recursive: tru
     for (const [why, board] of bad) {
       r = runLoose(board, turn("backlog/20261207-dddd0004", 1));
       check(`work_root ${why} is refused, and claude is not run`, r.status === 7 && lastJson(r)?.summary?.startsWith("[失敗]") && !existsSync(seen), `${r.status} ${r.stdout}`);
-      const list = projectsNow(loose, [], () => JSON.stringify(board));
-      check(`work_root ${why} is not read by the picker`, workRootOf(board).problem && !list.includes("chat") && !list.includes("iris:no-project"), JSON.stringify(list));
+      check(`work_root ${why}: the refusal on the board names no folder of the PC`, !r.stdout.includes(JSON.stringify(root).slice(1, -1)) && !r.stdout.includes(JSON.stringify(folder).slice(1, -1)), r.stdout);
+      const said = [];
+      const list = projectsNow(loose, [], () => JSON.stringify(board), workRootNotice((m) => said.push(m)));
+      check(`work_root ${why} is not read by the picker, and the picker's log says why`,
+        workRootOf(board).problem && !list.includes("chat") && !list.includes("iris:no-project") && said.length === 1 && said[0].includes(workRootOf(board).problem), JSON.stringify([list, said]));
     }
+
+    // Where work_root, a repository or a conversation's folder really leads must be a plain drive path
+    // (a mapped drive can lead to a share; compared by drive path, an overlap would be missed).
+    const share = process.platform === "win32" ? `\\\\localhost\\${root[0]}$\\${root.slice(3)}\\iris-work` : join(root, "a:b", "iris-work");
+    check("work_root that really leads to a share (a mapped drive) is refused",
+      !!workRootOf(withRoot(work), (p) => (p === work ? share : p)).problem && !workRootOf(withRoot(work), (p) => p).problem);
+    check("a repository that really is on a share is refused too: the overlap cannot be checked",
+      !!workRootOf(withRoot(work), (p) => (p === folder ? share : p)).problem);
+    const own = join(work, "x");
+    check("a conversation's folder is used only at a plain drive path inside work_root",
+      folderUsable(own, work, own) && !folderUsable(own, work, share) && !folderUsable(own, work, null));
+    const notes = [];
+    const notice = workRootNotice((m) => notes.push(m));
+    for (const p of ["a", "a", "a", null, null, "b"]) notice(p);
+    check("the picker says why once, and again only when it changes", notes.length === 3 && notes[0].endsWith(": a") && notes[2].endsWith(": b"), JSON.stringify(notes));
     check("nothing was made in the repository or the checkout", !existsSync(join(folder, "iris-work")) && !readdirSync(folder).some((f) => f.startsWith("backlog_")) && !existsSync(join(unlisted, "iris-work")));
     if (process.platform === "win32") {
       const long = withRoot(`\\\\?\\${work}`);

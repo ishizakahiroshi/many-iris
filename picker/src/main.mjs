@@ -18,7 +18,7 @@ import { execFileSync } from "node:child_process";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BoardClient } from "./board-client.mjs";
-import { projectsNow } from "./local-list.mjs";
+import { projectsNow, workRootNotice } from "./local-list.mjs";
 import { CommandExecutor, RecordExecutor } from "./executors.mjs";
 import { runChatPass, runPass } from "./picker.mjs";
 import { watchBoard, watchUrl } from "./watch.mjs";
@@ -82,7 +82,9 @@ export function configFromEnv(env) {
       ? (() => {
         const boardPath = env.LOCAL_WORKER_BOARD_JSON;
         const fallback = (env.PICKER_PROJECTS ?? "").split(",").map((s) => s.trim()).filter((s) => s.length > 0);
-        return () => projectsNow(boardPath, fallback);
+        // Why work without a project is not taken (local_taker.work_root set but not usable): in this log, once.
+        const notice = workRootNotice((message) => console.log(`[picker ${new Date().toISOString()}] ${message}`));
+        return () => projectsNow(boardPath, fallback, undefined, notice);
       })()
       : undefined,
     ownerOnly: env.PICKER_OWNER_ONLY !== "0",
