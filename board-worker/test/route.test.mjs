@@ -361,6 +361,7 @@ const startDevin = async () => { devinStarts++; return { session_id: `s${devinSt
 
 // --- #46 段 2: 手元だけ keeps the PC's part of the order; versions are name=commit pairs
 {
+  check("Antigravity on the PC is not one of the PC's writers that see 手元だけ work", !isLocalTarget("pc-antigravity"));
   check("local-* is on the PC", isLocalTarget("local-claude") && isLocalTarget("local-devin") && !isLocalTarget("vps-claude") && !isLocalTarget("devin") && !isLocalTarget(null));
   check("a 手元だけ project keeps only the PC's destinations", orderFor(["vps-claude", "local-claude", "devin", "local-devin"], "p", { p: "local" }).join(",") === "local-claude,local-devin");
   check("other projects keep the whole order", orderFor(["vps-claude", "local-claude"], "q", { p: "local" }).join(",") === "vps-claude,local-claude");
