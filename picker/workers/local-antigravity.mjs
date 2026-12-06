@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Worker for a picker on the owner's own PC (writer local-antigravity): answers
+// Worker for a picker on the owner's own PC (writer pc-antigravity): answers
 // ONE conversation turn with the official, unmodified `agy` in headless mode.
 //
 // Allowed only by the owner's 2026-12-06 limited exception (agent-rules

@@ -8,7 +8,7 @@
 // to the chosen partner at once.
 (() => {
   const $ = (id) => document.getElementById(id);
-  const partners = [['vps-claude', 'VPS の claude -p'], ['vps-devin', 'Devin（VPS）'], ['duet', 'Claude Duet'], ['local-claude', '手元 PC の claude -p']];
+  const partners = [['vps-claude', 'VPS の claude -p'], ['vps-devin', 'Devin（VPS）'], ['duet', 'Claude Duet'], ['local-claude', '手元 PC の claude -p'], ['pc-antigravity', '手元 PC の Antigravity']];
   // The owner's PC answers while it is on, and only in a project on its list (board.json's repos);
   // a 手元だけ project's work is talked over with it only (2026-12-06).
   const localPc = 'local-claude';
