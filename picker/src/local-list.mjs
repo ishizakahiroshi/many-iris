@@ -13,7 +13,7 @@
 // its own under work_root, never in a checkout. The picker also reads NO_PROJECT_POLL,
 // a name no project can have: that read is how the board knows this PC takes such work
 // (an older picker never sends it, even when a repository on its list is called "chat").
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export const LOCAL_LIST_PROJECT = "iris-local-list";
@@ -93,6 +93,22 @@ export function staysIn(folder, root) {
 }
 /** The name of a conversation's folder under work_root (workers/local-claude.mjs workFolderName). */
 export const WORK_FOLDER_NAME = /^[A-Za-z0-9_-]{1,60}-[0-9a-f]{16}$/;
+/** The list of the folders the worker made, directly in work_root (one name a line). Only these are
+ * ever removed (work-retention.mjs); claude's file tools are refused it like the keys. */
+export const WORK_FOLDER_LIST = ".iris-work-folders";
+export const workFolderList = (root) => join(root, WORK_FOLDER_LIST);
+/** The names on the list that have the worker's name form (a missing list is an empty one). */
+export function readWorkFolders(root) {
+  let text = "";
+  try { text = readFileSync(workFolderList(root), "utf8"); } catch (error) { if (error?.code !== "ENOENT") throw error; }
+  return new Set(text.split(/\r?\n/).map((s) => s.trim()).filter((s) => WORK_FOLDER_NAME.test(s)));
+}
+/** Writes the list whole, then puts it in place. */
+export function writeWorkFolders(root, names) {
+  const file = workFolderList(root);
+  writeFileSync(`${file}.tmp`, [...names].sort().map((n) => `${n}\n`).join(""));
+  renameSync(`${file}.tmp`, file);
+}
 /** A conversation's folder can be used (or removed): a real folder (`real` is where it leads, null when it
  * is not one) at a plain drive path inside work_root (not a share a mapped drive leads to, #70). */
 export function folderUsable(folder, root, real) {

@@ -95,7 +95,8 @@ export function configFromEnv(env) {
         const log = (message) => console.log(`[picker ${new Date().toISOString()}] ${message}`);
         const stampFile = `${env.PICKER_STATE_FILE ?? "picker-state.json"}.prune`;
         const notice = onceNotice(log);
-        return () => pruneWorkFolders({ boardPath: env.LOCAL_WORKER_BOARD_JSON, stampFile, log, notice });
+        const told = new Set(); // folders kept for having too many entries, said once each
+        return () => pruneWorkFolders({ boardPath: env.LOCAL_WORKER_BOARD_JSON, stampFile, log, notice, told });
       })()
       : undefined,
     ownerOnly: env.PICKER_OWNER_ONLY !== "0",

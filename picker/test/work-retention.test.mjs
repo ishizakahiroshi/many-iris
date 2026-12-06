@@ -1,10 +1,11 @@
 // Tests for src/work-retention.mjs: the conversations' work folders under local_taker.work_root
 // are removed after local_taker.work_retention_days without a change (#70). Every folder,
 // name and time is synthetic; links are junctions on Windows and symlinks elsewhere.
-import { chmodSync, existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { newestChange, onceNotice, pruneWorkFolders, removeTree, retentionOf } from "../src/work-retention.mjs";
+import { readWorkFolders, writeWorkFolders } from "../src/local-list.mjs";
 
 let passed = 0;
 const failures = [];
@@ -71,6 +72,15 @@ try {
   mkdirSync(g);
   age(g, OLD);
   const real = (p) => (p === g ? outside : realpathSync.native(p));
+  // Not made by the worker (not on work_root's list), with a name of the same form: e.g. a cargo cache folder.
+  const foreign = join(work, "index_crates_io-6f17d22bba15001f");
+  mkdirSync(foreign);
+  age(foreign, OLD);
+  // The worker's list: the folders it made, and one that is gone since.
+  const register = (...names) => writeWorkFolders(work, new Set([...readWorkFolders(work), ...names]));
+  register(name("aaaa"), name("bbbb"), name("dddd"), name("ffff"), name("gggg"), name("gone"));
+  // Names of another form written on the list (by hand, say) are not taken from it.
+  writeFileSync(join(work, ".iris-work-folders"), `${readFileSync(join(work, ".iris-work-folders"), "utf8")}keep-me\nbacklog_eeee-0123456789abcde\n`);
 
   const logs = [];
   const log = (m) => logs.push(m);
@@ -84,11 +94,17 @@ try {
   check("a folder that really leads out of work_root is kept, and said so", existsSync(g) && logs.some((m) => m.includes(name("gggg")) && m.startsWith("kept")));
   check("each removal is in the picker's log by the folder's name only",
     logs.some((m) => m === `removed the work folder ${name("aaaa")} (no change in 30 days)`) && !logs.some((m) => m.includes(root)), JSON.stringify(logs));
+  check("a folder the worker did not make is never removed, whatever its name", existsSync(foreign));
+  const listed = readWorkFolders(work);
+  check("removed, gone and no-longer-folder names leave the list; kept folders stay on it",
+    !listed.has(name("aaaa")) && !listed.has(name("gone")) && !listed.has(name("dddd")) && !listed.has(name("ffff")) &&
+    listed.has(name("bbbb")) && listed.has(name("gggg")) && existsSync(d) && lstatSync(f).isSymbolicLink(), JSON.stringify([...listed]));
 
   // At most once a day.
   const i = join(work, name("iiii"));
   mkdirSync(i);
   age(i, OLD);
+  register(name("iiii"));
   r = pruneWorkFolders({ boardPath: boardJson, stampFile, log, now: () => T + 60 * 60 * 1000, real });
   check("within a day of the last clean-up nothing is looked at", r.kind === "not-yet" && existsSync(i));
   r = pruneWorkFolders({ boardPath: boardJson, stampFile, log, now: () => T + DAY + 60 * 1000, real });
@@ -105,9 +121,15 @@ try {
   mkdirSync(capped);
   for (let n = 0; n < 5; n += 1) writeFileSync(join(capped, `${n}.txt`), "x");
   age(capped, OLD);
-  rmSync(stampFile);
-  r = pruneWorkFolders({ boardPath: boardJson, stampFile, log, now: () => T, real, max: 3 });
-  check("a folder past the cap is kept", existsSync(capped) && !r.removed.includes(name("cccc")), JSON.stringify(r));
+  register(name("cccc"));
+  const told = new Set();
+  const before = logs.length;
+  for (const day of [0, 2]) {
+    rmSync(stampFile, { force: true });
+    r = pruneWorkFolders({ boardPath: boardJson, stampFile, log, now: () => T + day * DAY, real, max: 3, told });
+  }
+  check("a folder past the cap is kept, and the log says so once", existsSync(capped) && !r.removed.includes(name("cccc")) &&
+    logs.slice(before).filter((m) => m.includes(name("cccc")) && m.includes("more than 3 entries")).length === 1, JSON.stringify(logs.slice(before)));
 
   // The retention: 1 to 365 days, else the default with the reason in the log, said once.
   check("the retention is read from board.json, 30 days by default",
@@ -122,6 +144,7 @@ try {
   const week = join(work, name("wwww"));
   mkdirSync(week);
   age(week, T - 10 * DAY);
+  register(name("wwww"));
   writeFileSync(boardJson, JSON.stringify(board({ work_retention_days: 7 })));
   r = pruneWorkFolders({ boardPath: boardJson, stampFile, log, now: () => T + 6 * DAY, real });
   check("with 7 days, a folder unchanged for longer is removed", !existsSync(week), JSON.stringify(r));

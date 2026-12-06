@@ -22,11 +22,13 @@
 //   {"reply": "..."} for a conversation turn (picker/src/picker.mjs).
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, lstatSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, lstatSync, realpathSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { verifiedFixtureBinary } from "../src/fixture-binary.mjs";
-import { CHAT_PROJECT, LOCAL_LIST_PROJECT, folderUsable, listRepo, overlaps, workRootOf } from "../src/local-list.mjs";
+import {
+  CHAT_PROJECT, LOCAL_LIST_PROJECT, WORK_FOLDER_LIST, folderUsable, listRepo, overlaps, readWorkFolders, workFolderList, workRootOf, writeWorkFolders,
+} from "../src/local-list.mjs";
 
 const MODES = new Set(["default", "acceptEdits", "plan"]);
 const OMIT_ENV = ["CLAUDE_CODE_OAUTH_TOKEN", "MANY_AI_CLI"];
@@ -66,6 +68,9 @@ export function workFolderName(itemId) {
  * leads out of work_root (a link put there) or to a path that is not a plain drive path.
  * What goes to the board names the folder inside work_root only, never the PC's full path
  * (the conversation is read off the PC too, and a path can carry the Windows user name).
+ * The folder's name goes on work_root's list (WORK_FOLDER_LIST) before it is made: the picker
+ * removes old folders on that list only. Its time is set to now on every job, so a conversation
+ * in use is not taken for an old one even when nothing in it changes.
  */
 function workFolder(board, itemId) {
   const work = workRootOf(board);
@@ -75,6 +80,11 @@ function workFolder(board, itemId) {
   if (typeof itemId !== "string" || !itemId) fail(2, "仕事の形が読めなかった");
   const name = workFolderName(itemId);
   const folder = join(work.root, name);
+  try {
+    mkdirSync(work.root, { recursive: true });
+    const names = readWorkFolders(work.root);
+    if (!names.has(name)) writeWorkFolders(work.root, names.add(name));
+  } catch { fail(7, `work_root の作業フォルダの一覧（${WORK_FOLDER_LIST}）に ${name} を書けなかった。何もしていない`); }
   try { mkdirSync(folder, { recursive: true }); } catch { fail(7, `work_root の中に作業フォルダ ${name} を作れなかった。何もしていない`); }
   let real = null;
   try { if (lstatSync(folder).isDirectory()) real = realpathSync.native(folder); } catch { /* below */ }
@@ -83,7 +93,31 @@ function workFolder(board, itemId) {
     if (repo && typeof repo.path === "string" && isAbsolute(repo.path) && overlaps(folder, repo.path))
       fail(7, `work_root の中の作業フォルダ ${name} が、管理リストのリポジトリのフォルダと重なる。何もしていない`);
   }
-  return { folder, name };
+  // In use: the picker's clean-up counts from now.
+  try { utimesSync(folder, new Date(), new Date()); } catch { /* the next job tries again */ }
+  return { folder, name, root: work.root, real };
+}
+
+/**
+ * The text that goes to the board, with the PC's paths of a job without a project put in words:
+ * the conversation's folder becomes 「作業フォルダ」 and work_root 「work_root」, in every form claude
+ * may write them (as written, where links lead, with "\\?\", with / or \ or \\, any case).
+ */
+export function hidePaths(text, { folder, root, real = null, rootReal = null }) {
+  const forms = (paths) => {
+    const out = new Set();
+    for (const p of paths) {
+      if (typeof p !== "string" || !p) continue;
+      const plain = p.replace(/^[\\/]{2}\?[\\/]/, "");
+      for (const v of [plain, `\\\\?\\${plain}`]) for (const w of [v, v.replace(/\\/g, "/"), v.replace(/\\/g, "\\\\")]) out.add(w);
+    }
+    return [...out];
+  };
+  const swaps = [...forms([folder, real]).map((f) => [f, "作業フォルダ"]), ...forms([root, rootReal]).map((r) => [r, "work_root"])]
+    .sort((a, b) => b[0].length - a[0].length);
+  let out = String(text);
+  for (const [path, word] of swaps) out = out.replace(new RegExp(path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), word);
+  return out;
 }
 
 /** ANTHROPIC_API_KEY from an env file (only that line is read). */
@@ -102,7 +136,8 @@ export function apiKeyFrom(text) {
 }
 
 /** What claude is told when the job has no project: a work folder of its own, not a repository (#70). */
-const NO_PROJECT_RULE = "依頼が特定のリポジトリでの作業を必要とするなら、どのリポジトリかを推測したり、PC の中を探しに行ったりしないでください。返事の 1 行目でそう書き、持ち主に、会話の見出しの「案件を変える」で案件を決めてもらってください。";
+const NO_PROJECT_RULE = "依頼が特定のリポジトリでの作業を必要とするなら、どのリポジトリかを推測したり、PC の中を探しに行ったりしないでください。返事の 1 行目でそう書き、持ち主に、会話の見出しの「案件を変える」で案件を決めてもらってください。" +
+  "ファイルの場所を書くときは、このフォルダからの相対パスで書いてください（絶対パスは書かない）。";
 
 /** The instruction for a handed-over job. The title is data. */
 export function taskPrompt(project, title) {
@@ -362,8 +397,14 @@ async function main() {
   // Without a project: a folder of its own under work_root, never a repository's (not even one called "chat").
   let folder;
   let workName = null;
-  if (project === CHAT_PROJECT) ({ folder, name: workName } = workFolder(board, job.itemId));
-  else {
+  let paths = null; // the PC's paths of a job without a project, kept off the board (hidePaths)
+  if (project === CHAT_PROJECT) {
+    const made = workFolder(board, job.itemId);
+    ({ folder, name: workName } = made);
+    let rootReal = null;
+    try { rootReal = realpathSync.native(made.root); } catch { /* as written only */ }
+    paths = { folder, root: made.root, real: made.real, rootReal };
+  } else {
     folder = folderFor(board, project);
     if (!folder) fail(7, `案件 ${project} は、この PC の board.json の repos に無い。何もしていない`);
     try { if (!lstatSync(folder).isDirectory()) throw new Error(); } catch { fail(7, `案件 ${project} のフォルダが無い。何もしていない`); }
@@ -383,8 +424,10 @@ async function main() {
   const title = oneLine(job.title).slice(0, TITLE_MAX);
   if (!chat && !title) fail(2, "題名が無い");
   const prompt = chat ? chatPrompt(job) : taskPrompt(project, title);
-  // board.json's copies (made when a repository is added) are refused as board.json is.
-  const settings = { permissions: { deny: denyRules([...guardedFiles(board, process.env), `${resolve(boardPath)}.bak-*`]) } };
+  // board.json's copies (made when a repository is added) are refused as board.json is, and so is
+  // work_root's list of the work folders (the only folders the picker ever removes).
+  const settings = { permissions: { deny: denyRules([...guardedFiles(board, process.env), `${resolve(boardPath)}.bak-*`,
+    ...(paths ? [workFolderList(paths.root)] : [])]) } };
   const controller = new AbortController();
   const stop = () => controller.abort();
   process.once("SIGTERM", stop);
@@ -443,12 +486,13 @@ async function main() {
         needsOwner = answer.owner_reply_required === true && !!reply.trim();
       }
     } catch { /* A normal answer is plain text. */ }
+    if (paths) reply = hidePaths(reply, paths);
     // An answer that is only a proposal keeps the board's own line for it (依頼の案があります。).
     const head = where && !/^\s*\[iris-proposal[\s\]]/.test(reply) ? `${where}\n\n` : "";
     console.log(JSON.stringify({ reply: head + (reply.slice(0, REPLY_MAX - head.length) || "（返事が空でした）"), ...(needsOwner ? { owner_reply_required: true } : {}) }));
     return;
   }
-  const lines = result.text.split("\n").map(oneLine).filter(Boolean);
+  const lines = (paths ? hidePaths(result.text, paths) : result.text).split("\n").map(oneLine).filter(Boolean);
   const summary = [where, lines.slice(-3).join(" / ") || "結果の文は空だった"].filter(Boolean).join(" / ").slice(0, SUMMARY_MAX);
   if (process.env.LOCAL_WORKER_CLAUDE_PLANNER === "core") {
     // The result frame proves the provider finished. This general worker has

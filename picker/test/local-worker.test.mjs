@@ -2,7 +2,7 @@
 // and for stopping a command's whole process tree. claude is a stand-in script;
 // every folder, key and title is synthetic.
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,7 +10,7 @@ import { CommandExecutor, stopTree } from "../src/executors.mjs";
 import {
   apiKeyFrom, chatPrompt, childEnv, denyRules, folderFor, guardedFiles, resultOf, rulePath, sameRepo, taskPrompt, workFolderName,
 } from "../workers/local-claude.mjs";
-import { WORK_FOLDER_NAME, folderUsable, listRepo, projectsNow, workRootNotice, workRootOf } from "../src/local-list.mjs";
+import { WORK_FOLDER_NAME, folderUsable, listRepo, projectsNow, readWorkFolders, workRootNotice, workRootOf } from "../src/local-list.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const worker = join(here, "..", "workers", "local-claude.mjs");
@@ -329,11 +329,28 @@ else if (a[0] === "repo" && a[1] === "clone") { mkdirSync(a[3], { recursive: tru
     check("claude is told the folder is not a repository", String(got.input).includes("リポジトリではありません"));
     check("the reply tells the owner the folder's name inside work_root, on its first line, and never the PC's path",
       String(lastJson(r)?.reply).startsWith(`作業フォルダ: work_root の中の ${workFolderName("backlog/20261207-aaaa0001")}\n`) && !r.stdout.includes(JSON.stringify(root).slice(1, -1)), r.stdout);
+    check("the folder the worker made is on work_root's list, the only folders the clean-up removes",
+      readWorkFolders(work).has(workFolderName("backlog/20261207-aaaa0001")));
+    const denied = JSON.parse(got.args[got.args.indexOf("--settings") + 1]).permissions.deny;
+    check("claude's file tools are refused the list", denied.some((d) => d.startsWith("Edit(") && d.endsWith("/.iris-work-folders)")), JSON.stringify(denied));
     writeFileSync(join(mine, "made-on-turn-1.txt"), "x");
+    const longAgo = (Date.now() - 40 * 24 * 60 * 60 * 1000) / 1000;
+    utimesSync(join(mine, "made-on-turn-1.txt"), longAgo, longAgo);
+    utimesSync(mine, longAgo, longAgo);
     r = runLoose(withRoot(work), turn("backlog/20261207-aaaa0001", 2));
     got = existsSync(seen) ? JSON.parse(readFileSync(seen, "utf8")) : {};
     check("the next turn of the same conversation uses the same folder, with what was made there",
       r.status === 0 && String(got.cwd).toLowerCase() === mine.toLowerCase() && existsSync(join(mine, "made-on-turn-1.txt")), `${r.status} ${got.cwd}`);
+    check("a turn counts as use: the folder's time is now, though nothing in it changed",
+      Date.now() - lstatSync(mine).mtimeMs < 10 * 60 * 1000, String(lstatSync(mine).mtime));
+    // claude knows its folder: the PC's paths in its answer are put in words before the board gets it.
+    const said = [`${mine}\\out.txt`, mine.toUpperCase().replace(/\\/g, "/") + "/b.txt", `\\\\?\\${mine}\\c.txt`, mine.replace(/\\/g, "\\\\"), `${work}\\other`, work.replace(/\\/g, "/")].join("\n");
+    r = runLoose(withRoot(work), turn("backlog/20261207-aaaa0001", 3), { FAKE_RESULT: said });
+    const shown = String(lastJson(r)?.reply);
+    check("the PC's paths in claude's answer reach the board as 作業フォルダ and work_root",
+      r.status === 0 && ![root, root.replace(/\\/g, "/"), root.replace(/\\/g, "\\\\")].some((p) => shown.toLowerCase().includes(p.toLowerCase())) &&
+      shown.includes("作業フォルダ") && shown.includes("work_root"), shown);
+    check("claude is asked to write paths relative to its folder", String(got.input).includes("相対パス"));
     r = runLoose(withRoot(work), turn("backlog/20261207-bbbb0002", 1));
     got = existsSync(seen) ? JSON.parse(readFileSync(seen, "utf8")) : {};
     check("another conversation gets another folder", r.status === 0 && String(got.cwd).toLowerCase() === join(work, workFolderName("backlog/20261207-bbbb0002")).toLowerCase(), `${got.cwd}`);

@@ -1,13 +1,14 @@
 // The conversations' work folders under board.json's local_taker.work_root (#70) do not stay
 // forever: a folder with no change in local_taker.work_retention_days days (default 30) is
 // removed by the picker, at most once a day, inside its pass lock and before it takes any
-// work, so never while a job runs there. Only the folders the worker makes (their exact name
-// form, directly under work_root) are looked at; anything else there is left alone. Links in
+// work, so never while a job runs there. Only the folders the worker made (the names it wrote
+// on work_root's list, of its exact name form, directly under work_root) are looked at;
+// anything else there is left alone, even a folder with a name of that form. Links in
 // a folder are removed as links: what they lead to is never read for the age nor removed.
 // Each removal is written to the picker's own log (the folder's name only), never to the board.
 import { chmodSync, lstatSync, readdirSync, readFileSync, realpathSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { WORK_FOLDER_NAME, folderUsable, workRootOf } from "./local-list.mjs";
+import { folderUsable, readWorkFolders, workRootOf, writeWorkFolders } from "./local-list.mjs";
 
 export const RETENTION_DAYS = 30;
 /** Entries looked at in one folder: a folder with more is kept (its age is not known). */
@@ -69,7 +70,7 @@ export function removeTree(top) {
  * old or more. `real` is where a path really leads and `max` the entries looked at per folder
  * (the tests put stand-ins there). Returns what it did; never throws for one folder.
  */
-export function pruneWorkFolders({ boardPath, stampFile, log, now = Date.now, real = (p) => realpathSync.native(p), max = WALK_MAX, notice = () => {} }) {
+export function pruneWorkFolders({ boardPath, stampFile, log, now = Date.now, real = (p) => realpathSync.native(p), max = WALK_MAX, notice = () => {}, told = new Set() }) {
   const at = now();
   let last = NaN;
   try { last = Number(readFileSync(stampFile, "utf8").trim()); } catch { /* never run */ }
@@ -83,27 +84,42 @@ export function pruneWorkFolders({ boardPath, stampFile, log, now = Date.now, re
   notice(problem ?? null);
   // Written before removing: a folder that cannot be removed does not make every pass try again.
   writeFileSync(stampFile, `${at}\n`);
-  let names = [];
-  try { names = readdirSync(work.root); } catch { return { kind: "pruned", removed: [] }; }
+  // Only the folders the worker made: the names on work_root's list (WORK_FOLDER_LIST), of its name form.
+  let names;
+  try { names = readWorkFolders(work.root); } catch { return { kind: "pruned", removed: [] }; }
   const removed = [];
+  const gone = [];
   for (const name of names) {
-    if (!WORK_FOLDER_NAME.test(name)) continue;
     const folder = join(work.root, name);
     try {
-      const st = lstatSync(folder);
-      if (!st.isDirectory() || st.isSymbolicLink()) continue;
+      const st = lstatSync(folder, { throwIfNoEntry: false });
+      // Gone, or no longer a folder of its own (a link put in its place): off the list, nothing removed.
+      if (!st || !st.isDirectory() || st.isSymbolicLink()) { gone.push(name); continue; }
       const newest = newestChange(folder, max);
-      if (newest === null || newest >= at - days * DAY_MS) continue;
+      if (newest === null) {
+        if (!told.has(name)) { told.add(name); log(`kept the work folder ${name}: more than ${max} entries, its age is not known`); }
+        continue;
+      }
+      if (newest >= at - days * DAY_MS) continue;
       // The same guards as the worker's: where it really leads is a plain drive path inside work_root.
       let there = null;
       try { there = real(folder); } catch { /* below */ }
       if (!folderUsable(folder, work.root, there)) { log(`kept the work folder ${name}: it leads out of local_taker.work_root`); continue; }
       removeTree(folder);
       removed.push(name);
+      gone.push(name);
       log(`removed the work folder ${name} (no change in ${days} days)`);
     } catch (error) {
       log(`could not remove the work folder ${name} (${error?.code ?? "error"}); it is tried again tomorrow`);
     }
+  }
+  if (gone.length) {
+    // Read again: the list is the worker's too (both run under the picker's lock, one at a time).
+    try {
+      const left = readWorkFolders(work.root);
+      for (const name of gone) left.delete(name);
+      writeWorkFolders(work.root, left);
+    } catch { log("could not update local_taker.work_root's list of work folders; it is tried again tomorrow"); }
   }
   return { kind: "pruned", removed };
 }
