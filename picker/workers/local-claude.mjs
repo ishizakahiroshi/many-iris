@@ -26,7 +26,7 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, lstatSy
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { verifiedFixtureBinary } from "../src/fixture-binary.mjs";
-import { CHAT_PROJECT, LOCAL_LIST_PROJECT, listRepo, overlaps, plainFolder, staysIn, workRootOf } from "../src/local-list.mjs";
+import { CHAT_PROJECT, LOCAL_LIST_PROJECT, folderUsable, listRepo, overlaps, workRootOf } from "../src/local-list.mjs";
 
 const MODES = new Set(["default", "acceptEdits", "plan"]);
 const OMIT_ENV = ["CLAUDE_CODE_OAUTH_TOKEN", "MANY_AI_CLI"];
@@ -84,12 +84,6 @@ function workFolder(board, itemId) {
       fail(7, `work_root の中の作業フォルダ ${name} が、管理リストのリポジトリのフォルダと重なる。何もしていない`);
   }
   return { folder, name };
-}
-
-/** A conversation's folder can be used: a real folder (`real` is where it leads, null when it is not one),
- * staying inside work_root, at a plain drive path (not a share a mapped drive leads to, #70). */
-export function folderUsable(folder, root, real) {
-  return real !== null && plainFolder(real) !== null && staysIn(folder, root);
 }
 
 /** ANTHROPIC_API_KEY from an env file (only that line is read). */

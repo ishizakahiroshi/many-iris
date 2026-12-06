@@ -8,9 +8,9 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CommandExecutor, stopTree } from "../src/executors.mjs";
 import {
-  apiKeyFrom, chatPrompt, childEnv, denyRules, folderFor, folderUsable, guardedFiles, resultOf, rulePath, sameRepo, taskPrompt, workFolderName,
+  apiKeyFrom, chatPrompt, childEnv, denyRules, folderFor, guardedFiles, resultOf, rulePath, sameRepo, taskPrompt, workFolderName,
 } from "../workers/local-claude.mjs";
-import { listRepo, projectsNow, workRootNotice, workRootOf } from "../src/local-list.mjs";
+import { WORK_FOLDER_NAME, folderUsable, listRepo, projectsNow, workRootNotice, workRootOf } from "../src/local-list.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const worker = join(here, "..", "workers", "local-claude.mjs");
@@ -61,7 +61,8 @@ function check(name, condition, detail = "") {
     names.every((n) => /^[A-Za-z0-9_-]{1,80}$/.test(n) && n !== ".." && !n.includes(".")), JSON.stringify(names));
   check("each item has its own work folder, the same every time",
     new Set(names).size === names.length && workFolderName("a/b") === names[1] && names[0].startsWith("backlog_20261207-a1b2c3d4-"));
-  check("the folder name ends with 16 hex characters of the item id's hash", names.every((n) => /-[0-9a-f]{16}$/.test(n)), JSON.stringify(names));
+  check("the folder name ends with 16 hex characters of the item id's hash, the form the clean-up looks for",
+    names.every((n) => /-[0-9a-f]{16}$/.test(n) && WORK_FOLDER_NAME.test(n)), JSON.stringify(names));
   check("a handed-over job, with or without a project, works only inside its folder even when the title names another place",
     ["demo", "chat"].every((p) => taskPrompt(p, "D:\\other を直す").includes("このフォルダの中だけで作業してください") && taskPrompt(p, "x").includes("外のファイルには触れないで")));
   const loose = [taskPrompt("chat", "Make a table"), chatPrompt({ project: "chat", title: "x", itemId: "i", turn: { text: "hi" }, transcript: [] })];

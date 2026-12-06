@@ -91,6 +91,15 @@ export function staysIn(folder, root) {
   const roots = forms(root);
   return forms(folder).every((f) => roots.some((r) => inside(f, r)));
 }
+/** The name of a conversation's folder under work_root (workers/local-claude.mjs workFolderName). */
+export const WORK_FOLDER_NAME = /^[A-Za-z0-9_-]{1,60}-[0-9a-f]{16}$/;
+/** A conversation's folder can be used (or removed): a real folder (`real` is where it leads, null when it
+ * is not one) at a plain drive path inside work_root (not a share a mapped drive leads to, #70). */
+export function folderUsable(folder, root, real) {
+  if (real === null || plainFolder(real) === null || !staysIn(folder, root)) return false;
+  const there = windows ? resolve(real).toLowerCase() : resolve(real);
+  return forms(root).some((r) => inside(there, r) && there !== r);
+}
 
 /** True when a repository on the list is named "chat" (its project, or its folder): the no-project
  * work's name on the board. Which one is meant is not guessed: work without a project is refused. */
