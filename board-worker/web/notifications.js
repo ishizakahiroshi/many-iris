@@ -18,9 +18,8 @@
     if (!res.ok) throw Error(data.code === 'NOT_FOUND' ? '指定の案件が見つかりません。' : data.detail === 'Remove an existing device before registering a third' ? '登録できる端末は2台です。登録済みの端末で解除してください。' : data.code === 'UNAVAILABLE' ? '通知の送信設定がまだありません。' : '設定を保存できませんでした。登録状態と案件IDを確認してください。');
     return data;
   }
-  async function refresh() {
-    sub = reg ? await reg.pushManager.getSubscription() : null;
-    state = await api('status', { endpoint: sub?.endpoint });
+  function renderState(next) {
+    state = next;
     el('status').textContent = (state.registered ? 'この端末は登録済みです。' : 'この端末は未登録です。') + ' 登録端末は' + state.deviceCount + '台です。' + (state.paused ? ' 全端末への配信を停止中です。' : '');
     el('enable').hidden = state.registered;
     el('enable').disabled = !reg;
@@ -29,12 +28,16 @@
     el('pause').disabled = false;
     el('pause').textContent = state.paused ? '配信を再開' : '配信を停止';
   }
+  async function refresh() {
+    sub = reg ? await reg.pushManager.getSubscription() : null;
+    renderState(await api('status', { endpoint: sub?.endpoint }));
+  }
   let busy = false;
-  async function run(fn) {
+  async function run(fn, opts = {}) {
     if (busy) return;
     busy = true;
     el('message').textContent = '';
-    try { const message = await fn(); await refresh(); el('message').textContent = message || ''; }
+    try { const message = await fn(); if (!opts.skipRefresh) await refresh(); el('message').textContent = message || ''; }
     catch (err) { if (!state) el('status').textContent = '登録状態を取得できませんでした。'; el('message').textContent = err.message || '操作に失敗しました。'; }
     finally { busy = false; }
   }
@@ -43,15 +46,30 @@
     const bytes = Uint8Array.from(atob(state.publicKey.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
     sub = await reg.pushManager.getSubscription() || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: bytes });
     await api('register', { subscription: sub.toJSON() });
-    if (guided) {
-      const latest = await api('status', {endpoint:sub.endpoint});
-      if (latest.deviceCount === 2 && !latest.paused) {
-        await api('test', {item:linked,id:trialId,endpoint:sub.endpoint});
+    let latest;
+    try {
+      latest = await api('status', { endpoint: sub.endpoint });
+      renderState(latest);
+    } catch (_) {
+      state = { ...(state || {}), registered: true };
+      el('status').textContent = 'この端末は登録済みです。最新の状態照会に失敗しました。' + (state.paused ? ' 全端末への配信を停止中です。' : '');
+      el('enable').hidden = true;
+      el('enable').disabled = !reg;
+      el('remove').hidden = !sub;
+      el('send').disabled = Boolean(state.paused);
+      el('pause').disabled = false;
+      return 'この端末を登録しましたが、直後の状態確認に失敗しました。再登録は不要です。' + (guided ? '必要に応じて下のボタンからテスト通知を試せます。' : '');
+    }
+    if (guided && latest.deviceCount === 2 && !latest.paused) {
+      try {
+        await api('test', { item: linked, id: trialId, endpoint: sub.endpoint });
         return '約1分後に試験通知が届きます。このページを閉じ、スマホはロックしてお待ちください。';
+      } catch (err) {
+        return 'この端末を登録しましたが、テスト通知の予約に失敗しました。下のボタンからテスト通知だけ再試行できます。' + (err?.message ? '（' + err.message + '）' : '');
       }
     }
     return 'この端末を登録しました。';
-  });
+  }, { skipRefresh: true });
   el('remove').onclick = () => run(async () => {
     await api('remove', { endpoint: sub.endpoint });
     await sub.unsubscribe();
