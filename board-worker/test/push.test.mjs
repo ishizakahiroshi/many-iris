@@ -127,3 +127,168 @@ test('only canonical chat links and permitted push services, revoke, expire, pau
   assert.equal(db.prepare('SELECT count(*) AS n FROM push_delivery').get().n,0);
   db.close();
 });
+
+function notificationsPage({ search = '', initialStatus, handlers }) {
+  const ids = ['item', 'back', 'enable', 'install', 'status', 'remove', 'send', 'pause', 'message', 'test'];
+  const elements = Object.fromEntries(ids.map(id => [id, { id, textContent: '', value: '', href: '', hidden: false, disabled: false, onclick: null, onsubmit: null }]));
+  elements.remove.hidden = true;
+  elements.enable.disabled = true;
+  elements.send.disabled = true;
+  elements.pause.disabled = true;
+  const sub = { endpoint: 'https://fcm.googleapis.com/fcm/send/dev2', toJSON: () => ({ endpoint: 'https://fcm.googleapis.com/fcm/send/dev2', keys: { p256dh: 'a', auth: 'b' } }), unsubscribe: async () => true };
+  let currentSub = null;
+  const reg = {
+    pushManager: {
+      getSubscription: async () => currentSub,
+      subscribe: async () => { currentSub = sub; return sub; },
+    },
+  };
+  const calls = [];
+  let statusCount = 0;
+  const fetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    calls.push(body);
+    if (body.op === 'status') {
+      statusCount += 1;
+      if (statusCount === 1 && initialStatus) return new Response(JSON.stringify(initialStatus), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    const res = await handlers(body, calls);
+    return new Response(JSON.stringify(res.body), { status: res.status ?? 200, headers: { 'content-type': 'application/json' } });
+  };
+  const sandbox = {
+    document: { getElementById: id => elements[id] },
+    location: { search },
+    navigator: { userAgent: 'Mozilla/5.0', platform: 'Linux', maxTouchPoints: 0, serviceWorker: { register: async () => {}, ready: Promise.resolve(reg) } },
+    matchMedia: () => ({ matches: true }),
+    Notification: { requestPermission: async () => 'granted' },
+    PushManager: function() {},
+    URLSearchParams,
+    Uint8Array,
+    atob: s => Buffer.from(s, 'base64').toString('binary'),
+    crypto: { randomUUID: () => '11111111-1111-4111-8111-111111111111' },
+    fetch,
+    encodeURIComponent,
+    Error,
+  };
+  sandbox.window = sandbox;
+  runInNewContext(readFileSync(new URL('../web/notifications.js', import.meta.url), 'utf8'), sandbox);
+  const settle = async () => { for (let i = 0; i < 10; i++) await new Promise(r => setImmediate(r)); };
+  return { elements, calls, settle };
+}
+
+test('notifications page separates registration, status refresh, and test scheduling failures (#73)', async () => {
+  const pubKey = Buffer.from('test-key').toString('base64url');
+  const guidedSearch = '?item=proj/task:1&trial=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+
+  // 1. 2nd device register succeeds, guided test scheduling fails -> shows registered 2 devices + failure, allows test-only retry
+  {
+    let failTest = true;
+    const page = notificationsPage({
+      search: guidedSearch,
+      initialStatus: { ok: true, registered: false, deviceCount: 1, paused: false, publicKey: pubKey },
+      handlers: body => {
+        if (body.op === 'register') return { body: { ok: true } };
+        if (body.op === 'status') return { body: { ok: true, registered: true, deviceCount: 2, paused: false, publicKey: pubKey } };
+        if (body.op === 'test') return failTest ? { status: 500, body: { ok: false, code: 'INTERNAL' } } : { body: { ok: true } };
+        return { body: { ok: true } };
+      },
+    });
+    await page.settle();
+    assert.equal(page.elements.enable.hidden, false);
+    assert.equal(page.elements.send.disabled, true);
+    await page.elements.enable.onclick();
+    await page.settle();
+    assert.match(page.elements.status.textContent, /登録済み.*2台/);
+    assert.equal(page.elements.enable.hidden, true, 'must hide register button once registered');
+    assert.equal(page.elements.send.disabled, false, 'must enable test retry button');
+    assert.match(page.elements.message.textContent, /登録.*テスト|試験/);
+
+    // Retry test only -> must NOT call register again
+    failTest = false;
+    await page.elements.test.onsubmit({ preventDefault() {} });
+    await page.settle();
+    assert.equal(page.calls.filter(c => c.op === 'register').length, 1);
+    assert.equal(page.calls.filter(c => c.op === 'test').length, 2);
+  }
+
+  // 2. Register succeeds, immediate status query fails -> must NOT keep unregistered state or ask for re-registration
+  {
+    const page = notificationsPage({
+      search: guidedSearch,
+      initialStatus: { ok: true, registered: false, deviceCount: 1, paused: false, publicKey: pubKey },
+      handlers: body => {
+        if (body.op === 'register') return { body: { ok: true } };
+        if (body.op === 'status') return { status: 503, body: { ok: false, code: 'UNAVAILABLE' } };
+        return { body: { ok: true } };
+      },
+    });
+    await page.settle();
+    await page.elements.enable.onclick();
+    await page.settle();
+    assert.match(page.elements.status.textContent, /登録済み/);
+    assert.equal(page.elements.enable.hidden, true, 'must not ask to re-register when only status query failed');
+    assert.equal(page.elements.send.disabled, false, 'test button stays usable after successful register');
+    assert.equal(page.calls.filter(c => c.op === 'register').length, 1);
+  }
+
+  // 3. Register itself fails -> stays unregistered with 1 device and test disabled
+  {
+    const page = notificationsPage({
+      search: guidedSearch,
+      initialStatus: { ok: true, registered: false, deviceCount: 1, paused: false, publicKey: pubKey },
+      handlers: body => {
+        if (body.op === 'register') return { status: 400, body: { ok: false, detail: 'Remove an existing device before registering a third' } };
+        return { body: { ok: true } };
+      },
+    });
+    await page.settle();
+    await page.elements.enable.onclick();
+    await page.settle();
+    assert.match(page.elements.status.textContent, /未登録.*1台/);
+    assert.equal(page.elements.enable.hidden, false);
+    assert.equal(page.elements.send.disabled, true);
+  }
+
+  // 4. Normal guided 2nd device success (control)
+  {
+    const page = notificationsPage({
+      search: guidedSearch,
+      initialStatus: { ok: true, registered: false, deviceCount: 1, paused: false, publicKey: pubKey },
+      handlers: body => {
+        if (body.op === 'register') return { body: { ok: true } };
+        if (body.op === 'status') return { body: { ok: true, registered: true, deviceCount: 2, paused: false, publicKey: pubKey } };
+        if (body.op === 'test') return { body: { ok: true } };
+        return { body: { ok: true } };
+      },
+    });
+    await page.settle();
+    await page.elements.enable.onclick();
+    await page.settle();
+    assert.match(page.elements.status.textContent, /登録済み.*2台/);
+    assert.equal(page.elements.enable.hidden, true);
+    assert.equal(page.elements.send.disabled, false);
+    assert.match(page.elements.message.textContent, /約1分後/);
+    assert.equal(page.calls.filter(c => c.op === 'register').length, 1);
+    assert.equal(page.calls.filter(c => c.op === 'test').length, 1);
+  }
+
+  // 5. Paused state after register -> skips guided test, test button stays disabled
+  {
+    const page = notificationsPage({
+      search: guidedSearch,
+      initialStatus: { ok: true, registered: false, deviceCount: 1, paused: true, publicKey: pubKey },
+      handlers: body => {
+        if (body.op === 'register') return { body: { ok: true } };
+        if (body.op === 'status') return { body: { ok: true, registered: true, deviceCount: 2, paused: true, publicKey: pubKey } };
+        return { body: { ok: true } };
+      },
+    });
+    await page.settle();
+    await page.elements.enable.onclick();
+    await page.settle();
+    assert.match(page.elements.status.textContent, /登録済み.*2台.*停止中/);
+    assert.equal(page.elements.enable.hidden, true);
+    assert.equal(page.elements.send.disabled, true);
+    assert.equal(page.calls.filter(c => c.op === 'test').length, 0);
+  }
+});
